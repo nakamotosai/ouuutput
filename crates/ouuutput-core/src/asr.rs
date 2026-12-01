@@ -107,6 +107,9 @@ impl Sidecar {
     pub fn spawn(python: &Path, script: &Path, args: &[String]) -> Result<Self> {
         let mut cmd = Command::new(python);
         cmd.arg(script).args(args);
+        // 直接双击 ouuutput.exe 启动时不经过 start.bat，这里兜底统一 UTF-8，
+        // 避免 Windows 默认代码页让 sidecar 的 stdin/stderr 中文乱码或解码异常。
+        cmd.env("PYTHONIOENCODING", "utf-8");
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());

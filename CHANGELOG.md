@@ -7,6 +7,18 @@
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-01
+
+### Fixed
+
+- **便携包 `start.bat` / `run.bat` 必报 `bundled python not found` 与 LF 换行问题**：`scripts/make-portable.ps1` 原先用单行 `if defined OUUUTPUT_PYTHON set "PY=..." else set "PY=..."`（Windows cmd 缺少括号导致 `else` 失效，未设环境变量时 `PY` 为空、设了环境变量时值被拼进尾部字面量，两种情况都 100% 报错退出），且通过 LF here-string 写入导致随包 `.bat` / `README.txt` 混入 Unix LF 换行。现改为先设默认路径再用 `if defined` 覆盖并走 `goto :nopython`，同时新增 `Write-AsciiCrLf` 统一以纯 ASCII + Windows CRLF 写出。
+- **直接双击 `ouuutput.exe` 打印帮助后闪退**：无参数启动不再默认落入 `help` 退出；资源管理器直接双击（独占控制台）时自动以 `CREATE_NO_WINDOW` 拉起 `run --hide-console` 后立即关闭空白黑框并驻留系统托盘，在终端或 `run.bat` 无参运行时则前台常驻保留日志输出；查看帮助改走 `ouuutput --help` / `ouuutput help`。
+- **无控制台启动兜底加固**：无控制台模式下启动失败改为弹出原生错误提示框（自动化/隔离命名空间测试除外），避免静默退出；`python_works()` 探测加 `CREATE_NO_WINDOW` 避免闪黑框；`Sidecar::spawn` 默认注入 `PYTHONIOENCODING=utf-8`，直接双击 exe 时无需依赖 `.bat` 设编码。
+- **英文缩略词大小写与粘连修复**：修复 `tools/textfix.py` 里 `_ALPHA_WORD` 漏掉撇号后单字母导致 `DON'T` / `IT'S` / `I'M` / `API'S` 变成 `don'T` / `it'S` / `I'M` / `API'S` 的问题，并修复 `_LETTER_GROUP` 跨撇号误把 `IT'S A` / `DON'T I` 粘成 `it'sa` / `don'ti` 的缺陷，补齐纯函数回归测试。
+### Changed
+
+- 便携包 `README.txt`、仓库 `README.md` / `README.en.md` / `QUICKSTART.md` / `models/README.md` 明确标注内置模型仅支持中文与英文（zh-en），同步更新 `ouuutput.conf.example` 中关于单实例接管与进程外看门狗的旧注释。
+
 ## [0.4.1] - 2026-11-18
 
 ### Fixed

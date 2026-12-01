@@ -53,6 +53,13 @@ CASES_TEXTFIX = [
     ("AGENTS.MD", "AGENTS.md"),
     ("SAAAI.COM", "saaai.com"),
     ("看 AI.GPT 那个", "看 AI.GPT 那个"),            # 名单外 -> 原样
+    # --- 2026-12-01 用户实测:英文缩略词大小写与撇号粘连 ---
+    ("DON'T EXPECT IT", "don't expect it"),           # 原本 don'T expect it
+    ("CAN'T WON'T ISN'T", "can't won't isn't"),
+    ("I'M FINE AND I'D LIKE IT", "I'm fine and I'd like it"),
+    ("IT'S A TEST", "it's A test"),                   # 原本 it'sa test（'S 与 A 被误粘）
+    ("DON'T I KNOW", "don't I know"),                 # 原本 don'ti know（'T 与 I 被误粘）
+    ("GITHUB'S API'S", "GitHub's API's"),             # 专有名词与缩写的所有格
 ]
 
 # B) 整条流水线:左边是日志里 ASR 的原样输出,右边是应该上屏的样子

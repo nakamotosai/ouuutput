@@ -3,9 +3,9 @@
 ## 第一次使用
 
 先按 [`README.md`](README.md) 的「系统要求与安装」一节走一遍：装 Python 依赖、下模型、构建。
-完成后**双击仓库根目录的 `start.bat`**（等价于在仓库根目录运行 `ouuutput run`）。
+完成后**双击仓库根目录的 `start.bat`**（若使用便携包，直接双击 `ouuutput.exe` 或 `start.bat` 即可）。
 
-不用每次构建；只要 `ouuutput.exe` 已经存在，之后双击 `start.bat` 就行。
+不用每次构建；只要 `ouuutput.exe` 已经存在，之后双击即可启动。
 
 ## 跑起来
 
@@ -95,6 +95,7 @@ run.bat replay models\sherpa-onnx-x-asr-160ms-streaming-zipformer-transducer-zh-
 
 ## 已知限制
 
+- **仅支持中文与英文（zh-en）**：内置模型为中英流式识别模型，暂不支持日语等其他语言。
 - **管理员权限的窗口打不进字。** 这是 Windows 的 UIPI（用户界面特权隔离）：
   普通权限进程的 `SendInput` 会被系统静默丢弃。**剪贴板 + Ctrl+V 也一样被拦**，
   没有绕过办法，除非 ouuutput 本身也以管理员身份运行。

@@ -39,10 +39,10 @@ build.bat build --release
 start.bat
 ```
 
-`start.bat` launches the built binary, the console hides itself, and a tray icon becomes the
-only visible sign that it is running. Exit via **right-click tray → Exit**. Put the caret in a
-window that accepts typing (Notepad, browser, WeChat, VS Code), hold **right Ctrl**, speak,
-release. Use `ouuutput run --show-console` if you want to watch the debug console.
+Double-click `ouuutput.exe` (portable package) or `start.bat`: the console hides itself and a
+tray icon becomes the only visible sign that it is running. Exit via **right-click tray → Exit**.
+Put the caret in a window that accepts typing (Notepad, browser, WeChat, VS Code), hold
+**right Ctrl**, speak, release. Run `run.bat` or `ouuutput run` from a terminal to keep the debug console.
 
 Copy `ouuutput.conf.example` to `ouuutput.conf` (and optionally `hotwords.example.txt` to
 `hotwords.txt`); both are optional, defaults work without them.
@@ -70,7 +70,7 @@ ouuutput devices | record | probe | replay | render | config | overlay-demo
         release-keys | run | selftest inject
 ```
 
-Run `ouuutput run` with no arguments for defaults; `ouuutput --help` lists every switch
+Double-click `ouuutput.exe` (or run `ouuutput` with no arguments) to start immediately; `ouuutput --help` lists every switch
 (`--hotkey`, `--toggle`, `--model-dir`, `--punct-mode`, `--ctx-bias`, `--merge-terms`,
 `--fix-case`, `--rule1`/`--rule2`/`--rule3`, `--throttle-ms`, `--tail-ms`,
 `--tail-quiet-ms`, `--tail-max-ms`, `--tail-pad-ms`, `--tail-rms`, `--overlay-mode`,
@@ -93,6 +93,7 @@ and this repository ships **no model weights**.
 
 ## Known limitations
 
+- **Chinese and English (zh-en) only** with the bundled model; other languages (such as Japanese) are not supported.
 - Windows only; x64 only.
 - Some windows reject injection: elevated (UIPI) apps, some games, some terminals.
 - ~200–560 ms between releasing the key and the final sentence settling (tail padding).

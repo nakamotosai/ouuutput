@@ -1,7 +1,10 @@
 # models/ —— 模型放这里（不进版本库）
 
-本目录被 `.gitignore` 忽略。sainput 的识别、标点全部跑在本地模型上，
+本目录被 `.gitignore` 忽略。ouuutput 的识别、标点全部跑在本地模型上，
 仓库本身**不带**任何模型权重，clone 之后必须自己下载一次。
+
+> **语言范围**：以下默认与推荐模型均为**中文 / 英文（zh-en）**流式模型，不支持日语等其他语言。
+> 如自行替换其他语言模型，需使用 `sherpa-onnx` 兼容的**在线流式（streaming）transducer** 模型（sidecar 走 `OnlineRecognizer.from_transducer` 接口，离线模型无法直接替换默认流式档）。
 
 ## 怎么下载
 
@@ -17,7 +20,7 @@ powershell -ExecutionPolicy Bypass -File scripts\fetch_models.ps1 -DryRun      #
 
 不想用脚本就手动下：`https://github.com/k2-fsa/sherpa-onnx/releases`
 （ASR 在 `asr-models` tag，标点在 `punctuation-models` tag），解压后保持
-`models\<asset 名>\` 这种一层目录结构即可。用别的目录也行，改 `sainput.conf` 的
+`models\<asset 名>\` 这种一层目录结构即可。用别的目录也行，改 `ouuutput.conf` 的
 `model_dir` / `punct_dir`。
 
 ## 模型清单
@@ -42,7 +45,7 @@ powershell -ExecutionPolicy Bypass -File scripts\fetch_models.ps1 -DryRun      #
 - ASR：`tokens.txt` + `encoder*.onnx` + `decoder*.onnx` + `joiner*.onnx`
   （`bpe.model` 有热词时会用到；`test_wavs/` 可删）
 - 标点：`model*.onnx`（外加 `tokens.json` / `config.yaml`，解压自带）
-- 缺文件时 `sainput` 会直接报「找不到模型目录」或「标点模型不在 …，本次不加标点」。
+- 缺文件时 `ouuutput` 会直接报「找不到模型目录」或「标点模型不在 …，本次不加标点」。
 
 ## 许可
 

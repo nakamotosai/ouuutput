@@ -1,35 +1,34 @@
 # ouuutput 输入法 —— 低延迟、全本地的语音输入法
 
-**Windows 10/11 x64** · **MIT License** · **Rust 主体 + Python ASR 子进程** · 版本 `0.4.1`
+**Windows 10/11 x64** · **MIT License** · **Rust 主体 + Python ASR 子进程** · 版本 `0.4.2`
 
 按住热键说话，松开上屏；文字在说话过程中逐字出现，自带标点、阿拉伯数字归一化和热词。
 识别与标点全部在本机完成，**运行期不联网**。
 
 ```
-双击 start.bat
+便携包：直接双击 ouuutput.exe 或 start.bat（源码目录双击 start.bat）
 → 光标放进能打字的窗口（记事本 / 浏览器 / 微信 / VSCode）
 → 按住【右 Ctrl】说话，松开
 → 文字逐字上屏
 → 托盘图标常驻；退出走「右键托盘 → 退出 ouuutput」
 ```
 
-> 用 `start.bat` 启动时控制台会自动收起（脚本带了 `--hide-console`）。想留一个调试窗口，
-> 直接跑 `ouuutput run`（不带 `--hide-console`）即可。
+> 直接双击 `ouuutput.exe` 或 `start.bat` 启动时不会留下黑窗口，托盘图标常驻即表示运行中。
+> 想留一个调试窗口，运行 `run.bat` 或 `ouuutput run` 即可；看命令行帮助执行 `ouuutput --help`。
 
 ---
 
-## 0. 当前状态(2026-11-25)
+## 0. 当前状态(2026-12-01)
 
 | 项 | 值 |
 |---|---|
-| 版本 | `0.4.1` |
-| 发布 | [Cloudflare R2 直链 v0.4.1](https://media.ouuut.com/ouuutput/releases/v0.4.1/ouuutput-0.4.1-win64.zip) · [GitHub Release v0.4.1](https://github.com/nakamotosai/ouuutput/releases/tag/v0.4.1) · `dist\ouuutput-0.4.1-win64.zip` |
+| 版本 | `0.4.2` |
+| 发布 | [Cloudflare R2 直链 v0.4.2](https://media.ouuut.com/ouuutput/releases/v0.4.2/ouuutput-0.4.2-win64.zip) · [GitHub Release v0.4.2](https://github.com/nakamotosai/ouuutput/releases/tag/v0.4.2) · `dist\ouuutput-0.4.2-win64.zip` |
 | 官网 | [https://input.ouuut.com/](https://input.ouuut.com/)（正式发版由 `scripts/release.ps1` 自动推送 R2 并同步官网） |
-| 源码 | `F:\projects\ouuutput` · tag `v0.4.1` |
+| 源码 | `F:\projects\ouuutput` · v0.4.2 |
 | 接手 | [HANDOFF.md](HANDOFF.md) · [PLAN-NEXT.md](PLAN-NEXT.md) · [CHANGELOG.md](CHANGELOG.md) |
 
-本轮完成:1 **便携包不再依赖系统 Python** —— `resolve_python()` 优先认 exe 旁自带的 `runtime\python.exe`,快捷方式或第三方启动器直调 `ouuutput.exe` 也能自包含(此前这条只在 `start.bat` 里成立,系统 Python 若缺 `sherpa_onnx` 就会闪退);2 发布 zip 改用标准正斜杠条目,Linux/macOS 解压不再丢目录权限。
-
+本轮完成:1 修复便携包 `start.bat` / `run.bat` 单行 `if/else` 缺括号导致的 100% 误报 `bundled python not found` 以及 LF 换行问题;2 直接双击 `ouuutput.exe` 默认安静常驻托盘(不再打印帮助后立刻退出),启动失败弹出明确提示框;3 修复英文缩略词大小写错乱(`don'T` → `don't`)与撇号误粘连(`it'sa` → `it's A`);4 便携包与文档明确标注仅支持中文与英文(zh-en),修正配置示例过时注释。
 **唯一 next**:评估**定稿阶段**标点位置的模型上限。现役 `sherpa-onnx` 只发布一个中文标点模型,
 190 句真实语料抽查 189/190 合理,唯一失误是 `你去实际,看它的真实报错记录`
 (逗号把「实际」和「看」切开)—— 属模型断句精度,不是流式 bug,不能靠加规则修。
@@ -583,6 +582,7 @@ powershell -File tools/ime_repair.ps1 -Register     # 反向:把我们的 tip �
 
 ## 10. 已知限制
 
+- **内置模型仅支持中文与英文（zh-en）**：暂不支持日语等其他语言（说其他语言会被按中英词表转写）。
 - **某些窗口收不到注入**：以管理员身份运行的程序（UIPI）、部分游戏、某些终端会拒绝
   SendInput。**这条至今没解决。**曾经为它整过一条 TSF 上屏的路(2026-10-29~31),但组合态一直卡在 `StartComposition`,随后复盘判定整个 TSF 方向是**误判**、降级为“可选模式、产品不主动激活” —— 见 `PLAN-NEXT.md` 的 R1 判决与复盘一节,所以这里照旧打不进去。
 - **只认系统默认麦克风**，或 `device = <名字>` 指定的那一个。

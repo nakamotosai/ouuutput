@@ -171,27 +171,29 @@ Get-ChildItem $Dist -Recurse -Directory -Filter "__pycache__" -ErrorAction Silen
 # ---------------------------------------------------------------- launchers --
 # The green package differs from the source tree: the exe sits at the package root,
 # so these launchers set OUUUTPUT_PYTHON to the bundled interpreter and never touch the system Python.
+# Always normalize to Windows CRLF + pure ASCII: make-portable.ps1 itself uses LF per .gitattributes,
+# and cmd.exe breaks on LF-only .bat files (especially around goto/labels and multi-line blocks).
+function Write-AsciiCrLf([string]$Path, [string]$Text) {
+    $crlf = ($Text -replace "`r?`n", "`r`n").TrimEnd("`r", "`n") + "`r`n"
+    [System.IO.File]::WriteAllText($Path, $crlf, [System.Text.Encoding]::ASCII)
+}
+
 $L1 = Join-Path $Dist "start.bat"
 $L2 = Join-Path $Dist "run.bat"
 
-Set-Content $L1 @"
+Write-AsciiCrLf $L1 @"
 @echo off
 setlocal EnableExtensions
 REM  ouuutput - local voice input method. Double-click to start.
-REM  console-hiding trick: see scripts\start.bat in the source repo for the long
+REM  console-hiding trick: see start.bat in the source repo for the long
 REM  version. Do not "simplify" this - start /b + ouuutput FreeConsole is what
 REM  removes the window.
 cd /d "%~dp0"
 set "PYTHONIOENCODING=utf-8"
-if defined OUUUTPUT_PYTHON set "PY=%OUUUTPUT_PYTHON%" else set "PY=%~dp0runtime\python.exe"
-if not exist "%PY%" (
-    echo.
-    echo   [ouuutput] bundled python not found: %PY%
-    echo   [ouuutput] re-download the package, or set OUUUTPUT_PYTHON to your own python 3.11+.
-    echo.
-    pause
-    exit /b 1
-)
+set "PY=%~dp0runtime\python.exe"
+if defined OUUUTPUT_PYTHON set "PY=%OUUUTPUT_PYTHON%"
+set "PY=%PY:"=%"
+if not exist "%PY%" goto :nopython
 set "OUUUTPUT_PYTHON=%PY%"
 echo.
 echo   ouuutput - starting. Tray icon = running.
@@ -200,34 +202,53 @@ echo.
 start "" /b "%~dp0ouuutput.exe" run --hide-console
 endlocal
 exit /b 0
-"@ -Encoding ASCII
 
-Set-Content $L2 @"
+:nopython
+echo.
+echo   [ouuutput] bundled python not found: %PY%
+echo   [ouuutput] re-download the package, or set OUUUTPUT_PYTHON to your own python 3.11+.
+echo.
+pause
+endlocal
+exit /b 1
+"@
+
+Write-AsciiCrLf $L2 @"
 @echo off
 setlocal EnableExtensions
 REM  run.bat - foreground runner with arguments passed through.
+REM  Run with no arguments to start in the foreground, or pass --help / devices / config.
 cd /d "%~dp0"
 set "PYTHONIOENCODING=utf-8"
-if defined OUUUTPUT_PYTHON set "PY=%OUUUTPUT_PYTHON%" else set "PY=%~dp0runtime\python.exe"
-if not exist "%PY%" (
-    echo   [ouuutput] bundled python not found: %PY%
-    echo   [ouuutput] set OUUUTPUT_PYTHON to your own python 3.11+ and retry.
-    exit /b 1
-)
+set "PY=%~dp0runtime\python.exe"
+if defined OUUUTPUT_PYTHON set "PY=%OUUUTPUT_PYTHON%"
+set "PY=%PY:"=%"
+if not exist "%PY%" goto :nopython
 set "OUUUTPUT_PYTHON=%PY%"
 "%~dp0ouuutput.exe" %*
-exit /b %ERRORLEVEL%
-"@ -Encoding ASCII
+set "RC=%ERRORLEVEL%"
+endlocal & exit /b %RC%
+
+:nopython
+echo   [ouuutput] bundled python not found: %PY%
+echo   [ouuutput] set OUUUTPUT_PYTHON to your own python 3.11+ and retry.
+endlocal
+exit /b 1
+"@
 
 # ---------------------------------------------------------------- README -----
-Set-Content (Join-Path $Dist "README.txt") @"
+Write-AsciiCrLf (Join-Path $Dist "README.txt") @"
 ouuutput $Version - local Windows voice input (no network at runtime)
 
   1. Unzip anywhere. No installer needed.
-  2. Double-click start.bat.
+  2. Double-click ouuutput.exe or start.bat (use run.bat to keep a console window).
   3. Put the caret somewhere that accepts text (Notepad, browser, WeChat...).
   4. Hold Right Ctrl, speak, release - text streams in as you speak.
   5. Quit: right-click the tray icon -> Exit.
+
+Supported languages:
+  Chinese and English (zh-en) only. Other languages (such as Japanese) are not
+  supported by the bundled model.
 
 The ASR model (~160 MB) and a private Python runtime are bundled, so nothing
 is downloaded on first run and nothing leaves the machine.
@@ -241,7 +262,7 @@ OUUUTPUT_PYTHON=C:\path\to\python.exe before starting; the bundled
 runtime\ folder is then ignored.
 
 Docs / issues: https://github.com/nakamotosai/ouuutput
-"@ -Encoding ASCII
+"@
 
 # ---------------------------------------------------------------- zip --------
 $RelTotal = 0

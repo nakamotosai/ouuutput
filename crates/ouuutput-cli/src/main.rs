@@ -53,6 +53,8 @@ fn usage() {
     println!(
         "ouuutput 输入法 {} — 全本地，不联网\n\n\
          USAGE:\n  \
+         ouuutput                                  直接双击：安静常驻托盘（命令行运行则前台常驻）\n  \
+         ouuutput help | --help | -h               显示本帮助\n  \
          ouuutput devices                          列出输入设备\n  \
          ouuutput record <out.wav> [--seconds N]   采集并写出 16k 单声道 WAV\n  \
          ouuutput probe [--seconds N]              采集并打印帧节奏 / 抖动 / 丢帧\n  \
@@ -93,9 +95,9 @@ fn usage() {
          --tail-pad-ms <N>      收工时一次性补灌多少毫秒底噪（模型的右上下文），默认 480ms\n  \
          --tail-rms <F>         静音判定阈值（帧 RMS），默认 0.012\n  \
          --feed-release-at <S>  测试用:--feed 喂到第 S 秒自动松键(吞字回归)\n  \
-         --twopass              二遍重打(默认**开**):松键后用更准的模型整句重解一遍\n  \
-         --no-twopass           关掉二遍重打(只用流式结果,定稿更快但更容易听错同音字)\n  \
-         --twopass-model-dir <DIR>  二遍重打用的模型目录(默认 models 下的 SenseVoice 离线档)\n  \
+         --twopass              二遍重打（默认关）：松键后用更准的模型整句重解一遍\n  \
+         --no-twopass           关掉二遍重打（默认，只用流式结果）\n  \
+         --twopass-model-dir <DIR>  二遍重打用的模型目录（默认 models/{DEFAULT_TWOPASS_MODEL}）\n  \
          --focus-guard          打开焦点守卫(默认**关**:按住说话途中切了窗口就中止本句注入。\n  \
                                 默认关是用户定的 —— 他说话时就会切窗口,开着等于丢整句)\n  \
          --python <EXE>         Python 解释器(默认按 PATH 里的绝对路径探测,\n  \
@@ -221,13 +223,17 @@ const PY_NAMES: [&str; 3] = ["python3", "python", "py"];
 
 /// 探一个解释器能不能真的跑起来(拿不到退出码就当不行)。
 fn python_works(p: &Path) -> bool {
-    std::process::Command::new(p)
-        .arg("--version")
+    let mut cmd = std::process::Command::new(p);
+    cmd.arg("--version")
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // 无控制台模式（双击 exe / 自启 / 托盘重启）下探测解释器时不要闪黑框。
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.status().map(|s| s.success()).unwrap_or(false)
 }
 
 /// 列出**绝对路径**的候选解释器(只做存在性检查,不执行)。
@@ -3117,13 +3123,18 @@ extern "system" {
     fn CloseHandle(h: isize) -> i32;
 }
 
-fn cmd_run(_args: &[String], a: &Args) -> Result<()> {
+fn cmd_run(args: &[String], a: &Args) -> Result<()> {
     // 单实例：两个 ouuutput 同时跑会各挂一个全局钩子，说一句话屏幕上打两遍。
     // 后启动的接管：先让旧实例退出（优先托盘退出，退不掉才硬杀），再自己拿锁。
     // 这样每次重新构建后双击一次，跑的一定是最新二进制，也不会留下旧进程。
     let Some(_guard) = single::acquire_or_take_over() else {
-        println!("[ouuutput] 旧实例退不掉（可能以管理员权限在跑）—— 先手动退出它再启动。");
-        std::thread::sleep(Duration::from_secs(6));
+        let msg = "旧实例退不掉（可能以管理员权限在跑）—— 请先右键托盘退出旧实例后再启动。";
+        println!("[ouuutput] {msg}");
+        if is_headless_interactive(args) {
+            show_error_dialog("ouuutput 启动失败", msg);
+        } else {
+            std::thread::sleep(Duration::from_secs(6));
+        }
         return Ok(());
     };
     let c = cfg(a)?;
@@ -4229,16 +4240,104 @@ fn cmd_selftest(args: &[String]) -> Result<()> {
     }
 }
 
+#[cfg(windows)]
+fn console_process_count() -> u32 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+    }
+    let mut buf = [0u32; 4];
+    unsafe { GetConsoleProcessList(buf.as_mut_ptr(), buf.len() as u32) }
+}
+
+#[cfg(not(windows))]
+fn console_process_count() -> u32 {
+    2
+}
+
+#[cfg(windows)]
+fn show_error_dialog(title: &str, body: &str) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, flags: u32) -> i32;
+    }
+    let t: Vec<u16> = body.encode_utf16().chain(std::iter::once(0)).collect();
+    let c: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    const MB_OK: u32 = 0x0000_0000;
+    const MB_ICONERROR: u32 = 0x0000_0010;
+    const MB_SETFOREGROUND: u32 = 0x0001_0000;
+    unsafe {
+        MessageBoxW(0, t.as_ptr(), c.as_ptr(), MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+    }
+}
+
+#[cfg(not(windows))]
+fn show_error_dialog(_title: &str, _body: &str) {}
+
+/// 是否处于「无控制台可见的真实用户启动」路径（双击 exe / start.bat / 自启）。
+/// 排除自动化测试与诊断入口，避免弹窗阻塞无人值守回归。
+fn is_headless_interactive(args: &[String]) -> bool {
+    let headless = flag(args, "--hide-console") || console_process_count() == 0;
+    let automated = flag(args, "--dry-run")
+        || flag(args, "--feed")
+        || flag(args, "--no-tray")
+        || std::env::var_os("OUUUTPUT_SINGLE_NS").is_some();
+    headless && !automated
+}
+
+fn run_and_report(body: &[String], a: &Args) -> Result<()> {
+    let res = cmd_run(body, a);
+    if let Err(e) = &res {
+        if is_headless_interactive(body) {
+            show_error_dialog("ouuutput 启动失败", &format!("{e:#}"));
+        }
+    }
+    res
+}
+
+/// 无参数启动（最常见场景：用户在资源管理器里直接双击 `ouuutput.exe`）。
+///
+/// 三种形态分流：
+/// - 独占控制台（`count == 1`，资源管理器双击 / 快捷方式）：以 `CREATE_NO_WINDOW`
+///   拉起 `ouuutput.exe run --hide-console` 后立刻退出，让系统（含 Windows 11 Terminal）
+///   当场收掉这个空白控制台窗口，子进程安静驻留托盘；
+/// - 本就无控制台（`count == 0`，静默拉起）：直接原地进入 `run --hide-console`；
+/// - 依附在已有终端里（`count >= 2`，cmd / PowerShell / `run.bat`）：前台常驻，保留日志窗口。
+fn cmd_default_launch(st: &Settings) -> Result<()> {
+    let count = console_process_count();
+    #[cfg(windows)]
+    if count == 1 {
+        if let Ok(exe) = std::env::current_exe() {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            if std::process::Command::new(&exe)
+                .args(["run", "--hide-console"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+    }
+    let body: Vec<String> = if count <= 1 {
+        vec!["--hide-console".to_string()]
+    } else {
+        Vec::new()
+    };
+    let a = Args { cli: &body, st };
+    run_and_report(&body, &a)
+}
+
 fn main() -> Result<()> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let (st, root) = args_of();
-    let cmd = argv.first().map(|s| s.as_str()).unwrap_or("help");
+    if argv.is_empty() {
+        return cmd_default_launch(&st);
+    }
+    let cmd = argv[0].as_str();
     // 子命令之后的参数才参与「选项」解析
-    let body: Vec<String> = if argv.is_empty() {
-        Vec::new()
-    } else {
-        argv[1..].to_vec()
-    };
+    let body: Vec<String> = argv[1..].to_vec();
     let a = Args { cli: &body, st: &st };
 
     match cmd {
@@ -4262,7 +4361,7 @@ fn main() -> Result<()> {
             println!("[ouuutput] 已释放所有修饰键（Ctrl/Alt/Shift/Win 等）");
             Ok(())
         }
-        "run" => cmd_run(&body, &a),
+        "run" => run_and_report(&body, &a),
         "selftest" => cmd_selftest(&body),
         other => {
             eprintln!("未知子命令: {other}\n");

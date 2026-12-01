@@ -74,8 +74,10 @@ KNOWN_TERMS = [
 
 # 通用规则:连续 ≥2 个「单字母 + 空格」再跟一个字母 —— 中间夹中文也认。
 # 用否定环视代替 \b(汉字旁 \b 不成立,这是旧代码的 bug)。
+# 排除撇号（' / ’）：防止英文缩略词后缀被当成独立单字母粘到后面的单字母词上
+# （例如 `IT'S A TEST` 误拼成 `IT'SA TEST`、`DON'T I KNOW` 误拼成 `DON'TI KNOW`）。
 # 末尾那个字母允许带数字:「M P 四」被 ITN 并成 `M P4` 之后仍要能收成 `MP4`。
-_LETTER_GROUP = re.compile(r'(?<![A-Za-z0-9])(?:[A-Za-z] )+[A-Za-z][0-9]*(?![A-Za-z0-9])')
+_LETTER_GROUP = re.compile(r"(?<![A-Za-z0-9'’])(?:[A-Za-z] )+[A-Za-z][0-9]*(?![A-Za-z0-9'’])")
 
 
 def _group_guarded(s):
@@ -84,10 +86,9 @@ def _group_guarded(s):
     2026-10-31 用户报的漏字:`S A A A I`(saaaai.com)被拆成 `SAA AI` ——
     原因是 `t.replace('A I', 'AI')` 这种**裸子串替换**会命中长串的尾巴:
     `S A A A I` 里那个 `A I` 被替换 → `S A A AI` → 合并规则再也读不完整串。
-    判据:左边不能是「字母 + 空格」、右边不能是「(空格)字母」,即它必须自成一组。
+    判据:左边不能是「字母 + 空格」、右边不能是「(空格)字母」,且不贴撇号,即它必须自成一组。
     """
-    return (r'(?<![A-Za-z] )(?<![A-Za-z])' + re.escape(s) + r'(?! ?[A-Za-z])')
-
+    return (r"(?<![A-Za-z] )(?<![A-Za-z'’])" + re.escape(s) + r"(?! ?[A-Za-z])(?![’'])")
 
 _TERM_RX = [(re.compile(_group_guarded(a)), b) for a, b in KNOWN_TERMS]
 
@@ -196,7 +197,9 @@ COMMON_WORDS = {
 
 # 全大写的「词 + 空格 + 词」序列（用于整段判断，尽量别把连写缩写切碎）
 _ALPHA_WORD = re.compile(r'(?<![A-Za-z])[A-Za-z]{2,}(?![A-Za-z])')
-
+# 英文缩略/所有格后缀（'T / 'S / 'M / 'D / 'RE / 'VE / 'LL）：
+# _ALPHA_WORD 只认 ≥2 字母，撇号后的单字母（DON'T / IT'S / I'M / API'S）会漏成全大写。
+_APOS_SUFFIX = re.compile(r"(?<=[A-Za-z])(['’])(T|S|M|D|RE|VE|LL)(?![A-Za-z])")
 # 多词专有名词(2026-10-31 体检 §3.3)。
 # 为什么单独一层:逐词查表会走样 —— `GITHUB ACTIONS` 里 GITHUB 能还原成 GitHub,
 # 但 ACTIONS 只会被「默认小写」压成 actions,拼出 `GitHub actions`。
@@ -230,9 +233,8 @@ def fix_english_case(t):
         if w.isupper():
             return w.lower()
         return w    # 已经是混合大小写(人写的文本 / 之前还原过的)→ 不动
-
-    return _ALPHA_WORD.sub(rep, t)
-
+    t = _ALPHA_WORD.sub(rep, t)
+    return _APOS_SUFFIX.sub(lambda m: m.group(1) + m.group(2).lower(), t)
 
 # ---------------------------------------------------------------- 「名字.后缀」
 

@@ -4,7 +4,8 @@ setlocal EnableExtensions
 REM ===========================================================================
 REM  Run ouuutput in the foreground and pass arguments through.
 REM
-REM    run.bat                 print CLI help
+REM    run.bat                 start resident in foreground (no args)
+REM    run.bat --help          print CLI help
 REM    run.bat devices         list microphones
 REM    run.bat run             stay resident and type what you say
 REM    run.bat replay in.wav --dry-run

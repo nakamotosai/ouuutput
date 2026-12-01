@@ -1,50 +1,53 @@
 # -*- coding: utf-8 -*-
-"""生成 assets/ouuutput.ico —— 和 tray.rs 里画的是同一个 ouuut 标记。
+"""生成 assets/ouuutput.ico —— 和 brand.rs / ouuut.com 完全一致的六色和色六景手绘 O。
 
-**唯一真相源**：轮廓数据就在 `crates/ouuutput-core/src/tray.rs` 的 `MARK` 常量里
-（本文件直接把它 parse 出来，不另存一份 —— 早先那种「Rust 画一遍、Python 再抄一遍」
-的写法，改了一边忘了另一边就会静默不一致）。
+唯一真相源：轮廓 `MARK_64`、六扇区 `WEDGES_64` 与色板 `COLORS_DARK` 全部直接从
+`crates/ouuutput-core/src/brand.rs` 解析，不抄第二份。
 
-形状 = ouuut 品牌字标里那个手绘 `o`（`ouuut-mark-square.svg`）。颜色 = 品牌纸白 #F5F3ED。
+尺寸包含 16 / 24 / 32 / 48 / 64 / 256（256 存为 PNG 帧，其余为 32bpp BGRA DIB），
+兼顾任务栏小图标、桌面/开始菜单快捷方式与 Windows 11 高分屏。
 跑法：python tools/make_icon.py
 """
 import os
 import re
 import struct
+import zlib
 
-SIZES = [16, 32, 48]
-# 品牌纸白（bg #F5F3ED）—— 与 tray.rs 里的 BGRA 值逐字节一致。
-FILL_RGB = (0xF5, 0xF3, 0xED)
-EXTRA_PAD = 2.0  # 与 tray.rs 的 mark_outline() 一致：32 空间里 2px 留白
+SIZES = [16, 24, 32, 48, 64, 256]
 
 
-def load_mark(root):
-    """从 tray.rs 的 `const MARK: [(f32, f32); N] = [ ... ];` 里读出轮廓点。"""
-    src = open(os.path.join(root, "crates", "ouuutput-core", "src", "tray.rs"), encoding="utf-8").read()
-    m = re.search(r"const MARK:\s*\[\(f32, f32\);\s*(\d+)\]\s*=\s*\[(.*?)\];", src, re.S)
-    if not m:
-        raise SystemExit("tray.rs 里找不到 MARK 常量 —— 是不是改名/重构了？")
-    n = int(m.group(1))
-    pts = [(float(a), float(b)) for a, b in re.findall(r"\(([-\d.]+),\s*([-\d.]+)\)", m.group(2))]
-    if len(pts) != n:
-        raise SystemExit("MARK 声明 %d 个点，实际 parse 到 %d 个" % (n, len(pts)))
-    return pts
+def load_brand(root):
+    src = open(
+        os.path.join(root, "crates", "ouuutput-core", "src", "brand.rs"),
+        encoding="utf-8",
+    ).read()
 
+    m_mark = re.search(r"pub const MARK_64:[^=]+=\s*\[(.*?)\];", src, re.S)
+    if not m_mark:
+        raise RuntimeError("brand.rs 里找不到 MARK_64")
+    mark = [(float(a), float(b)) for a, b in re.findall(r"\(\s*([0-9.-]+)\s*,\s*([0-9.-]+)\s*\)", m_mark.group(1))]
 
-def scaled(size, mark):
-    _, _, x0, y0, x1, y1 = _bbox(mark)
-    s = 32.0 / size
-    pad = EXTRA_PAD / 32.0 * size  # 把 32 空间的留白换算到目标尺寸
-    k = min((size - 2 * pad) / (x1 - x0), (size - 2 * pad) / (y1 - y0))
-    ox = (size - (x1 - x0) * k) / 2.0
-    oy = (size - (y1 - y0) * k) / 2.0
-    return [((x - x0) * k + ox, (y - y0) * k + oy) for x, y in mark]
+    m_wedges = re.search(r"pub const WEDGES_64:[^=]+=\s*\[(.*?)\];", src, re.S)
+    if not m_wedges:
+        raise RuntimeError("brand.rs 里找不到 WEDGES_64")
+    wedges = []
+    for block in re.findall(r"&\[(.*?)\]", m_wedges.group(1), re.S):
+        pts = [(float(a), float(b)) for a, b in re.findall(r"\(\s*([0-9.-]+)\s*,\s*([0-9.-]+)\s*\)", block)]
+        wedges.append(pts)
+    if len(wedges) != 6:
+        raise RuntimeError(f"WEDGES_64 预期 6 个扇区，实际 {len(wedges)}")
 
+    m_col = re.search(r"pub const COLORS_DARK:[^=]+=\s*\[(.*?)\];", src, re.S)
+    if not m_col:
+        raise RuntimeError("brand.rs 里找不到 COLORS_DARK")
+    colors = [
+        (int(r, 16), int(g, 16), int(b, 16))
+        for r, g, b in re.findall(r"\(\s*0x([0-9A-Fa-f]+)\s*,\s*0x([0-9A-Fa-f]+)\s*,\s*0x([0-9A-Fa-f]+)\s*\)", m_col.group(1))
+    ]
+    if len(colors) != 6:
+        raise RuntimeError(f"COLORS_DARK 预期 6 色，实际 {len(colors)}")
 
-def _bbox(mark):
-    xs = [p[0] for p in mark]
-    ys = [p[1] for p in mark]
-    return len(mark), 0, min(xs), min(ys), max(xs), max(ys)
+    return mark, wedges, colors
 
 
 def in_poly(poly, x, y):
@@ -55,56 +58,99 @@ def in_poly(poly, x, y):
         xi, yi = poly[i]
         xj, yj = poly[j]
         if (yi > y) != (yj > y):
-            xint = (xj - xi) * (y - yi) / (yj - yi) + xi
-            if x < xint:
+            if x < (xj - xi) * (y - yi) / (yj - yi) + xi:
                 inside = not inside
         j = i
     return inside
 
 
-def render(size, mark):
-    """3x3 超采样，和 tray.rs 的 make_icon() 用同一套判据。"""
-    poly = scaled(size, mark)
-    ss = 3
+def wedge_index(wedges, x, y):
+    for i in range(5, -1, -1):
+        if in_poly(wedges[i], x, y):
+            return i
+    return 0
+
+
+def render_bgra(size, mark, wedges, colors, ss=4):
+    """4x4 超采样抗锯齿，直通 BGRA（非预乘），行序自上而下。"""
     px = bytearray(size * size * 4)
-    r, g, b = FILL_RGB
+    inv = 64.0 / float(size)
+    inv_ss = 1.0 / float(ss)
+    total = ss * ss
+    half_total = total // 2
     for py in range(size):
-        for pxx in range(size):
-            hit = 0
+        row_off = py * size * 4
+        for px_i in range(size):
+            hits = 0
+            sr = sg = sb = 0
             for sy in range(ss):
+                y64 = (py + (sy + 0.5) * inv_ss) * inv
                 for sx in range(ss):
-                    if in_poly(poly, pxx + (sx + 0.5) / ss, py + (sy + 0.5) / ss):
-                        hit += 1
-            a = hit * 255 // (ss * ss)
-            o = (py * size + pxx) * 4
-            px[o], px[o + 1], px[o + 2], px[o + 3] = b, g, r, a  # BGRA
+                    x64 = (px_i + (sx + 0.5) * inv_ss) * inv
+                    if in_poly(mark, x64, y64):
+                        r, g, b = colors[wedge_index(wedges, x64, y64)]
+                        sr += r
+                        sg += g
+                        sb += b
+                        hits += 1
+            if hits:
+                a = min(255, (hits * 255 + half_total) // total)
+                o = row_off + px_i * 4
+                px[o] = (sb + hits // 2) // hits
+                px[o + 1] = (sg + hits // 2) // hits
+                px[o + 2] = (sr + hits // 2) // hits
+                px[o + 3] = a
     return bytes(px)
 
 
-def ico_image(size, mark):
-    """ICO 里的单个图像：BITMAPINFOHEADER(高度写双倍) + BGRA 自下而上 + AND 掩码。"""
-    header = struct.pack("<IiiHHIIiiII", 40, size, size * 2, 1, 32, 0, size * size * 4, 0, 0, 0, 0)
-    bgra = render(size, mark)
-    bottom_up = b"".join(bgra[y * size * 4:(y + 1) * size * 4] for y in range(size - 1, -1, -1))
+def encode_png_rgba(size, bgra):
+    rows = []
+    stride = size * 4
+    for y in range(size):
+        row = bytearray([0])
+        base = y * stride
+        for x in range(size):
+            o = base + x * 4
+            row.extend((bgra[o + 2], bgra[o + 1], bgra[o], bgra[o + 3]))
+        rows.append(bytes(row))
+    raw = b"".join(rows)
+
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
+
+
+def ico_entry_data(size, mark, wedges, colors):
+    ss = 2 if size >= 256 else 4
+    bgra = render_bgra(size, mark, wedges, colors, ss=ss)
+    if size >= 256:
+        return encode_png_rgba(size, bgra)
+    stride = size * 4
+    bottom_up = b"".join(bgra[y * stride : (y + 1) * stride] for y in range(size - 1, -1, -1))
     mask_row = ((size + 31) // 32) * 4
+    header = struct.pack("<IIIHHIIIIII", 40, size, size * 2, 1, 32, 0, len(bottom_up), 0, 0, 0, 0)
     return header + bottom_up + b"\x00" * (mask_row * size)
 
 
-def build(path, mark):
-    imgs = [ico_image(s, mark) for s in SIZES]
-    out = struct.pack("<HHH", 0, 1, len(imgs))
-    offset = 6 + 16 * len(imgs)
-    for s, data in zip(SIZES, imgs):
-        out += struct.pack("<BBBBHHII", s % 256, s % 256, 0, 0, 1, 32, len(data), offset)
-        offset += len(data)
-    for data in imgs:
-        out += data
+def build(path, mark, wedges, colors):
+    imgs = [ico_entry_data(s, mark, wedges, colors) for s in SIZES]
+    out = bytearray(struct.pack("<HHH", 0, 1, len(SIZES)))
+    offset = 6 + 16 * len(SIZES)
+    for size, img in zip(SIZES, imgs):
+        dim = 0 if size >= 256 else size
+        out += struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(img), offset)
+        offset += len(img)
+    for img in imgs:
+        out += img
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "wb") as f:
         f.write(out)
-    print("写出 %s (%d bytes, sizes=%s, 轮廓 %d 点)" % (path, len(out), SIZES, len(mark)))
+    print(f"写出 {path} ({len(out)} bytes, sizes={SIZES}, 轮廓 {len(mark)} 点, 6 色扇区)")
 
 
 if __name__ == "__main__":
     root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-    build(os.path.join(root, "assets", "ouuutput.ico"), load_mark(root))
+    mark, wedges, colors = load_brand(root)
+    build(os.path.join(root, "assets", "ouuutput.ico"), mark, wedges, colors)

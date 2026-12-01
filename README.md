@@ -1,6 +1,6 @@
 # ouuutput 输入法 —— 低延迟、全本地的语音输入法
 
-**Windows 10/11 x64** · **MIT License** · **Rust 主体 + Python ASR 子进程** · 版本 `0.4.2`
+**Windows 10/11 x64** · **MIT License** · **Rust 主体 + Python ASR 子进程** · 版本 `0.4.3`
 
 按住热键说话，松开上屏；文字在说话过程中逐字出现，自带标点、阿拉伯数字归一化和热词。
 识别与标点全部在本机完成，**运行期不联网**。
@@ -22,13 +22,13 @@
 
 | 项 | 值 |
 |---|---|
-| 版本 | `0.4.2` |
-| 发布 | [Cloudflare R2 直链 v0.4.2](https://media.ouuut.com/ouuutput/releases/v0.4.2/ouuutput-0.4.2-win64.zip) · [GitHub Release v0.4.2](https://github.com/nakamotosai/ouuutput/releases/tag/v0.4.2) · `dist\ouuutput-0.4.2-win64.zip` |
+| 版本 | `0.4.3` |
+| 发布 | [Cloudflare R2 直链 v0.4.2](https://media.ouuut.com/ouuutput/releases/v0.4.2/ouuutput-0.4.2-win64.zip) · [GitHub Release v0.4.2](https://github.com/nakamotosai/ouuutput/releases/tag/v0.4.2) · `dist\ouuutput-0.4.3-win64.zip`（本地已打好） |
 | 官网 | [https://input.ouuut.com/](https://input.ouuut.com/)（正式发版由 `scripts/release.ps1` 自动推送 R2 并同步官网） |
-| 源码 | `F:\projects\ouuutput` · v0.4.2 |
+| 源码 | `F:\projects\ouuutput` · v0.4.3 |
 | 接手 | [HANDOFF.md](HANDOFF.md) · [PLAN-NEXT.md](PLAN-NEXT.md) · [CHANGELOG.md](CHANGELOG.md) |
 
-本轮完成:1 修复便携包 `start.bat` / `run.bat` 单行 `if/else` 缺括号导致的 100% 误报 `bundled python not found` 以及 LF 换行问题;2 直接双击 `ouuutput.exe` 默认安静常驻托盘(不再打印帮助后立刻退出),启动失败弹出明确提示框;3 修复英文缩略词大小写错乱(`don'T` → `don't`)与撇号误粘连(`it'sa` → `it's A`);4 便携包与文档明确标注仅支持中文与英文(zh-en),修正配置示例过时注释。
+本轮完成:1 新增原生四步「首次使用新手引导」向导（环境体检与一键补齐缺失依赖/模型、快捷键实时试按、视觉反馈预览与真机试说教学），并在托盘维护工具里提供重开入口；2 录音视觉反馈全局默认统一为「流光光晕（`halo`）」；3 全端（系统托盘 / 托盘浮窗 / 新手引导 / exe 资源图标）统一换装新版 `ouuut.com` 六色手绘 O 标，并修复 HiDPI Direct2D 二次缩放裁切问题。
 **唯一 next**:评估**定稿阶段**标点位置的模型上限。现役 `sherpa-onnx` 只发布一个中文标点模型,
 190 句真实语料抽查 189/190 合理,唯一失误是 `你去实际,看它的真实报错记录`
 (逗号把「实际」和「看」切开)—— 属模型断句精度,不是流式 bug,不能靠加规则修。

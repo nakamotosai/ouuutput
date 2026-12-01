@@ -117,6 +117,7 @@ pub const HALO_OPACITY_CONF: [&str; 3] = ["0.52", "0.8", "0.98"];
 pub(crate) const ID_RELEASE_KEYS: usize = 19;
 pub(crate) const ID_UNDO_LAST: usize = 20;
 pub(crate) const ID_RESTART: usize = 21;
+pub(crate) const ID_ONBOARD: usize = 22;
 pub(crate) const ID_HOTKEY_BASE: usize = 100;
 
 /// 托盘菜单里可以点的开关。
@@ -171,6 +172,8 @@ pub enum TrayToggle {
     ReleaseKeys,
     /// 重置悬浮声波位置到默认任务栏上方居中
     ResetOrbPos,
+    /// 重新打开新手启动教学引导窗口
+    OpenOnboard,
 }
 
 /// 热键候选表 —— 托盘「换热键」子菜单就照这个列。
@@ -203,7 +206,7 @@ static FLAGS: std::sync::Mutex<TrayFlags> = std::sync::Mutex::new(TrayFlags {
     trailing_space: true,
     fix_case: true,
     silence_sec: 15,
-    overlay_mode: 0,
+    overlay_mode: 4,
     halo_tint: 0,
     orb_size_idx: 1,
     ring_size_idx: 1,
@@ -285,7 +288,7 @@ pub(crate) fn snapshot_flags() -> TrayFlags {
         trailing_space: true,
         fix_case: true,
         silence_sec: 15,
-        overlay_mode: 0,
+        overlay_mode: 4,
         edge_tint: 0,
         halo_tint: 0,
         orb_size_idx: 1,
@@ -367,38 +370,6 @@ struct NotifyIconDataW {
     h_balloon_icon: isize,
 }
 
-#[repr(C)]
-struct IconInfo {
-    f_icon: i32,
-    x_hotspot: u32,
-    y_hotspot: u32,
-    hbm_mask: isize,
-    hbm_color: isize,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct BitmapInfoHeader {
-    bi_size: u32,
-    bi_width: i32,
-    bi_height: i32,
-    bi_planes: u16,
-    bi_bit_count: u16,
-    bi_compression: u32,
-    bi_size_image: u32,
-    bi_x_pels: i32,
-    bi_y_pels: i32,
-    bi_clr_used: u32,
-    bi_clr_important: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct BitmapInfo {
-    header: BitmapInfoHeader,
-    colors: [u32; 3],
-}
-
 type WndProc = unsafe extern "system" fn(isize, u32, usize, isize) -> isize;
 
 #[repr(C)]
@@ -467,20 +438,6 @@ extern "system" {
     fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
 }
 
-#[link(name = "gdi32")]
-extern "system" {
-    fn CreateDIBSection(
-        hdc: isize,
-        bmi: *const BitmapInfo,
-        usage: u32,
-        bits: *mut *mut u8,
-        section: isize,
-        offset: u32,
-    ) -> isize;
-    fn CreateBitmap(width: i32, height: i32, planes: u32, bits_per_pel: u32, bits: *const u8) -> isize;
-    fn CreateIconIndirect(info: *const IconInfo) -> isize;
-    fn DeleteObject(obj: isize) -> i32;
-}
 
 fn wide(s: &str) -> Vec<u16> {
     let mut v: Vec<u16> = s.encode_utf16().collect();
@@ -531,7 +488,7 @@ impl Tray {
                     let _ = tx.send(false);
                     return;
                 }
-                let icon = make_icon();
+                let icon = crate::brand::make_hicon(32, crate::brand::taskbar_is_dark());
                 let mut nid = new_nid(hwnd);
                 nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
                 nid.u_callback_message = WM_TRAY;
@@ -559,7 +516,7 @@ impl Tray {
                     Shell_NotifyIconW(NIM_DELETE, &mut nid);
                 }
                 if icon != 0 {
-                    DeleteObject(icon);
+                    crate::brand::DestroyIcon(icon);
                 }
             })
             .ok()?;
@@ -861,6 +818,7 @@ fn queue_toggle(id: usize) {
         ID_RELEASE_KEYS => Some(TrayToggle::ReleaseKeys),
         ID_UNDO_LAST => Some(TrayToggle::UndoLast),
         ID_ORB_RESET => Some(TrayToggle::ResetOrbPos),
+        ID_ONBOARD => Some(TrayToggle::OpenOnboard),
         _ if id >= ID_OVERLAY_BASE && id <= ID_OVERLAY_BASE + 5 => {
             Some(TrayToggle::SetOverlayMode(id - ID_OVERLAY_BASE))
         }
@@ -923,135 +881,4 @@ unsafe fn request_exit() {
     if tid != 0 {
         PostThreadMessageW(tid, 0x0012, 0, 0); // WM_QUIT
     }
-}
-
-/// 自己画一个 32x32 的 ouuut 标记图标（3x3 超采样抗锯齿）。
-///
-/// 形状 = 品牌字标里那个手绘 `o`（`ouuut-mark-square.svg` 的轮廓，矢量化自桌面手稿，
-/// 与品牌参考 PNG 的形状 IoU 0.983）。轮廓数据 `MARK` 是**唯一真相源**：
-/// `tools/make_icon.py` 直接从这里解析，不另存一份，免得多一处要同步的手抄版。
-unsafe fn make_icon() -> isize {
-    const S: i32 = 32;
-    let mut bits_ptr: *mut u8 = ptr::null_mut();
-    let bmi = BitmapInfo {
-        header: BitmapInfoHeader {
-            bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
-            bi_width: S,
-            bi_height: -S,
-            bi_planes: 1,
-            bi_bit_count: 32,
-            bi_compression: 0,
-            bi_size_image: (S * S * 4) as u32,
-            ..Default::default()
-        },
-        colors: [0; 3],
-    };
-    let dib = CreateDIBSection(0, &bmi, 0, &mut bits_ptr, 0, 0);
-    if dib == 0 || bits_ptr.is_null() {
-        return 0;
-    }
-    let poly = mark_outline();
-    const SS: i32 = 3;
-    for py in 0..S {
-        for px in 0..S {
-            let mut hit = 0;
-            for sy in 0..SS {
-                for sx in 0..SS {
-                    let x = px as f32 + (sx as f32 + 0.5) / SS as f32;
-                    let y = py as f32 + (sy as f32 + 0.5) / SS as f32;
-                    if in_poly(&poly, x, y) {
-                        hit += 1;
-                    }
-                }
-            }
-            let a = (hit * 255 / (SS * SS)) as u8;
-            // BGRA：纸白 #F5F3ED（品牌手绘标记的米白，深色任务栏上清晰）
-            let o = ((py * S + px) * 4) as usize;
-            *bits_ptr.add(o) = 237; // B
-            *bits_ptr.add(o + 1) = 243; // G
-            *bits_ptr.add(o + 2) = 245; // R
-            *bits_ptr.add(o + 3) = a;
-        }
-    }
-    let mask = CreateBitmap(S, S, 1, 1, ptr::null());
-    let info = IconInfo {
-        f_icon: 1,
-        x_hotspot: 0,
-        y_hotspot: 0,
-        hbm_mask: mask,
-        hbm_color: dib,
-    };
-    let icon = CreateIconIndirect(&info);
-    if mask != 0 {
-        DeleteObject(mask);
-    }
-    if dib != 0 {
-        DeleteObject(dib);
-    }
-    icon
-}
-
-/// ouuut 标记的轮廓：1000×1000 坐标系、单一环形体（even-odd 判内外）。
-/// 来源 `F:/projects/ouuut-brand/logo/ouuut-mark-square.svg`；改标记就重跑
-/// `tools/ouuut_mark_to_code.py` 重新生成这一段。
-const MARK: [(f32, f32); 112] = [
-    (427.02, 120.00), (393.91, 140.80), (354.70, 173.52), (327.62, 203.68), (305.84, 234.55), (285.35, 270.51),
-    (270.86, 304.96), (258.18, 351.46), (251.53, 392.39), (250.21, 437.27), (254.05, 480.73), (262.93, 522.99),
-    (276.96, 564.72), (295.68, 603.12), (318.22, 636.91), (342.68, 664.16), (374.53, 690.64), (396.23, 704.73),
-    (419.13, 716.73), (443.06, 726.50), (467.88, 733.86), (496.67, 739.20), (527.79, 742.47), (584.75, 740.93),
-    (614.30, 735.98), (643.21, 728.11), (670.48, 717.53), (690.04, 706.45), (706.85, 693.39), (719.85, 680.55),
-    (726.69, 671.13), (738.75, 648.85), (748.96, 613.38), (751.93, 574.46), (749.12, 534.30), (740.13, 484.94),
-    (721.79, 427.94), (705.74, 394.33), (687.61, 364.89), (662.30, 332.80), (635.40, 308.65), (607.55, 290.95),
-    (577.13, 278.69), (545.04, 271.89), (512.21, 270.57), (479.54, 274.75), (447.95, 284.46), (416.17, 300.06),
-    (580.29, 154.00), (598.42, 141.09), (611.56, 136.30), (632.18, 135.58), (650.11, 140.96), (670.88, 150.60),
-    (702.07, 168.04), (731.66, 188.13), (757.20, 208.95), (780.44, 232.08), (801.62, 257.14), (821.27, 284.10),
-    (831.80, 301.07), (848.11, 333.41), (858.60, 359.09), (866.88, 385.48), (873.44, 416.31), (877.68, 445.78),
-    (879.08, 472.63), (877.59, 499.24), (872.24, 527.67), (867.82, 542.46), (857.90, 567.16), (847.14, 587.28),
-    (832.47, 608.60), (811.34, 634.71), (708.94, 741.85), (639.89, 809.31), (610.96, 834.49), (584.30, 852.40),
-    (556.71, 865.98), (531.10, 874.45), (504.77, 878.93), (473.16, 879.81), (439.09, 876.34), (402.29, 868.48),
-    (367.05, 857.33), (340.48, 846.06), (306.92, 828.38), (273.73, 805.85), (243.90, 781.34), (219.80, 757.05),
-    (198.17, 730.52), (177.66, 699.87), (160.03, 667.47), (146.67, 637.16), (135.95, 604.71), (127.92, 569.44),
-    (122.90, 533.57), (120.93, 499.31), (122.41, 464.41), (127.26, 429.83), (135.31, 395.83), (146.40, 362.65),
-    (162.28, 326.61), (179.22, 296.01), (199.23, 266.22), (218.10, 243.00), (242.43, 217.39), (287.53, 180.28),
-    (317.69, 161.56), (360.71, 140.68), (396.72, 127.82), (427.02, 120.00),
-];
-
-/// 把 1000 空间的轮廓缩放进 32×32 图标坐标（留边距，托盘里不顶到边）。
-fn mark_outline() -> [(f32, f32); MARK.len()] {
-    const S: f32 = 32.0;
-    const PAD: f32 = 2.0;
-    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-    for &(x, y) in MARK.iter() {
-        x0 = x0.min(x);
-        y0 = y0.min(y);
-        x1 = x1.max(x);
-        y1 = y1.max(y);
-    }
-    let scale = ((S - 2.0 * PAD) / (x1 - x0)).min((S - 2.0 * PAD) / (y1 - y0));
-    let ox = (S - (x1 - x0) * scale) * 0.5;
-    let oy = (S - (y1 - y0) * scale) * 0.5;
-    let mut out = [(0.0f32, 0.0f32); MARK.len()];
-    for (i, &(x, y)) in MARK.iter().enumerate() {
-        out[i] = (ox + (x - x0) * scale, oy + (y - y0) * scale);
-    }
-    out
-}
-
-/// even-odd 判点是否在多边形内（单环形体；自交处按奇偶翻转，正好是「环」）。
-fn in_poly(poly: &[(f32, f32)], x: f32, y: f32) -> bool {
-    let n = poly.len();
-    let mut inside = false;
-    let mut j = n - 1;
-    for i in 0..n {
-        let (xi, yi) = poly[i];
-        let (xj, yj) = poly[j];
-        if (yi > y) != (yj > y) {
-            let xint = (xj - xi) * (y - yi) / (yj - yi) + xi;
-            if x < xint {
-                inside = !inside;
-            }
-        }
-        j = i;
-    }
-    inside
 }

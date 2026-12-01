@@ -42,7 +42,7 @@ Start-Sleep -Milliseconds 300
 [System.Windows.Forms.SendKeys]::SendWait("{DEL}")
 Start-Sleep -Milliseconds 500
 Write-Output "=== 空文档读回（应为空）: [$(ReadNote)]"
-$p = Start-Process -FilePath $exe -ArgumentList @("run","--log-dir","$env:TEMP\e2e_logs") -PassThru -WindowStyle Hidden -RedirectStandardOutput $log -RedirectStandardError "$env:TEMP\run_e2e.err"
+$p = Start-Process -FilePath $exe -ArgumentList @("run","--no-onboard","--log-dir","$env:TEMP\e2e_logs") -PassThru -WindowStyle Hidden -RedirectStandardOutput $log -RedirectStandardError "$env:TEMP\run_e2e.err"
 for ($i = 0; $i -lt 90; $i++) { Start-Sleep -Milliseconds 500; if ((Get-Content $log -Raw -Encoding UTF8 -ErrorAction SilentlyContinue) -match "就绪") { break } }
 Write-Output "--- 按下右Ctrl + 播放 0.wav ---"
 [K]::Key(0xA3, $false)

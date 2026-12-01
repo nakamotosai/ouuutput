@@ -23,7 +23,7 @@ if (-not (Test-Path -LiteralPath $exe)) { Write-Error "找不到 ouuutput.exe：
 $log = "$env:TEMP\ouuutput_run.log"
 Remove-Item -LiteralPath $log -ErrorAction SilentlyContinue
 
-$p = Start-Process -FilePath $exe -ArgumentList @("run","--log-dir","$env:TEMP\hotkey_logs") -PassThru -WindowStyle Hidden -RedirectStandardOutput $log -RedirectStandardError "$env:TEMP\ouuutput_run.err"
+$p = Start-Process -FilePath $exe -ArgumentList @("run","--no-onboard","--log-dir","$env:TEMP\hotkey_logs") -PassThru -WindowStyle Hidden -RedirectStandardOutput $log -RedirectStandardError "$env:TEMP\ouuutput_run.err"
 Write-Output "started run pid=$($p.Id)"
 
 for ($i = 0; $i -lt 80; $i++) {

@@ -8,6 +8,7 @@
 pub mod asr;
 pub mod audio;
 pub mod autostart;
+pub mod brand;
 pub mod caretctx;
 pub mod config;
 pub mod context;
@@ -15,6 +16,7 @@ pub mod corpus;
 pub mod hotkey;
 pub mod inject;
 pub mod metrics;
+pub mod onboarding;
 pub mod overlay;
 pub mod pebrel;
 pub mod single;

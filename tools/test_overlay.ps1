@@ -46,7 +46,7 @@ New-Item -ItemType Directory -Force -Path $shotDir, $runDir | Out-Null
 $np = Start-TestNotepad
 Write-Output "notepad up"
 
-$p = Start-Process -FilePath $exe -ArgumentList @("run","--log-dir",$runDir) -PassThru -WindowStyle Hidden -RedirectStandardOutput $log -RedirectStandardError "$env:TEMP\ouuutput_overlay.err"
+$p = Start-Process -FilePath $exe -ArgumentList @("run","--no-onboard","--log-dir",$runDir) -PassThru -WindowStyle Hidden -RedirectStandardOutput $log -RedirectStandardError "$env:TEMP\ouuutput_overlay.err"
 Write-Output "ouuutput run pid=$($p.Id)"
 
 for ($i = 0; $i -lt 90; $i++) {

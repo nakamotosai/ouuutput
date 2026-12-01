@@ -16,7 +16,7 @@ use crate::tray::{
     ID_CTX_VERBOSE, ID_EDGE_FPS_BASE, ID_EDGE_PEAK_BASE, ID_EDGE_SPEED_BASE, ID_EDGE_SPREAD_BASE,
     ID_EDGE_TINT_BASE, ID_EXIT, ID_FIX_CASE, ID_HALO_OPACITY_BASE, ID_HALO_SPEED_BASE,
     ID_HALO_SPREAD_BASE, ID_HALO_TINT_BASE, ID_HOTKEY_BASE, ID_LEADING_SPACE, ID_MERGE_TERMS,
-    ID_ORB_RESET, ID_ORB_SIZE_BASE, ID_OVERLAY_BASE, ID_PUNCT_SPACE, ID_RELEASE_KEYS,
+    ID_ONBOARD, ID_ORB_RESET, ID_ORB_SIZE_BASE, ID_OVERLAY_BASE, ID_PUNCT_SPACE, ID_RELEASE_KEYS,
     ID_RESTART, ID_RING_SENS_BASE, ID_RING_SIZE_BASE, ID_SHOW_CONSOLE, ID_SILENCE_BASE,
     ID_TRAILING_SPACE, ID_UNDO_LAST, INDICATOR_SIZE_NAMES, RING_SENS_NAMES, SILENCE_CHOICES,
     TrayFlags,
@@ -401,7 +401,7 @@ fn build_layout(f: &TrayFlags, open: Option<Drawer>, title_ver: &str) -> Layout 
 
     // 1) 状态头（Header）
     w.push(Widget {
-        rect: RectF { l: inner_l + 2.0, t: y + 4.0, r: inner_l + 30.0, b: y + 32.0 },
+        rect: RectF { l: inner_l + 1.0, t: y + 3.0, r: inner_l + 31.0, b: y + 33.0 },
         kind: WidgetKind::BrandBadge,
         action: None,
     });
@@ -883,7 +883,7 @@ fn build_layout(f: &TrayFlags, open: Option<Drawer>, title_ver: &str) -> Layout 
 
     // 6) 维护与排障工具（折叠抽屉）
     let tools_open = open == Some(Drawer::Tools);
-    let tools_h = if tools_open { 108.0 } else { 38.0 };
+    let tools_h = if tools_open { 138.0 } else { 38.0 };
     w.push(Widget {
         rect: RectF { l: inner_l, t: y, r: inner_r, b: y + tools_h },
         kind: WidgetKind::CardBg,
@@ -925,6 +925,12 @@ fn build_layout(f: &TrayFlags, open: Option<Drawer>, title_ver: &str) -> Layout 
                 action: Some(act),
             });
         }
+        let gy = ty + 7.0 + 2.0 * 30.0;
+        w.push(Widget {
+            rect: RectF { l: inner_l + 10.0, t: gy, r: inner_r - 10.0, b: gy + 25.0 },
+            kind: WidgetKind::ToolBtn { text: "重新打开新手引导".into() },
+            action: Some(Action::CommandClose(ID_ONBOARD)),
+        });
     }
     y += tools_h + 10.0;
 
@@ -1117,8 +1123,8 @@ struct MenuState {
     dark: bool,
     flags: TrayFlags,
     layout: Layout,
-    canvas: Option<MenuCanvas>,
     rt: Option<MenuRt>,
+    canvas: Option<MenuCanvas>,
     tracking_leave: bool,
     /// 记录打开抽屉前或点选时的底部基准，避免每次展开让底边飞出屏幕。
     anchor_pt: Point,
@@ -1136,8 +1142,8 @@ impl MenuState {
             dark: system_is_dark(),
             flags,
             layout,
-            canvas: None,
             rt: None,
+            canvas: None,
             tracking_leave: false,
             anchor_pt: Point::default(),
         }
@@ -1176,8 +1182,9 @@ fn ensure_rt(st: &mut MenuState) -> bool {
                 format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
                 alphaMode: d2dc::D2D1_ALPHA_MODE_PREMULTIPLIED,
             },
-            dpiX: 0.0,
-            dpiY: 0.0,
+            // 固定 96 DPI：所有几何和字号均已按 GetDpiForWindow(hwnd)/96 手动缩放，避免 HiDPI 二次放大裁切。
+            dpiX: 96.0,
+            dpiY: 96.0,
             usage: d2d::D2D1_RENDER_TARGET_USAGE_NONE,
             minLevel: d2d::D2D1_FEATURE_LEVEL_DEFAULT,
         };
@@ -1545,67 +1552,7 @@ fn render_and_present(hwnd: isize) {
                     }
                 }
                 WidgetKind::BrandBadge => {
-                    let rr = d2d::D2D1_ROUNDED_RECT { rect: rect_s, radiusX: 8.0 * s, radiusY: 8.0 * s };
-                    let stops = [
-                        d2dc::D2D1_GRADIENT_STOP { position: 0.0, color: argb(0xFF25_63EB) },
-                        d2dc::D2D1_GRADIENT_STOP { position: 1.0, color: argb(0xFF06_B6D4) },
-                    ];
-                    match target.CreateGradientStopCollection(&stops, d2d::D2D1_GAMMA_2_2, d2d::D2D1_EXTEND_MODE_CLAMP) {
-                        Ok(coll) => match target.CreateLinearGradientBrush(
-                            &d2d::D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                                startPoint: d2dc::D2D_POINT_2F { x: rect_s.left, y: rect_s.top },
-                                endPoint: d2dc::D2D_POINT_2F { x: rect_s.right, y: rect_s.bottom },
-                            },
-                            None,
-                            &coll,
-                        ) {
-                            Ok(gb) => target.FillRoundedRectangle(&rr, &gb),
-                            Err(e) => eprintln!("[ouuutput][tray_menu] badge CreateLinearGradientBrush failed: {e}"),
-                        },
-                        Err(e) => eprintln!("[ouuutput][tray_menu] badge CreateGradientStopCollection failed: {e}"),
-                    }
-                    // 矢量麦克风图标
-                    if let Some(wb) = solid_brush(target, &argb(0xFFFF_FFFF), "badge_mic") {
-                        let cx = (rect_s.left + rect_s.right) * 0.5;
-                        let cy = (rect_s.top + rect_s.bottom) * 0.5;
-                        let cap = d2d::D2D1_ROUNDED_RECT {
-                            rect: d2dc::D2D_RECT_F {
-                                left: cx - 3.2 * s,
-                                top: cy - 7.5 * s,
-                                right: cx + 3.2 * s,
-                                bottom: cy + 1.5 * s,
-                            },
-                            radiusX: 3.2 * s,
-                            radiusY: 3.2 * s,
-                        };
-                        target.FillRoundedRectangle(&cap, &wb);
-                        let arc_r = d2dc::D2D_RECT_F {
-                            left: cx - 5.6 * s,
-                            top: cy - 2.0 * s,
-                            right: cx + 5.6 * s,
-                            bottom: cy + 4.5 * s,
-                        };
-                        target.DrawRoundedRectangle(
-                            &d2d::D2D1_ROUNDED_RECT { rect: arc_r, radiusX: 5.5 * s, radiusY: 5.0 * s },
-                            &wb,
-                            1.5 * s,
-                            None,
-                        );
-                        target.DrawLine(
-                            d2dc::D2D_POINT_2F { x: cx, y: cy + 4.5 * s },
-                            d2dc::D2D_POINT_2F { x: cx, y: cy + 7.6 * s },
-                            &wb,
-                            1.6 * s,
-                            None,
-                        );
-                        target.DrawLine(
-                            d2dc::D2D_POINT_2F { x: cx - 3.5 * s, y: cy + 7.6 * s },
-                            d2dc::D2D_POINT_2F { x: cx + 3.5 * s, y: cy + 7.6 * s },
-                            &wb,
-                            1.6 * s,
-                            None,
-                        );
-                    }
+                    crate::brand::draw_d2d_mark(target, rect_s, st.dark);
                 }
                 WidgetKind::StatusDot => {
                     if let Some(b) = solid_brush(target, &argb(pal.ok), "status_dot") {

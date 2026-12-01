@@ -7,6 +7,25 @@
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-01
+
+### Added
+
+- **首次启动新手教学向导（`OuuutputOnboardWnd`）**：纯原生 Fluent 11 Direct2D + DirectWrite 四步引导窗口，首次启动自动弹出，也可在托盘「维护与排障工具 → 重新打开新手引导」或执行 `ouuutput onboard` 随时打开：
+  1. **环境体检与一键补齐**：实时检测 Python 运行时、`sherpa-onnx`/`numpy`、默认中英流式与标点模型、麦克风设备；源码运行或缺失项时支持一键自动安装依赖 / 下载模型并复检。
+  2. **指定说话快捷键（实时试按验证）**：7 档常用快捷键卡片一键切换并落盘，现场按住/松开实时亮灯验证按键响应（不往其他窗口误打字）。
+  3. **选择录音视觉反馈（默认「流光光晕」）**：默认选中流光光晕 + 8 档渐变色点，支持切换白环 / 悬浮声波 / 关闭，点击立即亮屏预览 2.6 秒。
+  4. **真机试说上手 & 开机自启**：向导内建实时语音试说框，按住热键说话即可亲眼看到逐字流式上屏与自动标点（不往外部窗口打字），附日常速查卡与一键开启开机自启；完成后写回 `onboarded = true`。
+
+### Changed
+
+- **录音视觉反馈全面统一默认「流光光晕（`halo`）」**：`OVERLAY_MODE`、`TrayFlags` 初始值与新手引导默认选中项均对齐为 `halo`（电光蓝）。
+- **全产品统一换装新版 `ouuut.com` 六色品牌标**：新增共享模块 `crates/ouuutput-core/src/brand.rs`（同步 `ouuut-mark-square.svg` 和色六景手绘 O 轮廓与深浅色板），同步替换系统托盘图标（自适应任务栏深浅主题）、托盘弹出菜单顶栏、新手引导顶栏与任务栏图标，并重绘 `assets/ouuutput.ico`（16–256px）通过 `crates/ouuutput-cli/build.rs` 嵌入 `ouuutput.exe`。
+
+### Fixed
+
+- **HiDPI 下 Direct2D 浮窗二次放大裁切与图标句柄清理**：将 `onboarding.rs` 与 `tray_menu.rs` 的 `CreateDCRenderTarget` 基准 DPI 固定为 `96.0`（避免与手算 `GetDpiForWindow/96` 叠乘），补齐 `SetProcessDpiAwarenessContext`（Per-Monitor V2），并将 `tray.rs` 退出释放 `HICON` 从 `DeleteObject` 改为 `DestroyIcon`。
+
 ## [0.4.2] - 2026-12-01
 
 ### Fixed

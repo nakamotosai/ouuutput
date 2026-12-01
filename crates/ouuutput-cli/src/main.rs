@@ -18,6 +18,7 @@ use anyhow::{Context, Result};
 use ouuutput_core::asr::{Msg, Sidecar};
 use ouuutput_core::corpus::Corpus;
 use ouuutput_core::config::{self, Settings};
+use ouuutput_core::onboarding::{self, CaptureMode as ObCapture, EnvCheck, OnboardEvent, OnboardInit};
 use ouuutput_core::overlay::{EdgeTint, GlowConfig, HaloTint, Overlay, GLOW_CONFIG};
 use ouuutput_core::tray::Tray;
 use ouuutput_core::{
@@ -62,6 +63,7 @@ fn usage() {
          ouuutput render \"一段文字\"                只跑 ITN + 标点 + 润色\n  \
          ouuutput config                           打印当前生效的配置\n  \
          ouuutput overlay-demo [--mode orb|ring|halo] [--seconds N]  预览悬浮显示\n  \
+         ouuutput onboard                          打开首次使用新手引导向导\n  \
          ouuutput run [options]                    常驻：按住热键说话，松开上屏\n  \
          ouuutput release-keys                     释放卡住的修饰键（键盘失灵时用）\n  \
          ouuutput selftest inject <text>           只测上屏路径\n\n\
@@ -80,8 +82,10 @@ fn usage() {
          --hold                 按住说话（默认）\n  \
          --device <NAME>        指定麦克风（默认系统默认设备）\n  \
          --no-stream            不逐字上屏：流式阶段一个字都不打，松手定稿时整句一次性打字\n  \
-         --overlay-mode <M>     悬浮显示：off / orb（悬浮声波）/ ring（纯白流体圆环）/ halo（流光光晕）\n  \
+         --overlay-mode <M>     悬浮显示：halo（流光光晕，默认）/ ring（白环）/ orb（声波）/ off\n  \
          --no-tray              关掉系统托盘图标\n  \
+         --onboard              强制打开首次使用新手引导向导\n  \
+         --no-onboard           跳过首次使用新手引导向导\n  \
          --show-console         不自动收起控制台窗口\n  \
          --lazy-mic             按需开麦（默认常驻预热，避免吞掉开头）\n  \
          --max-backspace <N>    流式修正安全阀(默认 8)\n  \
@@ -145,10 +149,8 @@ static FIX_CASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 static SILENCE_SEC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(15);
 /// 悬浮条开关。**默认关** —— 用户的文字本来就逐字上屏到光标处，
 /// 悬浮条再显示一遍是重复信息，还挡视线。
-/// 悬浮显示方式：0=关 1=细条 2=悬浮球 3=屏幕边缘光。**互斥** —— 一次只显示一个。
-/// 用 u32 而不是 bool：用户要的是"细条/球/边缘光/都不显示"四选一。
-static OVERLAY_MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-/// 当前热键的配置写法（托盘菜单打勾用）。候选表里都是 &'static str，直接存引用即可。
+/// 悬浮显示方式：0=关 2=悬浮声波 4=流光光晕（默认） 5=纯白流体圆环。**互斥** —— 一次只显示一个。
+static OVERLAY_MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(4);
 static CUR_HOTKEY: std::sync::Mutex<&'static str> = std::sync::Mutex::new("rightctrl");
 
 /// 把按键名变成人话（托盘标题、提示里用）。
@@ -1094,6 +1096,8 @@ struct Ui<'a> {
     /// 和 `focus_ok` 分开是有意的:那个防的是"打进错的窗口",这个防的是
     /// "用户已经在改这段字了,别跟他抢光标"。
     user_ok: bool,
+    /// 本句开始时向导处于「第 4 步试说」模式：整句（含迟到的尾部与定稿）只进向导试说框，绝不注入外部应用。
+    practice: bool,
 }
 
 /// 换句收尾。组合态会在这一步把上一版组合串从应用里清掉(它挂着的时候应用是把
@@ -1171,7 +1175,8 @@ fn handle_msg(m: Msg, wr: &mut inject::StreamWriter, ui: &Ui) -> bool {
             if let Some(l) = ui.log {
                 l.line(&format!("P {ms:6}ms  {text}   [raw] {raw}  ({rms:.1}ms)"));
             }
-            if ui.dry {
+            if ui.practice || onboarding::capture_mode() == ObCapture::SpeechPractice {
+                onboarding::push_speech(false, &text);
                 println!("[{ms:6}ms] partial: {text}   (渲染 {rms:.1}ms | 原文 {raw})");
             } else if !inject_ok {
                 // 焦点守卫中止 / 用户已经自己动手:一个字都不再打。
@@ -1200,7 +1205,8 @@ fn handle_msg(m: Msg, wr: &mut inject::StreamWriter, ui: &Ui) -> bool {
             if let Some(l) = ui.log {
                 l.line(&format!("F {ms:6}ms  ({reason})  {text}   [raw] {raw}"));
             }
-            if ui.dry {
+            if ui.practice || onboarding::capture_mode() == ObCapture::SpeechPractice {
+                onboarding::push_speech(true, &text);
                 println!("[{ms:6}ms] FINAL({reason}): {text}");
                 if raw != text {
                     println!("[{ms:6}ms]   ASR 原文: {raw}");
@@ -1277,11 +1283,13 @@ fn handle_msg(m: Msg, wr: &mut inject::StreamWriter, ui: &Ui) -> bool {
         Msg::Error { msg } => {
             // 识别这一句失败了、也不会有 final:组合态必须现在收掉 —— 但**提交**
             // 已经显示出来的那一版,不许把它丢掉(2026-11-02 用户要求)。
-            if let Err(e) = wr.commit_shown() {
-                if let Some(l) = ui.log {
-                    l.line(&format!("! 提交已显示的组合串失败: {e}"));
+            if !ui.practice {
+                if let Err(e) = wr.commit_shown() {
+                    if let Some(l) = ui.log {
+                        l.line(&format!("! 提交已显示的组合串失败: {e}"));
+                    }
+                    eprintln!("[inject] 提交组合串失败: {e}");
                 }
-                eprintln!("[inject] 提交组合串失败: {e}");
             }
             eprintln!("[asr] 错误: {msg}");
         }
@@ -1324,7 +1332,7 @@ fn cmd_replay(args: &[String], a: &Args) -> Result<()> {
         side.send_audio(chunk)?;
         side.drain(&mut buf);
         for m in buf.drain(..) {
-            let ui = Ui { log: None, dry, max_bs, t0, focus_ok: true, user_ok: true };
+            let ui = Ui { log: None, dry, max_bs, t0, focus_ok: true, user_ok: true, practice: false };
             handle_msg(m, &mut wr, &ui);
         }
         // 按采样的真实节奏喂（半速，够逼近实时又不至于太慢）
@@ -1341,7 +1349,7 @@ fn cmd_replay(args: &[String], a: &Args) -> Result<()> {
                 // 只看 final 决定结束
             }
             let is_final = matches!(m, Msg::Final { .. });
-            let ui = Ui { log: None, dry, max_bs, t0, focus_ok: true, user_ok: true };
+            let ui = Ui { log: None, dry, max_bs, t0, focus_ok: true, user_ok: true, practice: false };
             handle_msg(m, &mut wr, &ui);
             if is_final {
                 got_final = true;
@@ -2194,6 +2202,7 @@ fn worker(
     let mut guard_hwnd: isize = 0;
     // 上一句:**在哪个窗口**、**净上屏了几个字**(供"收回上一句"用)。
     let mut last_undo: Option<(isize, usize)> = None;
+    let mut practice_utterance = false;
     // 本句开始时的计数快照(计数是累计的,差额才是这一句真正打上去的字数)。
     let typed0: usize = 0;
     let bs0: usize = 0;
@@ -2329,9 +2338,14 @@ fn worker(
         };
         match ev {
             Some(hotkey::HookEvent::Down) => {
+                let ob_cap = onboarding::capture_mode();
+                if ob_cap != ObCapture::Off {
+                    onboarding::notify_hotkey(true);
+                }
+                if ob_cap == ObCapture::HotkeyTest {
+                    continue;
+                }
                 let mut start = if o.toggle { !recording } else { true };
-                // 看门狗判死过:正好在用户**下一次按下**时重新拉起 sidecar。
-                // 用户不必知道 sidecar 长什么样,「按一下就好」才是他要的语义。
                 if start && side_dead {
                     match o.cfg.spawn() {
                         Ok(s) => {
@@ -2481,9 +2495,11 @@ fn worker(
                     cap_fired = false;
                     cap_waited = None;
                     released_at = None;
-                    corpus.begin();
+                    practice_utterance = ob_cap == ObCapture::SpeechPractice;
+                    if !practice_utterance {
+                        corpus.begin();
+                    }
                     utterances += 1;
-                    // feed 测试模式：新的一句从 wav 头重放（否则第二句只有静音）
                     fst.begin_utterance();
                     println!("[ouuutput] ● 第 {utterances} 句 开始采集");
                     // 录音中用**悬浮球**（只表示"正在听"+波形），细条留给识别出来的文字。
@@ -2501,6 +2517,10 @@ fn worker(
                 }
             }
             Some(hotkey::HookEvent::Up) => {
+                let ob_cap = onboarding::capture_mode();
+                if ob_cap != ObCapture::Off {
+                    onboarding::notify_hotkey(false);
+                }
                 if !o.toggle && recording {
                     recording = false;
                     stage = Stage::Tail;
@@ -2916,6 +2936,7 @@ fn worker(
                 t0,
                 focus_ok: !focus_lost,
                 user_ok: !user_interrupted,
+                practice: practice_utterance,
             };
             if let Msg::Partial { text, raw, .. } = &m {
                 last_text_at = Instant::now();
@@ -2924,43 +2945,44 @@ fn worker(
             }
             // 上下文偏置：定稿时记下这句的**原文**（不是渲染后的文本 ——
             // 渲染层做过标点/空格整形，拿来抽术语反而更脏）。要在 handle_msg 之前取。
-            if let Msg::Final { text, raw, reason } = &m {
-                // cap 是"先打上屏的那一版",不是这一句的终稿:别让它进上下文偏置历史
-                // (否则同一句会进两次,抽术语时算重)。
-                if reason != "cap" {
-                    let rec = if raw.is_empty() { text.as_str() } else { raw.as_str() };
-                    history.push(rec);
-                }
-                // 语料:一句一份(音频在 send_frame 那边攒好了,这里收口)。
-                // 只在真定稿(`finish`)时写 —— cap 那次不是终稿,写了就会一句两份。
-                if reason == "finish" {
-                    // 松键时刻:正常情况下尾巴收完时就记下了(`released_at`);
-                    // 但**定稿可能赶在尾巴收完之前到**(sidecar 自己判到端点、或假侧车按脚本吐),
-                    // 那就直接从还活着的尾巴上取 —— 两种都要算得出"松键→出字",
-                    // 否则语料里这一列会莫名其妙是 null(2026-10-31 实测踩到)。
-                    let rel = released_at.or_else(|| tail.as_ref().map(|t| t.start));
-                    let wait_ms = rel.map(|r| r.elapsed().as_millis() as u64);
-                    let row = serde_json::json!({
-                        "text": text,
-                        "raw": raw,
-                        "reason": reason,
-                        // 松键→出字(用户实际等待);cap 触发过就再记一笔上限等了多久
-                        "wait_ms": wait_ms,
-                        "cap_waited_ms": cap_waited,
-                        "dropped_frames": dropped_now(&cap),
-                    });
-                    if let Some(p) = corpus.finish(row) {
-                        if let Some(l) = o.log.as_ref() {
-                            l.line(&format!(
-                                "C 语料 {p}  ({} 句 / {})",
-                                corpus.written(),
-                                corpus.limits()
-                            ));
+            if !practice_utterance {
+                if let Msg::Final { text, raw, reason } = &m {
+                    // cap 是"先打上屏的那一版",不是这一句的终稿:别让它进上下文偏置历史
+                    // (否则同一句会进两次,抽术语时算重)。
+                    if reason != "cap" {
+                        let rec = if raw.is_empty() { text.as_str() } else { raw.as_str() };
+                        history.push(rec);
+                    }
+                    // 语料:一句一份(音频在 send_frame 那边攒好了,这里收口)。
+                    // 只在真定稿(`finish`)时写 —— cap 那次不是终稿,写了就会一句两份。
+                    if reason == "finish" {
+                        // 松键时刻:正常情况下尾巴收完时就记下了(`released_at`);
+                        // 但**定稿可能赶在尾巴收完之前到**(sidecar 自己判到端点、或假侧车按脚本吐),
+                        // 那就直接从还活着的尾巴上取 —— 两种都要算得出"松键→出字",
+                        // 否则语料里这一列会莫名其妙是 null(2026-10-31 实测踩到)。
+                        let rel = released_at.or_else(|| tail.as_ref().map(|t| t.start));
+                        let wait_ms = rel.map(|r| r.elapsed().as_millis() as u64);
+                        let row = serde_json::json!({
+                            "text": text,
+                            "raw": raw,
+                            "reason": reason,
+                            // 松键→出字(用户实际等待);cap 触发过就再记一笔上限等了多久
+                            "wait_ms": wait_ms,
+                            "cap_waited_ms": cap_waited,
+                            "dropped_frames": dropped_now(&cap),
+                        });
+                        if let Some(p) = corpus.finish(row) {
+                            if let Some(l) = o.log.as_ref() {
+                                l.line(&format!(
+                                    "C 语料 {p}  ({} 句 / {})",
+                                    corpus.written(),
+                                    corpus.limits()
+                                ));
+                            }
                         }
                     }
                 }
             }
-            // 组合态下 `injected` 一直是空的,所以"退档重来"就是整句一次落地,不丢字。
             // 只在组合态才克隆消息(便宜),别的模式不白花这一次拷贝。
             let retry = if wr.mode().is_compose() { Some(m.clone()) } else { None };
             let failed = handle_msg(m, &mut wr, &ui);
@@ -3006,16 +3028,19 @@ fn worker(
                         finalized = true;
                         // T5.2:记下这一句落在哪个窗口、净打上去几个字 —— "收回上一句"要用。
                         // 净字数 = 这一句的差额(打字 - 退格),不是累计值。
-                        let typed = wr.typed_chars.saturating_sub(typed0);
-                        let bs = wr.backspaces.saturating_sub(bs0);
-                        let net = typed.saturating_sub(bs);
-                        let target = inject::focused_window();
-                        last_undo = Some((target, net));
-                        if let Some(ms) = diag_undo_ms {
-                            diag_undo_at = Some(std::time::Instant::now() + std::time::Duration::from_millis(ms));
+                        if !practice_utterance {
+                            let typed = wr.typed_chars.saturating_sub(typed0);
+                            let bs = wr.backspaces.saturating_sub(bs0);
+                            let net = typed.saturating_sub(bs);
+                            let target = inject::focused_window();
+                            last_undo = Some((target, net));
+                            if let Some(ms) = diag_undo_ms {
+                                diag_undo_at = Some(std::time::Instant::now() + std::time::Duration::from_millis(ms));
+                            }
                         }
                     }
                     stage = Stage::Idle;
+                    practice_utterance = false;
                 }
             }
         }
@@ -3122,6 +3147,288 @@ extern "system" {
     fn WaitForSingleObject(h: isize, ms: u32) -> u32;
     fn CloseHandle(h: isize) -> i32;
 }
+fn hotkey_idx_of(conf: &str) -> usize {
+    tray::HOTKEY_CANDIDATES
+        .iter()
+        .position(|(c, _)| *c == conf)
+        .unwrap_or(2) // rightctrl
+}
+
+fn dir_has_onnx(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            e.path()
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("onnx"))
+        })
+}
+
+/// 带超时的子进程执行，防止探测或安装下载任务永久挂死。
+fn run_cmd_timeout(mut cmd: std::process::Command, timeout: Duration) -> Result<std::process::Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let t_out = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = stdout_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let t_err = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = stderr_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = t_out.join();
+            let _ = t_err.join();
+            anyhow::bail!("子进程执行超时（超过 {} 秒）", timeout.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let stdout = t_out.join().unwrap_or_default();
+    let stderr = t_err.join().unwrap_or_default();
+    Ok(std::process::Output { status, stdout, stderr })
+}
+
+/// 首次启动向导用的环境体检：Python、sherpa-onnx/numpy、中英模型、麦克风。
+fn probe_env(
+    root: &Path,
+    model_override: Option<&str>,
+    punct_override: Option<&str>,
+    py_override: Option<&str>,
+) -> EnvCheck {
+    let mut out = EnvCheck::default();
+    let py_res = match py_override {
+        Some(p) if !p.trim().is_empty() => Ok(p.trim().to_string()),
+        _ => resolve_python(),
+    };
+    match py_res {
+        Ok(py) => {
+            out.python_ok = true;
+            let p_path = Path::new(&py);
+            let bundled = p_path
+                .parent()
+                .and_then(|d| d.file_name())
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("runtime"));
+            out.python_detail = if bundled {
+                "内置 runtime\\python.exe".into()
+            } else {
+                py.clone()
+            };
+
+            let mut cmd = std::process::Command::new(&py);
+            cmd.args([
+                "-c",
+                "import numpy, sherpa_onnx; print(sherpa_onnx.__version__)",
+            ]);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            match run_cmd_timeout(cmd, Duration::from_secs(15)) {
+                Ok(o) if o.status.success() => {
+                    let ver = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    out.deps_ok = true;
+                    out.deps_detail = if ver.is_empty() {
+                        "sherpa-onnx 与 numpy 已就绪".into()
+                    } else {
+                        format!("sherpa-onnx {ver} · numpy 就绪")
+                    };
+                }
+                _ => {
+                    out.deps_ok = false;
+                    out.deps_detail = "缺少 sherpa-onnx 或 numpy，可点下方一键安装".into();
+                    out.can_install_deps = true;
+                }
+            }
+        }
+        Err(_) => {
+            out.python_ok = false;
+            out.python_detail = "未找到可用的 64 位 Python 3.11+（请使用绿色便携包或安装 Python）".into();
+            out.deps_ok = false;
+            out.deps_detail = "需先安装 Python".into();
+        }
+    }
+
+    let asr_dir = resolve_path(
+        root,
+        model_override.unwrap_or(&format!("models/{DEFAULT_MODEL}")),
+    );
+    let asr_is_default = model_override.is_none();
+    let asr_files_ok = if asr_is_default {
+        let has_enc = std::fs::read_dir(&asr_dir).ok().into_iter().flatten().flatten().any(|e| {
+            let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+            n.starts_with("encoder") && n.ends_with(".onnx")
+        });
+        let has_dec = std::fs::read_dir(&asr_dir).ok().into_iter().flatten().flatten().any(|e| {
+            let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+            n.starts_with("decoder") && n.ends_with(".onnx")
+        });
+        let has_join = std::fs::read_dir(&asr_dir).ok().into_iter().flatten().flatten().any(|e| {
+            let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+            n.starts_with("joiner") && n.ends_with(".onnx")
+        });
+        asr_dir.is_dir() && asr_dir.join("tokens.txt").is_file() && has_enc && has_dec && has_join
+    } else {
+        asr_dir.is_dir() && asr_dir.join("tokens.txt").is_file() && dir_has_onnx(&asr_dir)
+    };
+    let punct_dir = resolve_path(
+        root,
+        punct_override.unwrap_or(&format!("models/{DEFAULT_PUNCT}")),
+    );
+    let punct_ok = punct_dir.is_dir() && dir_has_onnx(&punct_dir);
+    let asr_label = if asr_is_default {
+        "x-asr-160ms（中英流式）".to_string()
+    } else {
+        asr_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("自定义 ASR 模型")
+            .to_string()
+    };
+    out.model_ok = asr_files_ok;
+    out.can_fetch_models = root.join("scripts").join("fetch_models.ps1").is_file();
+    out.model_detail = if asr_files_ok && punct_ok {
+        format!("{asr_label} + CT-Transformer 标点 已就绪")
+    } else if asr_files_ok {
+        format!("{asr_label} 已就绪（未装标点模型，不影响基本听写）")
+    } else if out.can_fetch_models {
+        "缺少默认中英识别模型，点下方一键自动下载（约 200 MB）".into()
+    } else {
+        format!("缺少默认模型目录：{}（请重新解压完整绿色包）", asr_dir.display())
+    };
+
+    match audio::list_mics() {
+        Ok(mics) => {
+            if let Some(m) = mics.iter().find(|m| m.is_default && m.channels > 0)
+                .or_else(|| mics.iter().find(|m| m.channels > 0))
+            {
+                out.mic_ok = true;
+                out.mic_detail = format!("当前默认设备：{}", m.name);
+            } else {
+                out.mic_ok = false;
+                out.mic_detail = "未检测到可用麦克风，请插入后点「重新检测」".into();
+            }
+        }
+        Err(_) => {
+            out.mic_ok = false;
+            out.mic_detail = "音频设备枚举失败，请检查系统麦克风权限后重试".into();
+        }
+    }
+    out
+}
+
+/// 一键补齐缺失的 Python 依赖与本地模型（在向导后台线程调用）。
+fn repair_env(
+    root: &Path,
+    model_override: Option<&str>,
+    punct_override: Option<&str>,
+    py_override: Option<&str>,
+    progress: &dyn Fn(bool, &str),
+) -> EnvCheck {
+    let mut err_notes: Vec<String> = Vec::new();
+    let mut ok_notes: Vec<String> = Vec::new();
+    let cur = probe_env(root, model_override, punct_override, py_override);
+    if cur.python_ok && !cur.deps_ok {
+        if let Ok(py) = py_override
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string())
+            .ok_or(())
+            .or_else(|_| resolve_python().map_err(|_| ()))
+        {
+            progress(true, "正在安装 sherpa-onnx 与 numpy，请稍候…");
+            let mut cmd = std::process::Command::new(&py);
+            let req = root.join("requirements.txt");
+            if req.is_file() {
+                cmd.args(["-m", "pip", "install", "-r"]).arg(&req);
+            } else {
+                cmd.args(["-m", "pip", "install", "sherpa-onnx", "numpy"]);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            match run_cmd_timeout(cmd, Duration::from_secs(300)) {
+                Ok(o) if o.status.success() => {
+                    ok_notes.push("Python 依赖安装完成".into());
+                }
+                Ok(o) => {
+                    let err = String::from_utf8_lossy(&o.stderr);
+                    let first = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("pip 返回错误");
+                    err_notes.push(format!("依赖安装失败：{first}"));
+                }
+                Err(e) => err_notes.push(format!("依赖安装失败：{e}")),
+            }
+        }
+    }
+    if !cur.model_ok {
+        let script = root.join("scripts").join("fetch_models.ps1");
+        if script.is_file() {
+            progress(true, "正在下载默认中英流式与标点模型（约 200 MB）…");
+            let mut cmd = std::process::Command::new("powershell");
+            cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+                .arg(&script)
+                .current_dir(root);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            match run_cmd_timeout(cmd, Duration::from_secs(600)) {
+                Ok(o) if o.status.success() => {
+                    ok_notes.push("默认中英模型下载完成".into());
+                }
+                Ok(_) => {
+                    err_notes.push("模型下载失败，请检查网络连接后重试".into());
+                }
+                Err(e) => err_notes.push(format!("模型下载失败：{e}")),
+            }
+        }
+    }
+    let mut after = probe_env(root, model_override, punct_override, py_override);
+    after.repairing = false;
+    if after.core_ready() {
+        after.repair_note = "✓ 缺失项已全部补齐，点右下角继续设置快捷键".into();
+    } else if !err_notes.is_empty() {
+        after.repair_note = err_notes.join("；");
+    } else if !ok_notes.is_empty() {
+        after.repair_note = ok_notes.join("；");
+    }
+    after
+}
+
+fn preview_current_overlay() {
+    match overlay_mode() {
+        4 => halo_demo(),
+        5 => ring_demo(),
+        2 => orb_demo(),
+        _ => {}
+    }
+}
 
 fn cmd_run(args: &[String], a: &Args) -> Result<()> {
     // 单实例：两个 ouuutput 同时跑会各挂一个全局钩子，说一句话屏幕上打两遍。
@@ -3137,8 +3444,65 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
         }
         return Ok(());
     };
+
+    let root = find_root();
+    let py_ov = a.s("python", "--python");
+    let md_ov = a.s("model_dir", "--model-dir");
+    let pd_ov = a.s("punct_dir", "--punct-dir");
+    let automated = flag(args, "--dry-run")
+        || flag(args, "--feed")
+        || flag(args, "--no-tray")
+        || std::env::var_os("OUUUTPUT_SINGLE_NS").is_some()
+        || std::env::var_os("OUUUTPUT_DIAG_AUTOSTART").is_some()
+        || std::env::var_os("FAKE_ASR_SCRIPT").is_some();
+    let force_onboard = flag(args, "--onboard");
+    let skip_onboard = flag(args, "--no-onboard");
+    let already_onboarded = a.b("onboarded", "--onboarded", "--not-onboarded", false);
+    let mut need_onboard = force_onboard || (!skip_onboard && !automated && !already_onboarded);
+    let mut onboard_start_step = 0usize;
+    let mut prechecked_env: Option<EnvCheck> = None;
+
+    if need_onboard {
+        let env_now = probe_env(&root, md_ov.as_deref(), pd_ov.as_deref(), py_ov.as_deref());
+        if !env_now.core_ready() {
+            let hk_init = a.s("hotkey", "--hotkey").unwrap_or_else(|| "rightctrl".to_string());
+            let init = OnboardInit {
+                step: 0,
+                preflight_only: true,
+                env: env_now,
+                hotkey_idx: hotkey_idx_of(&hk_init),
+                overlay_mode: 4,
+                halo_tint: 0,
+                autostart: autostart::is_enabled(),
+                version: format!("v{}", env!("CARGO_PKG_VERSION")),
+            };
+            let (r1, m1, p1, py1) = (root.clone(), md_ov.clone(), pd_ov.clone(), py_ov.clone());
+            let (r2, m2, p2, py2) = (root.clone(), md_ov.clone(), pd_ov.clone(), py_ov.clone());
+            match onboarding::run_preflight_blocking(
+                init,
+                move || probe_env(&r1, m1.as_deref(), p1.as_deref(), py1.as_deref()),
+                move |prog| repair_env(&r2, m2.as_deref(), p2.as_deref(), py2.as_deref(), &*prog),
+            ) {
+                onboarding::PreflightOutcome::Abort => return Ok(()),
+                onboarding::PreflightOutcome::ContinueWizard => {
+                    onboard_start_step = 1;
+                    prechecked_env = onboarding::latest_env();
+                }
+                onboarding::PreflightOutcome::Skipped => {
+                    let conf_p = root.join(CONF_NAME);
+                    if a.s("overlay_mode", "--overlay-mode").is_none() && !flag(args, "--no-overlay") {
+                        let _ = config::save_key(&conf_p, "overlay_mode", "halo");
+                    }
+                    let _ = config::save_key(&conf_p, "onboarded", "true");
+                    need_onboard = false;
+                }
+            }
+        } else {
+            prechecked_env = Some(env_now);
+        }
+    }
+
     let c = cfg(a)?;
-    // 开关的**实时**状态：从配置初始化（不是硬编码默认），
     // 之后托盘菜单改一次就更新一次，worker 每句读它 → 改了立刻生效。
     let verbose_ctx_init = a.b("verbose_ctx", "--verbose-ctx", "--quiet-ctx", false);
     // 前置空格:默认开(用户明确要「光标前有字就插空格」)
@@ -3147,16 +3511,26 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
     let trailing_space_init =
         a.b("trailing_space", "--trailing-space", "--no-trailing-space", true);
     // 悬浮条默认**关**：文字已经逐字上屏，再显示一遍是重复信息（用户指出）。
-    // 悬浮显示方式：配置里 `overlay` 兼容老写法（true=细条、false=关），
-    // 新增 `overlay_mode = bar|orb|edge|off` 表达四态。
-    let overlay_mode_init: u32 = match a.s("overlay_mode", "--overlay-mode").as_deref() {
-        // Some("bar") => 1,  // 细条已注释停用
-        Some("orb") => 2,
-        // Some("edge") => 3, // 边缘光已注释停用
-        Some("halo") => 4,
-        Some("ring") => 5,
-        Some("off") => 0,
-        _ => 4,
+    // 悬浮显示方式：配置里 `overlay` 兼容老写法（true=流光、false=关），
+    // 新增 `overlay_mode = halo|ring|orb|off` 表达四态。
+    let overlay_mode_init: u32 = if flag(args, "--no-overlay") {
+        0
+    } else {
+        match a.s("overlay_mode", "--overlay-mode").as_deref() {
+            // Some("bar") => 1,  // 细条已注释停用
+            Some("orb") => 2,
+            // Some("edge") => 3, // 边缘光已注释停用
+            Some("halo") => 4,
+            Some("ring") => 5,
+            Some("off") => 0,
+            _ => {
+                if a.b("overlay", "--overlay", "--no-overlay", true) {
+                    4
+                } else {
+                    0
+                }
+            }
+        }
     };
     let overlay_on = overlay_mode_init != 0;
     // 当前热键的配置写法（托盘打勾用）。命令行/conf 传什么就记什么；
@@ -3465,18 +3839,47 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
     // 托盘起来了就把控制台收起来，省得一直占着屏幕；右键退出时会自动还原。
     let hide_console = a.b("hide_console", "--hide-console", "--show-console", false);
     if hide_console && tray.is_some() {
-        std::thread::sleep(Duration::from_millis(900));
+        std::thread::sleep(Duration::from_millis(if need_onboard { 250 } else { 900 }));
         tray::set_console_visible(false);
+    }
+
+    // 首次使用或显式 --onboard：拉起原生新手引导向导（默认选中流光光晕）。
+    let make_onboard_init = |step: usize, env: EnvCheck| -> OnboardInit {
+        let cur_hk = CUR_HOTKEY.lock().map(|g| *g).unwrap_or("rightctrl");
+        OnboardInit {
+            step,
+            preflight_only: false,
+            env,
+            hotkey_idx: hotkey_idx_of(cur_hk),
+            overlay_mode: overlay_mode() as usize,
+            halo_tint: halo_tint_code_of(),
+            autostart: autostart::is_enabled(),
+            version: format!("v{}", env!("CARGO_PKG_VERSION")),
+        }
+    };
+    if need_onboard {
+        let async_probe = prechecked_env.is_none();
+        let env_ready = prechecked_env.unwrap_or_default();
+        onboarding::open(make_onboard_init(onboard_start_step, env_ready));
+        if async_probe {
+            let (r, m, p, py) = (root.clone(), md_ov.clone(), pd_ov.clone(), py_ov.clone());
+            std::thread::spawn(move || {
+                onboarding::set_env_check(probe_env(&r, m.as_deref(), p.as_deref(), py.as_deref()));
+            });
+        }
     }
 
     // 托盘菜单点出来的开关：主线程每拍收一次 —— 落盘（下次启动仍生效）+ 推给托盘画勾 +
     // 通知 sidecar 立刻改用新策略（不用重开程序）。
-    let conf_path = find_root().join(CONF_NAME);
+    let conf_path = root.join(CONF_NAME);
     let conf_path_drag = conf_path.clone();
+    let conf_path_ob = conf_path.clone();
+    let root_ob = root.clone();
+    let (md_ob, pd_ob, py_ob) = (md_ov.clone(), pd_ov.clone(), py_ov.clone());
+    let root_tg = root.clone();
+    let (md_tg, pd_tg, py_tg) = (md_ov.clone(), pd_ov.clone(), py_ov.clone());
     let side_tx = side_ctl_tx;
-    // 返回值里的 `human` 是**归自己所有**的 String(以前这里用 `Box::leak` 把
-    // 两个动态串变 &'static str,于是常驻进程每点一次菜单就永久泄漏一点 ——
-    // 体检报告 §4.4)。托盘菜单一秒钟也点不了几次,这里的 String 开销可以忽略。
+    // 返回值里的 `human` 是归自己所有的 String（避免泄漏动态串）。
     let apply_toggle = move |t: tray::TrayToggle| {
         use std::sync::atomic::Ordering as O;
         let (key, val, human): (&'static str, &'static str, String) = match t {
@@ -3678,6 +4081,21 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
                     edge_fps_idx: edge_fps_idx(),
                     hotkey: CUR_HOTKEY.lock().map(|g| *g).unwrap_or("rightctrl"),
                     autostart: autostart::is_enabled(),
+                });
+                onboarding::sync_external(
+                    hotkey_idx_of(CUR_HOTKEY.lock().map(|g| *g).unwrap_or("rightctrl")),
+                    overlay_mode() as usize,
+                    halo_tint_code_of(),
+                    autostart::is_enabled(),
+                );
+                return;
+            }
+            tray::TrayToggle::OpenOnboard => {
+                // 低级键盘/鼠标钩子所在线程绝不阻塞同步探测，先瞬时弹出向导再后台异步体检。
+                onboarding::open(make_onboard_init(0, EnvCheck::default()));
+                let (r, m, p, py) = (root_tg.clone(), md_tg.clone(), pd_tg.clone(), py_tg.clone());
+                std::thread::spawn(move || {
+                    onboarding::set_env_check(probe_env(&r, m.as_deref(), p.as_deref(), py.as_deref()));
                 });
                 return;
             }
@@ -3931,6 +4349,12 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
             hotkey: CUR_HOTKEY.lock().map(|g| *g).unwrap_or("rightctrl"),
             autostart: autostart::is_enabled(),
         });
+        onboarding::sync_external(
+            hotkey_idx_of(CUR_HOTKEY.lock().map(|g| *g).unwrap_or("rightctrl")),
+            overlay_mode() as usize,
+            halo_tint_code_of(),
+            autostart::is_enabled(),
+        );
     };
 
     // 50ms 的超时只是"多久检查一次托盘开关",**不是**鼠标事件的等待时间 ——
@@ -3938,6 +4362,61 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
     hotkey::run_message_loop_with_tick(50, || {
         while let Some(t) = tray::take_toggle() {
             apply_toggle(t);
+        }
+        while let Some(ev) = onboarding::take_event() {
+            match ev {
+                OnboardEvent::SelectHotkey(i) => apply_toggle(tray::TrayToggle::SetHotkey(i)),
+                OnboardEvent::SelectOverlayMode(m) => {
+                    apply_toggle(tray::TrayToggle::SetOverlayMode(m));
+                }
+                OnboardEvent::SelectHaloTint(i) => apply_toggle(tray::TrayToggle::SetHaloTint(i)),
+                OnboardEvent::PreviewOverlay => preview_current_overlay(),
+                OnboardEvent::SetAutostart(want) => {
+                    if autostart::is_enabled() != want {
+                        apply_toggle(tray::TrayToggle::AutoStart);
+                    }
+                }
+                OnboardEvent::RecheckEnv => {
+                    let (r, m, p, py) = (root_ob.clone(), md_ob.clone(), pd_ob.clone(), py_ob.clone());
+                    std::thread::spawn(move || {
+                        onboarding::set_env_check(probe_env(&r, m.as_deref(), p.as_deref(), py.as_deref()));
+                    });
+                }
+                OnboardEvent::RepairEnv => {
+                    let (r, m, p, py) = (root_ob.clone(), md_ob.clone(), pd_ob.clone(), py_ob.clone());
+                    std::thread::spawn(move || {
+                        let rep = repair_env(&r, m.as_deref(), p.as_deref(), py.as_deref(), &|running, msg| {
+                            onboarding::set_repair_status(running, msg);
+                        });
+                        onboarding::set_env_check(rep);
+                    });
+                }
+                OnboardEvent::Finish { mark_onboarded } => {
+                    if mark_onboarded {
+                        let mode_str = match overlay_mode() {
+                            0 => "off",
+                            2 => "orb",
+                            5 => "ring",
+                            _ => "halo",
+                        };
+                        let _ = config::save_key(&conf_path_ob, "overlay_mode", mode_str);
+                        let _ = config::save_key(&conf_path_ob, "onboarded", "true");
+                        if let Some(t) = &tray {
+                            let cur_hk = CUR_HOTKEY.lock().map(|g| *g).unwrap_or("rightctrl");
+                            t.balloon(
+                                "ouuutput 配置完成",
+                                &format!(
+                                    "按住【{}】即可在任意窗口说话上屏，右键托盘图标可随时调整设置。",
+                                    hotkey_label(cur_hk)
+                                ),
+                            );
+                        }
+                    }
+                }
+                OnboardEvent::Dismissed => {
+                    println!("[ouuutput] 新手引导已关闭");
+                }
+            }
         }
         if let Some(dirty_pos) = ouuutput_core::overlay::take_orb_pos_dirty() {
             let val = match dirty_pos {
@@ -3955,6 +4434,7 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
             }
         }
     });
+    onboarding::close();
     hotkey::uninstall();
     Ok(())
 }
@@ -4281,7 +4761,9 @@ fn is_headless_interactive(args: &[String]) -> bool {
     let automated = flag(args, "--dry-run")
         || flag(args, "--feed")
         || flag(args, "--no-tray")
-        || std::env::var_os("OUUUTPUT_SINGLE_NS").is_some();
+        || std::env::var_os("OUUUTPUT_SINGLE_NS").is_some()
+        || std::env::var_os("OUUUTPUT_DIAG_AUTOSTART").is_some()
+        || std::env::var_os("FAKE_ASR_SCRIPT").is_some();
     headless && !automated
 }
 
@@ -4360,6 +4842,14 @@ fn main() -> Result<()> {
             hotkey::panic_release();
             println!("[ouuutput] 已释放所有修饰键（Ctrl/Alt/Shift/Win 等）");
             Ok(())
+        }
+        "onboard" => {
+            let mut b = body;
+            if !b.iter().any(|x| x == "--onboard") {
+                b.push("--onboard".to_string());
+            }
+            let a2 = Args { cli: &b, st: &st };
+            run_and_report(&b, &a2)
         }
         "run" => run_and_report(&body, &a),
         "selftest" => cmd_selftest(&body),

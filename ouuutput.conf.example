@@ -57,9 +57,11 @@ hotkey = rightctrl
 # ---- 界面 ----
 # 系统托盘图标（看得见它在跑，右键能退出）。
 # tray = true
-
 # true = 启动后自动收起黑窗口，只留托盘图标。
 # hide_console = false
+
+# true = 已完成首次启动教学向导（完成或跳过引导后会自动写入；删掉或改为 false 下次启动会重新弹出）。
+# onboarded = false
 
 # ---- 上屏 ----
 # 保持 true(默认):边说边逐字上屏,改口时退格重打。

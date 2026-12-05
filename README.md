@@ -18,13 +18,13 @@
 
 ---
 
-## 0. 当前状态(2026-12-01)
+## 0. 当前状态(2026-12-05)
 
 | 项 | 值 |
 |---|---|
 | 版本 | `0.4.3` |
-| 发布 | [Cloudflare R2 直链 v0.4.2](https://media.ouuut.com/ouuutput/releases/v0.4.2/ouuutput-0.4.2-win64.zip) · [GitHub Release v0.4.2](https://github.com/nakamotosai/ouuutput/releases/tag/v0.4.2) · `dist\ouuutput-0.4.3-win64.zip`（本地已打好） |
-| 官网 | [https://input.ouuut.com/](https://input.ouuut.com/)（正式发版由 `scripts/release.ps1` 自动推送 R2 并同步官网） |
+| 发布 | [Cloudflare R2 直链 v0.4.3](https://media.ouuut.com/ouuutput/releases/v0.4.3/ouuutput-0.4.3-win64.zip) · [GitHub Release v0.4.3](https://github.com/nakamotosai/ouuutput/releases/tag/v0.4.3) · SHA-256 `cf7be5a240ae4d4f5139c5ee7c787566d25d50b094c27528751ff6bd98f28441`（227,679,154 bytes） |
+| 官网 | [https://input.ouuut.com/](https://input.ouuut.com/)（已同步 v0.4.3 直链、校验值与流光/四步新手引导说明） |
 | 源码 | `F:\projects\ouuutput` · v0.4.3 |
 | 接手 | [HANDOFF.md](HANDOFF.md) · [PLAN-NEXT.md](PLAN-NEXT.md) · [CHANGELOG.md](CHANGELOG.md) |
 

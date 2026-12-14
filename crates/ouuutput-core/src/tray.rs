@@ -116,6 +116,7 @@ pub const HALO_OPACITY_NAMES: [&str; 3] = ["轻", "中", "浓"];
 pub const HALO_OPACITY_CONF: [&str; 3] = ["0.52", "0.8", "0.98"];
 pub(crate) const ID_RELEASE_KEYS: usize = 19;
 pub(crate) const ID_UNDO_LAST: usize = 20;
+pub(crate) const ID_COPY_RECOVERED: usize = 23;
 pub(crate) const ID_RESTART: usize = 21;
 pub(crate) const ID_ONBOARD: usize = 22;
 pub(crate) const ID_HOTKEY_BASE: usize = 100;
@@ -145,6 +146,7 @@ pub enum TrayToggle {
     ShowConsole,
     /// 把**上一句**从上屏过的那个窗口里收回去(T5.2)。焦点不在那儿就拒绝(见 worker)。
     UndoLast,
+    CopyRecovered,
     /// 开机自启开关
     AutoStart,
     /// 悬浮显示方式：0=关 2=悬浮声波 4=流光光晕 5=纯白流体圆环（1=细条 与 3=边缘光 已注释停用）
@@ -817,6 +819,7 @@ fn queue_toggle(id: usize) {
         ID_AUTOSTART => Some(TrayToggle::AutoStart),
         ID_RELEASE_KEYS => Some(TrayToggle::ReleaseKeys),
         ID_UNDO_LAST => Some(TrayToggle::UndoLast),
+        ID_COPY_RECOVERED => Some(TrayToggle::CopyRecovered),
         ID_ORB_RESET => Some(TrayToggle::ResetOrbPos),
         ID_ONBOARD => Some(TrayToggle::OpenOnboard),
         _ if id >= ID_OVERLAY_BASE && id <= ID_OVERLAY_BASE + 5 => {
@@ -880,5 +883,42 @@ unsafe fn request_exit() {
     let tid = MAIN_THREAD.load(Ordering::Relaxed);
     if tid != 0 {
         PostThreadMessageW(tid, 0x0012, 0, 0); // WM_QUIT
+    }
+}
+/// Explicit tray action only. Never borrow the clipboard to type or read back.
+pub fn copy_recovered(text: &str) -> anyhow::Result<()> {
+    use windows::Win32::{
+        Foundation::{GlobalFree, HANDLE, HWND as Handle},
+        System::{
+            DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
+            Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
+        },
+    };
+    let hwnd = *HWND
+        .get()
+        .filter(|h| **h != 0)
+        .ok_or_else(|| anyhow::anyhow!("托盘不可用"))?;
+    anyhow::ensure!(
+        !text.is_empty() && crate::revision::valid(text),
+        "没有可恢复文本"
+    );
+    let utf16 = text.encode_utf16().chain([0]).collect::<Vec<_>>();
+    unsafe {
+        let h = GlobalAlloc(GMEM_MOVEABLE, utf16.len() * 2)?;
+        let result = (|| -> anyhow::Result<()> {
+            let dst = GlobalLock(h) as *mut u16;
+            anyhow::ensure!(!dst.is_null(), "剪贴板缓冲区不可用");
+            std::ptr::copy_nonoverlapping(utf16.as_ptr(), dst, utf16.len());
+            let _ = GlobalUnlock(h);
+            OpenClipboard(Handle(hwnd))?;
+            let copied = EmptyClipboard().and_then(|_| SetClipboardData(13, HANDLE(h.0 as isize)));
+            let _ = CloseClipboard();
+            copied?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = GlobalFree(h);
+        }
+        result
     }
 }

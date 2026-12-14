@@ -1,6 +1,8 @@
 # ouuutput — low-latency, fully local voice input for Windows
 
 `ouuutput` turns speech into text at the caret of whatever window you are typing in.
+> [Windows x64 v0.4.4](https://github.com/nakamotosai/ouuutput/releases/tag/v0.4.4): live corrections now require a verifiable editor range. Unsupported targets fall back to a local preview and explicit tray copy. Ship the CLI and the Python sidecar together. See [editor safety and tests](docs/REVISION-SAFETY.md).
+
 Hold a hotkey, speak, release — words appear as you talk, with automatic punctuation
 and digit normalization. Speech recognition and punctuation run entirely on your CPU;
 **nothing is sent over the network at runtime**.
@@ -15,7 +17,7 @@ and digit normalization. Speech recognition and punctuation run entirely on your
 Voice input is the most intimate text stream you produce: messages, notes, code comments,
 credentials read aloud. A local pipeline means no audio ever leaves the machine, no account,
 no quota, no per-word cost, and no dependency on a vendor's endpoint staying up.
-The trade-off is explicit: you download model weights yourself, and first-token latency
+The trade-off is explicit: source builds download weights separately (the portable ZIP includes them), and first-token latency
 (~0.8 s) is bounded by model chunk size — currently the smallest Chinese streaming chunk in
 sherpa-onnx is 160 ms.
 
@@ -26,7 +28,7 @@ sherpa-onnx is 160 ms.
 | OS | Windows 10 / 11 x64 |
 | Rust | 1.91+ (MSVC, or `x86_64-pc-windows-gnu` with w64devkit) |
 | Python | 3.11+, **64-bit**; `pip install -r requirements.txt` (`requirements-dev.txt` adds `soundfile` for offline bench scripts only) |
-| Models | Not bundled: `powershell -File scripts/fetch_models.ps1` (`-Variant 160ms\|480ms\|960ms\|nemotron\|bilingual\|zh14m\|all`) |
+| Models | Not in the source tree: `powershell -File scripts/fetch_models.ps1` (`-Variant 160ms\|480ms\|960ms\|nemotron\|bilingual\|zh14m\|all`) |
 
 ## Build & run
 
@@ -49,7 +51,7 @@ Copy `ouuutput.conf.example` to `ouuutput.conf` (and optionally `hotwords.exampl
 
 ## Key features
 
-- **Streaming Chinese/English transcription**, word-by-word insertion via `SendInput`
+- **Streaming Chinese/English transcription**, verified range edits or local preview when the target cannot be checked
 - **Automatic punctuation** (，。？！) and conservative Arabic-digit normalization
 - **Hotwords** for names/jargon (`hotwords.txt`), plus **context biasing** from the text
   before the caret
@@ -85,7 +87,7 @@ you want for character-by-character output.
 Default is a 160 ms-chunk streaming zipformer transducer (Chinese + English, int8).
 `scripts/fetch_models.ps1` downloads it plus the punctuation model and verifies sizes;
 other variants are selectable with `-Variant`. `ouuutput` never downloads models at runtime,
-and this repository ships **no model weights**.
+and the Git tree contains no weights. The Windows portable release bundles the default ASR and punctuation models.
 
 - Model selection, measurements and per-model trade-offs: [`docs/model-selection.md`](docs/model-selection.md)
 - Upstream URLs, sizes and license status: [`models/README.md`](models/README.md),

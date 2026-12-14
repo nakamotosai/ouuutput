@@ -3,9 +3,10 @@
 `ouuutput` 本体以 MIT 许可发布（见 [`LICENSE`](LICENSE)）。本文列出运行期依赖的第三方组件
 与可配合使用的模型，以及各自的许可状态。
 
-> **本仓库不分发任何模型权重。** `models/` 在 `.gitignore` 中，模型由用户用
-> `scripts/fetch_models.ps1` 或自行从上游下载。本仓库也不分发 `sherpa-onnx` 的二进制包，
-> 它通过 `requirements.txt` 从 PyPI 安装。
+> Git 源码树不包含权重和 Python 二进制。GitHub Release v0.4.4 的 Windows x64
+> 便携包包含 Python 3.12.10、NumPy 2.5.4、sherpa-onnx 1.13.4、ONNX Runtime 1.27.0
+> 及下列两个默认中英模型。权重、依赖及工具不适用本体的 MIT 许可。
+> 包内保留 Python、NumPy、sherpa-onnx 随附的原始许可，另见 `licenses/`。
 
 ## 1. 运行时依赖（Rust）
 
@@ -18,8 +19,9 @@
 | [`cpal`](https://crates.io/crates/cpal) | 0.15.3 | Apache-2.0 | WASAPI 采集 |
 | [`serde_json`](https://crates.io/crates/serde_json) | 1.0.154 | MIT OR Apache-2.0 | 与 sidecar 的 JSON over stdio |
 | [`windows`](https://crates.io/crates/windows) | 0.54.0 | MIT OR Apache-2.0 | Win32 / Direct2D / DirectWrite 绑定 |
+| [`unicode-segmentation`](https://crates.io/crates/unicode-segmentation) | 1.13.3 | MIT OR Apache-2.0 | 字素簇边界与安全改写 |
 
-选择了 MIT OR Apache-2.0 双许可的组件，本项目按 **MIT** 使用。
+除 dasp_sample 按 Apache-2.0 使用外，双许可依赖选择 MIT。其他 Rust 传递依赖详见便携包 `licenses/Rust-components.txt`。
 
 ## 2. 运行时依赖（Python，ASR sidecar）
 
@@ -48,16 +50,19 @@
 | `sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20` | k2-fsa/sherpa-onnx releases（`asr-models`） | Apache-2.0 |
 | `sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23` | k2-fsa/sherpa-onnx releases（`asr-models`） | Apache-2.0 |
 | `sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-80ms-int8-2026-06-11` | NVIDIA 模型卡 / 经 sherpa-onnx 转换发布 | 见 Hugging Face 上 NVIDIA 模型卡（含使用条款），以模型卡为准 |
-| `sherpa-onnx-x-asr-160ms/480ms/960ms-...-2026-06-05` | <https://github.com/Gilgamesh-J/X-ASR>（经 sherpa-onnx 转换发布） | **许可待确认** |
-| `sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8` | 上游 modelscope / FunASR，经 sherpa-onnx 转换为 onnx | 以 FunASR 上游发布页为准 |
+| `sherpa-onnx-x-asr-160ms/480ms/960ms-...-2026-06-05` | <https://github.com/Gilgamesh-J/X-ASR>（经 sherpa-onnx 转换发布） | [Apache-2.0](https://huggingface.co/GilgameshWind/X-ASR-zh-en) |
+| `sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8` | 上游 modelscope / FunASR，经 sherpa-onnx 转换为 onnx | [CT-Punc 模型卡](https://huggingface.co/funasr/ct-punc) 标注 Apache-2.0，亦附通用模型协议，见下 |
 | `sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30` | k2-fsa/sherpa-onnx releases（`asr-models`） | **许可待确认** |
 
-### 分发建议
+### 随便携包提供的模型与来源
 
-- 本仓库**不随包分发任何模型**；`scripts/fetch_models.ps1` 只从上游下载。
-- 若将来要发预编译包：`x-asr` 系列与 `streaming-zipformer-zh-int8-2025-06-30`
-  在许可确认前**不建议**随包分发；其余模型请保留上游许可文件与出处。
-- 再分发 `sherpa-onnx` wheel 时需同时附带其 Apache-2.0 许可与 NOTICE 要求。
+- Jun Guo / [Gilgamesh-J，X-ASR-zh-en](https://github.com/Gilgamesh-J/X-ASR)：
+  `sherpa-onnx-x-asr-160ms-streaming-zipformer-transducer-zh-en-int8-2026-06-05`。
+  [作者模型卡](https://huggingface.co/GilgameshWind/X-ASR-zh-en) 明示模型按 Apache-2.0 发布。
+- Alibaba Group 阿里巴巴集团 / FunASR：[iic/punc_ct-transformer_zh-cn-common-vocab272727-pytorch](https://modelscope.cn/models/iic/punc_ct-transformer_zh-cn-common-vocab272727-pytorch/summary)，
+  `sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8`。
+  [FunASR CT-Punc](https://huggingface.co/funasr/ct-punc)；[FunASR 模型开源协议 1.1](https://github.com/modelscope/FunASR/blob/main/MODEL_LICENSE) 另附于 `licenses/FunASR-MODEL_LICENSE.txt`，请保留作者、来源及模型名称。
+- 两者均使用 [k2-fsa / sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx/releases) 发布的 ONNX 量化版本，本项目不再修改权重。Apache-2.0 全文见 `licenses/Apache-2.0.txt`。其他可选模型未随包提供。
 
 ## 5. 参考
 

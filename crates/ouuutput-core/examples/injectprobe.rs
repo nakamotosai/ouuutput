@@ -57,6 +57,7 @@ fn main() -> anyhow::Result<()> {
     let mut wr = inject::StreamWriter::new(8, true);
     wr.set_prefix(" ");
     wr.set_mode(mode);
+    wr.bind(inject::focused_window(), ouuutput_core::hotkey::user_epoch(), false)?;
 
     // 逐字累加(真实流式就是「越来越长」),末尾再逼一次「回退一个字又补回来」
     // —— 消息通道的退格(VK_BACK)在这个窗口上认不认,就看这一下。

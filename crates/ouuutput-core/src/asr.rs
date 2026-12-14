@@ -28,7 +28,9 @@ use base64::Engine as _;
 /// sidecar 发回来的一条消息。
 #[derive(Debug, Clone)]
 pub enum Msg {
+    Packet { turn:u64, segment:u64, seq:u64, body:Box<Msg> },
     Ready {
+        sequenced: bool,
         model: String,
         decoding: String,
         punct: bool,
@@ -62,8 +64,9 @@ fn parse(line: &str) -> Option<Msg> {
     let n = |f: &str| v.get(f).and_then(|x| x.as_f64()).unwrap_or(0.0);
     let u = |f: &str| v.get(f).and_then(|x| x.as_u64()).unwrap_or(0) as usize;
     let b = |f: &str| v.get(f).and_then(|x| x.as_bool()).unwrap_or(false);
-    Some(match k {
+    let body = match k {
         "ready" => Msg::Ready {
+            sequenced: u("revision_protocol") >= 2,
             model: s("model"),
             decoding: s("decoding"),
             punct: b("punct"),
@@ -87,11 +90,19 @@ fn parse(line: &str) -> Option<Msg> {
         "reset" => Msg::ResetAck,
         "error" => Msg::Error { msg: s("msg") },
         _ => return None,
-    })
+    };
+    if matches!(k, "partial"|"final"|"error") &&
+        ["turn","segment","seq"].iter().any(|k|v.get(k).is_some()) {
+        Some(Msg::Packet { turn:v.get("turn")?.as_u64()?, segment:v.get("segment")?.as_u64()?,
+            seq:v.get("seq")?.as_u64()?, body:Box::new(body) })
+    } else {
+        Some(body)
+    }
 }
 
 /// 一个正在运行的 ASR sidecar。
 pub struct Sidecar {
+    pub sequenced: bool,
     child: Child,
     stdin: ChildStdin,
     pub rx: Receiver<Msg>,
@@ -148,6 +159,7 @@ impl Sidecar {
         });
 
         Ok(Self {
+            sequenced: false,
             child,
             stdin,
             rx,
@@ -165,12 +177,14 @@ impl Sidecar {
         while Instant::now() < deadline {
             match self.rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(Msg::Ready {
+                    sequenced,
                     model,
                     decoding,
                     punct,
                     itn,
                     hotwords,
                 }) => {
+                    self.sequenced = sequenced;
                     self.model = model;
                     self.decoding = decoding;
                     self.punct = punct;
@@ -233,6 +247,11 @@ impl Sidecar {
     /// 结束当前话音，要求出 final。
     pub fn finish(&mut self) -> Result<()> {
         self.send(serde_json::json!({ "cmd": "finish" }))
+    }
+
+    pub fn begin_turn(&mut self, id:u64) -> Result<Turn> {
+        if self.sequenced { self.send(serde_json::json!({"cmd":"reset","turn":id}))?; }
+        Ok(Turn::start(id,self.sequenced))
     }
 
     pub fn reset(&mut self) -> Result<()> {
@@ -344,5 +363,139 @@ mod tests {
             return; // 没有 python:跳过
         };
         assert!(s.is_alive(), "刚起来的子进程就被判死 —— 看门狗会误杀每一条会话");
+    }
+}
+/// V2 assigns identity at keydown, not when a result happens to arrive.
+/// "segment" increases on VAD boundaries; "seq" increases even within a segment.
+#[derive(Default)]
+pub struct Turn {
+    id: u64,
+    segment: u64,
+    seq: u64,
+    ended: bool,
+    strict: bool,
+}
+impl Turn {
+    pub fn start(id: u64, strict: bool) -> Self {
+        Self {
+            id,
+            strict,
+            ..Self::default()
+        }
+    }
+    /// Older intermediates in a burst are obsolete. Never coalesce across a
+    /// segment boundary; on empty finish the last partial must remain visible.
+    pub fn accept_batch(
+        &mut self,
+        batch: impl IntoIterator<Item = Msg>,
+        finishing: bool,
+    ) -> Vec<Msg> {
+        let mut out = Vec::new();
+        for wire in batch {
+            let Some(msg) = self.accept(wire, finishing) else {
+                continue;
+            };
+            let supersedes = matches!(&msg, Msg::Partial { .. } | Msg::Error { .. })
+                || matches!(&msg,Msg::Final{text,..} if !text.is_empty());
+            if matches!(out.last(), Some(Msg::Partial { .. })) && supersedes {
+                out.pop();
+            }
+            out.push(msg);
+        }
+        out
+    }
+    pub fn accept(&mut self, msg: Msg, finishing: bool) -> Option<Msg> {
+        if self.ended {
+            return None;
+        }
+        let (body, seq) = match msg {
+            Msg::Packet {
+                turn,
+                segment,
+                seq,
+                body,
+            } if self.strict && turn == self.id && segment == self.segment && seq > self.seq => {
+                (*body, seq)
+            }
+            Msg::Packet { .. } => return None,
+            _ if self.strict => return None,
+            other => (other, self.seq.saturating_add(1)),
+        };
+        match &body {
+            Msg::Partial { .. } => (),
+            Msg::Final { reason, .. } if reason == "endpoint" => self.segment += 1,
+            Msg::Final { reason, .. } if reason == "finish" && finishing => self.ended = true,
+            Msg::Error { .. } => self.ended = true,
+            _ => return None, // cap is generated only in the Rust worker
+        }
+        self.seq = seq;
+        Some(body)
+    }
+}
+
+#[cfg(test)]
+mod turn_tests {
+    use super::*;
+    fn packet(t: u64, p: u64, s: u64, r: &str) -> Msg {
+        let m = if r.is_empty() {
+            serde_json::json!({"type":"partial"})
+        } else {
+            serde_json::json!({"type":"final","reason":r})
+        };
+        let mut x = m;
+        x["turn"] = t.into();
+        x["segment"] = p.into();
+        x["seq"] = s.into();
+        parse(&x.to_string()).unwrap()
+    }
+    #[test]
+    fn reject_old_segments_newer_than_final_and_duplicates() {
+        let mut b = Turn::start(2, true);
+        assert!(b.accept(packet(1, 0, 9, "finish"), true).is_none());
+        assert!(b.accept(packet(2, 0, 3, ""), false).is_some());
+        assert!(b.accept(packet(2, 0, 2, ""), false).is_none());
+        assert!(b.accept(packet(2, 0, 3, ""), false).is_none());
+        assert!(b.accept(packet(2, 0, 4, "endpoint"), false).is_some());
+        assert!(b.accept(packet(2, 0, 6, "endpoint"), false).is_none());
+        assert!(b.accept(packet(2, 1, 5, "finish"), false).is_none());
+        assert!(b.accept(packet(2, 1, 5, ""), false).is_some());
+        assert!(b.accept(packet(2, 1, 7, "finish"), true).is_some());
+        assert!(b.accept(packet(2, 1, 8, ""), true).is_none());
+        assert!(b.accept(packet(2, 1, 9, "finish"), true).is_none());
+    }
+    #[test]
+    fn reject_untagged_or_unrequested_results() {
+        let mut t = Turn::start(9, true);
+        assert!(t.accept(Msg::Error { msg: "late".into() }, true).is_none());
+        assert!(t.accept(packet(9, 0, 1, "cap"), true).is_none());
+        assert!(t.accept(packet(9, 0, 2, "finish"), true).is_some());
+    }
+
+    #[test]
+    fn burst_reduces_to_one_partial_per_segment_and_does_not_lose_final() {
+        let mut turn = Turn::start(19, true);
+        let mut events: Vec<_> = (1..=2048).map(|n| packet(19, 0, n, "")).collect();
+        events.push(packet(19, 0, 2049, "endpoint"));
+        events.push(packet(19, 0, 9999, "")); // late segment
+        events.extend((2050..=4096).map(|n| packet(19, 1, n, "")));
+        events.push(packet(19, 1, 4097, "finish"));
+        events.push(packet(19, 1, 4098, "")); // already closed
+        let out = turn.accept_batch(events, true);
+        assert_eq!(out.len(), 4);
+        assert!(matches!(&out[0], Msg::Partial { .. }));
+        assert!(matches!(&out[1],Msg::Final{reason,..} if reason=="endpoint"));
+        assert!(matches!(&out[2], Msg::Partial { .. }));
+        assert!(matches!(&out[3],Msg::Final{reason,..} if reason=="finish"));
+    }
+    #[test]
+    fn queued_final_supersedes_same_drain_partial() {
+        let mut turn = Turn::start(7, true);
+        let fin = parse(
+            r#"{"type":"final","turn":7,"segment":0,"seq":2,"reason":"finish","text":"早上好"}"#,
+        )
+        .unwrap();
+        let out = turn.accept_batch([packet(7, 0, 1, ""), fin], true);
+        assert_eq!(out.len(), 1);
+        assert!(matches!(&out[0],Msg::Final{text,..} if text=="早上好"));
     }
 }

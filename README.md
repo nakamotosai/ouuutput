@@ -1,15 +1,18 @@
 # ouuutput 输入法 —— 低延迟、全本地的语音输入法
 
-**Windows 10/11 x64** · **MIT License** · **Rust 主体 + Python ASR 子进程** · 版本 `0.4.3`
+**Windows 10/11 x64** · **MIT License** · **Rust 主体 + Python ASR 子进程** · 版本 `0.4.4`
 
-按住热键说话，松开上屏；文字在说话过程中逐字出现，自带标点、阿拉伯数字归一化和热词。
+> **0.4.4 变更：按本次听写的文本范围修正，无法确认就停写。**
+> 可读回的输入框只改写本句文本；选区、光标、焦点或上下文改变时停写。不支持的控件走预览，托盘「复制识别稿」可手动取回最近一段。请一并更新 Rust 程序和随附的 Python 侧车。[使用限制及回归方法](docs/REVISION-SAFETY.md)
+
+按住热键说话，松开定稿；可核验的输入框支持逐字改写，自带标点、阿拉伯数字归一化和热词。
 识别与标点全部在本机完成，**运行期不联网**。
 
 ```
 便携包：直接双击 ouuutput.exe 或 start.bat（源码目录双击 start.bat）
 → 光标放进能打字的窗口（记事本 / 浏览器 / 微信 / VSCode）
 → 按住【右 Ctrl】说话，松开
-→ 文字逐字上屏
+→ 可核验时逐字上屏；否则看本地预览，确认后手动复制
 → 托盘图标常驻；退出走「右键托盘 → 退出 ouuutput」
 ```
 
@@ -18,20 +21,16 @@
 
 ---
 
-## 0. 当前状态(2026-12-05)
+## 0. 当前状态(2026-12-14)
 
 | 项 | 值 |
 |---|---|
-| 版本 | `0.4.3` |
-| 发布 | [Cloudflare R2 直链 v0.4.3](https://media.ouuut.com/ouuutput/releases/v0.4.3/ouuutput-0.4.3-win64.zip) · [GitHub Release v0.4.3](https://github.com/nakamotosai/ouuutput/releases/tag/v0.4.3) · SHA-256 `cf7be5a240ae4d4f5139c5ee7c787566d25d50b094c27528751ff6bd98f28441`（227,679,154 bytes） |
-| 官网 | [https://input.ouuut.com/](https://input.ouuut.com/)（已同步 v0.4.3 直链、校验值与流光/四步新手引导说明） |
-| 源码 | `F:\projects\ouuutput` · v0.4.3 |
-| 接手 | [HANDOFF.md](HANDOFF.md) · [PLAN-NEXT.md](PLAN-NEXT.md) · [CHANGELOG.md](CHANGELOG.md) |
+| 版本 | `0.4.4` |
+| 发布 | [GitHub Release v0.4.4](https://github.com/nakamotosai/ouuutput/releases/tag/v0.4.4)（Windows x64 便携包与 SHA-256） |
+| 官网 | [https://input.ouuut.com/](https://input.ouuut.com/)（下载链接如仍为旧版，请以本次 GitHub Release 为准） |
+| 说明 | [回写与验证边界](docs/REVISION-SAFETY.md) · [更新记录](CHANGELOG.md) |
 
-本轮完成:1 新增原生四步「首次使用新手引导」向导（环境体检与一键补齐缺失依赖/模型、快捷键实时试按、视觉反馈预览与真机试说教学），并在托盘维护工具里提供重开入口；2 录音视觉反馈全局默认统一为「流光光晕（`halo`）」；3 全端（系统托盘 / 托盘浮窗 / 新手引导 / exe 资源图标）统一换装新版 `ouuut.com` 六色手绘 O 标，并修复 HiDPI Direct2D 二次缩放裁切问题。
-**唯一 next**:评估**定稿阶段**标点位置的模型上限。现役 `sherpa-onnx` 只发布一个中文标点模型,
-190 句真实语料抽查 189/190 合理,唯一失误是 `你去实际,看它的真实报错记录`
-(逗号把「实际」和「看」切开)—— 属模型断句精度,不是流式 bug,不能靠加规则修。
+**升级**：先完成本句，在托盘退出旧版。解压完整便携包到新目录，保留旧目录和原配置。仅迁移个人 `ouuutput.conf`、`hotwords.txt` 等，不要混搭旧程序或旧脚本。若路径变化，请在新版托盘确认开机自启项指向新路径。
 
 ---
 
@@ -74,7 +73,7 @@
 | 系统 | Windows 10 / 11 **x64**（仅此二者；无 ARM64 / macOS / Linux 版本） |
 | Rust | 1.91+（`rust-version = "1.91"`）。MSVC 工具链或 `x86_64-pc-windows-gnu` + w64devkit 均可 |
 | Python | **3.11+，64 位**。`pip install -r requirements.txt`（`sherpa-onnx` 1.13.4 / `numpy` 2.x） |
-| 模型 | 需自行下载（本仓库不含权重）：`powershell -File scripts/fetch_models.ps1` |
+| 模型 | GitHub 便携包已含默认中英及标点；从源码运行需自行下载：`powershell -File scripts/fetch_models.ps1` |
 | 磁盘 | 约 250 MB（默认 ASR ≈163 MB + 标点 ≈76 MB） |
 
 从零开始：
@@ -239,7 +238,7 @@ sherpa-onnx
 ouuutput devices                              列出输入设备
 ouuutput record out.wav [--seconds N]         采一段存成 16k 单声道 WAV
 ouuutput probe [--seconds N]                  只看采集节奏 / 抖动 / 丢帧
-ouuutput replay in.wav [--dry-run]            把 WAV 走完整流水线（离线验收，不注入）
+ouuutput replay in.wav --dry-run              仅打印；去掉 --dry-run 会尝试写入焦点编辑框
 ouuutput render "一段文字"                     只跑 ITN + 标点 + 润色
 ouuutput config                               打印当前生效的主要配置
 ouuutput overlay-demo [--mode orb|ring|halo]   预览悬浮显示(默认细条)
@@ -266,12 +265,12 @@ ouuutput selftest inject "文字"                只测上屏路径
 | `--ctx-hotwords <FILE>` | 偏置临时热词文件（默认 `.ctx_hotwords.txt`） |
 | `--merge-terms` / `--no-merge-terms` | 英文拆字合并(默认开) |
 | `--fix-case` / `--no-fix-case` | 英文大小写修复(默认开) |
-| `--ime-wmchar auto\|on\|off\|<策略>:<exe>[,<exe>]` | 上屏方式(默认 `auto`):目标窗口挂着输入法时,注入的 ASCII 会被输入法收走,这时改走 `WM_CHAR`(汉字不受影响,仍走键盘)。`on` = 到处都用;`off` = 老行为;挂名单 = 只对这些程序生效(如 `on:pebrel.exe`)。`on` 的窗口走消息通道(字符 `WM_CHAR` + 退格 `WM_KEYDOWN/UP(VK_BACK)`,同一队列所以顺序有保证),**照常逐帧流式**;`nostream:` 才是整句一次投递;`pebrel` = 完全不发按键,整句先放进 Pebrel 自己的组合态缓冲层(光标处可改、定稿才提交,只对 `pebrel.exe`/`nebula.exe` 生效)。`auto` 的判据是「该线程挂着输入法 **且** 焦点在会吃字母的文本面上」:经典控件(`*Edit*`)**和 Qt 窗口(`Qt*`,微信 4.x 就是)**,两类都有真机证据。**名单形式是覆盖不是开关**:只改名单里那几个程序,名单外照旧按 `auto` 判(2026-10-30 之前 `pebrel:` 会把名单外的 auto 兜底一起关掉,微信里的英文就没了) |
+| `--ime-wmchar auto\|on\|off\|<策略>:<exe>[,<exe>]` | 默认 `auto`。经典 Edit / 简单 RichEdit 优先使用核验过的编辑范围；其他控件须能由 UI Automation 读回，才会使用策略选定的输入通道。`nostream:` 仅整句投递；Pebrel / TSF 为专用组合态，未确认的提交不重发。指定通道不等于解除核验。 |
 | `--leading-space` / `--no-leading-space` | 光标前有字时补空格（默认开） |
 | `--beam` / `--no-beam` | `modified_beam_search`（更准、稍慢；热词需要它） |
 | `--threads N` | 推理线程数（默认 2） |
 | `--throttle-ms N` | 流式渲染节拍（默认 80ms） |
-| `--max-backspace N` | 流式修正的安全阀（默认 8）：改动超过 N 字时降频重打（250ms 内最多一次） |
+| `--max-backspace N` | 旧参数兼容；真实写回按核验范围替换，不按字数发送退格 |
 | `--device <NAME>` | 指定麦克风 |
 | `--lazy-mic` / `--warm-mic` | 按需开麦 / 常驻预热（默认预热） |
 | `--overlay-mode off\|orb\|halo\|ring` | 悬浮显示方式(默认 `halo`) |
@@ -283,12 +282,11 @@ ouuutput selftest inject "文字"                只测上屏路径
 | `--rule1 N` / `--rule2 N` / `--rule3 N` | 断句门槛（秒）：尚未出字时的静音 / 已出字后的静音 / 单句最长（默认 15 / 15 / 20） |
 | `--tail-ms` `--tail-quiet-ms` `--tail-max-ms` `--tail-pad-ms` `--tail-rms` | 松手尾巴（见 §8） |
 | `--python <EXE>` | 指定 Python 解释器（默认自动探测） |
-| `--dry-run` | `replay` 时不真的注入，只打印文本 |
+| `--dry-run` | `replay` / `run` 不写入编辑框、不撤回、不复制。安全的 WAV 离线验证请用 `replay --dry-run` |
 | `--feed <WAV>` + `--feed-release-at <秒>` | 测试用：把 WAV 当麦克风喂，到第 N 秒自动松键（吞字回归） |
 
-> 💡 **`--no-stream`（不逐字上屏）**：流式阶段一个字都不打，退格重打也就不会发生 ——
-> 松手定稿时**整句一次性打字**。觉得逐字变字晃眼、或目标窗口对「退格 + 重打」处理得
-> 不好的，可以用它换一个更安静的观感；代价是说话过程中屏幕上看不到字。
+> `--no-stream` 只在定稿时尝试提交一次，仍需绑定目标；在无法核验的控件中也不会强行写入。仅改显示策略，不改变模型。
+> 默认 X-ASR 160 模型的 `tail_pad_ms` 在未指定时为 800，其他模型为 480。这是快速补灌合成底噪的音频长度，不是延长麦克风监听时间。
 
 ---
 
@@ -422,8 +420,7 @@ python tools/bench_models.py --wavs logs/corpus models/<候选模型目录>
 结论:**默认关、模型回到 480ms**;那条"更快更准"的离线路要用也只能是显式 opt-in
 (`--twopass-model-dir` 指向离线档),而且**启用前必须先解决上面第 2 条的竞态**。
 
-许可状态见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) —— 其中两个模型**许可待确认**,
-确认前不建议随包分发。
+许可状态见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) —— 便携包仅含默认 X-ASR 160 ms 和 CT-Transformer；可选模型不随包分发。
 
 **别再重复试的方向**（已证无效）：
 
@@ -642,7 +639,7 @@ T  12348ms  松键→收尾 268ms | 尾巴真音频 4 帧 | 连续安静 128ms |
 
 [MIT](LICENSE)。第三方组件与模型许可见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
 
-**本仓库不分发任何模型权重**，也不分发用户配置与日志；模型由用户自行下载。
+**Git 源码树**不含模型权重；Windows 便携包包含默认模型和本地 Python 运行时，不含个人配置与日志。
 
 贡献前请读 [`CONTRIBUTING.md`](CONTRIBUTING.md)；安全问题见 [`SECURITY.md`](SECURITY.md)。
 

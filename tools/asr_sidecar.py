@@ -48,7 +48,30 @@ def pick(md, kind):
     raise SystemExit(f"model dir 里找不到 {kind}*.onnx: {md}")
 
 
+# Optional V2 envelopes. Legacy CLI, offline replay and HTTP clients keep the old schema.
+class TurnSequence:
+    def __init__(self):
+        self.reset(None)
+
+    def reset(self, turn):
+        self.turn = turn
+        self.seq = self.segment = 0
+
+    def wrap(self, obj):
+        if self.turn is None or obj.get("type") not in ("partial", "final", "error"):
+            return obj
+        self.seq += 1
+        obj = dict(obj, turn=self.turn, segment=self.segment, seq=self.seq)
+        if obj["type"] == "final" and obj.get("reason") == "endpoint":
+            self.segment += 1
+        return obj
+
+
+_sequence = TurnSequence()
+
+
 def emit(obj):
+    obj = _sequence.wrap(obj)
     sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
     sys.stdout.flush()
 
@@ -215,7 +238,7 @@ def render_text(t, punct=None, use_itn=True, punct_mode="keep",
     # 让标点模型看到的是干净文本,不然它会给打转的片段也加标点。
     t = repair_mod.repair(t)
     if use_itn:
-        t = itn_mod.normalize(t)
+        t = itn_mod.normalize(t, final=final)
     # 整句就是一个数(读验证码 / 号码 / 价签):**不加标点**。
     # 标点模型会给它补一个句号(而且整句没有 CJK 时 polish 会把它排成英文句点),
     # 上屏就成了「12345.」—— 用户要的是「直接贴」,多一个句点就贴不进去。
@@ -490,6 +513,7 @@ def main():
 
     emit({
         "type": "ready",
+        "revision_protocol": 2,
         "model": os.path.basename(a.model_dir.rstrip("\\/")),
         "decoding": method,
         "punct": punct is not None,
@@ -748,6 +772,8 @@ def main():
                     live["ctx_bias"] = bool(v) if v is not None else True
                 emit({"type": "set_ack", "key": k, "ok": True})
             elif cmd == "reset":
+                _sequence.reset(msg.get("turn"))
+                silence_sec = 0.0
                 reset_stream()
                 emit({"type": "reset", "ok": True})
             elif cmd == "quit":

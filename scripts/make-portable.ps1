@@ -23,7 +23,7 @@ param(
     [string]$Version = "",      # empty = derive from Cargo.toml
     [switch]$Overwrite,
     [switch]$PublishR2,
-    # Defaults are Apache-2.0 and match the repo default model_dir.
+    # See THIRD_PARTY_NOTICES.md for model attributions and licenses.
     [string[]]$AsrModels = @("sherpa-onnx-x-asr-160ms-streaming-zipformer-transducer-zh-en-int8-2026-06-05"),
     [string]$PunctModel = "sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8"
 )
@@ -243,7 +243,8 @@ ouuutput $Version - local Windows voice input (no network at runtime)
   1. Unzip anywhere. No installer needed.
   2. Double-click ouuutput.exe or start.bat (use run.bat to keep a console window).
   3. Put the caret somewhere that accepts text (Notepad, browser, WeChat...).
-  4. Hold Right Ctrl, speak, release - text streams in as you speak.
+  4. Hold Right Ctrl, speak, release. Live corrections require a verifiable edit range.
+     If unavailable, check the preview and use the tray to copy the latest draft.
   5. Quit: right-click the tray icon -> Exit.
 
 Supported languages:
@@ -253,7 +254,7 @@ Supported languages:
 The ASR model (~160 MB) and a private Python runtime are bundled, so nothing
 is downloaded on first run and nothing leaves the machine.
 
-Models: x-asr-160ms and punc_ct-transformer (both Apache-2.0). Model weights
+Models: X-ASR-zh-en 160 ms and FunASR CT-Punc. Model weights
 are NOT covered by the application's MIT license - see
 THIRD_PARTY_NOTICES.md.
 

@@ -358,11 +358,31 @@ def whole_digits(text):
     return _ndigits(core)
 
 
-def normalize(text):
+# “点一” is still ambiguous until another character arrives. Do not let
+# a decimal rule consume the first character of “一起/一定/一刻/一线…”.
+_POINT_WORD = re.compile(
+    r'(?<!百分之)(?<![' + _NU + r'])([' + _NU + r']{1,3}点一)(?=起|定|刻|次|线|到|点|早|直|会儿|上来|下子)'
+)
+_PENDING_PERCENT = re.compile(r'百分之[' + _NU + r']{1,6}点?$')
+_PENDING_POINT = re.compile(r'(?<!百分之)(?<![' + _NU + r'])([' + _NU + r']{1,3}点一)$')
+
+
+def normalize(text, *, final=True):
     """汉字数字 -> 阿拉伯数字。改不动就原样返回。"""
     if not text:
         return text
     t, hold = _protect(text)
+
+    def preserve(m):
+        key = '\x01w%d\x02' % len(hold)
+        hold[key] = m.group(0)
+        return key
+
+    t = _POINT_WORD.sub(preserve, t)
+    if not final:
+        # Do not emit a hybrid "3%点" in between "百分之三" and "百分之三点五".
+        t = _PENDING_PERCENT.sub(preserve, t)
+        t = _PENDING_POINT.sub(preserve, t)
     # 整句数字串先判:放在 `_protect` 之后 —— 保护词占位符会打断「整句纯数字」,
     # 所以「一五一十」这类熟语不会被当号码改掉。
     whole = whole_digits(t)
@@ -375,6 +395,18 @@ def normalize(text):
 
 # ------------------------------------------------------------------ selftest
 CASES = [
+    ('明天下午三点一起去看展吧', '明天下午三点一起去看展吧'),
+    ('晚上七点一起吃饭', '晚上七点一起吃饭'),
+    ('下午三点一刻开会', '下午三点一刻开会'),
+    ('十点一定要出发', '十点一定要出发'),
+    ('约在下午三点一次说清楚', '约在下午三点一次说清楚'),
+    ('我们三点一线的生活', '我们三点一线的生活'),
+    ('这件事有一点一点的变化', '这件事有一点一点的变化'),
+    ('明天的会九点一到就开始', '明天的会九点一到就开始'),
+    ('三点一', '3.1'),
+    ('百分之三点一', '3.1%'),
+    ('百分之三点一到百分之三点二', '3.1%到3.2%'),
+    ('三点一四', '3.14'),
     ('二零二五年三月十五日出发', '2025年3月15日出发'),
     ('二零二六年一月一号开始', '2026年1月1号开始'),
     ('三月十五日交', '3月15日交'),
@@ -450,8 +482,26 @@ CASES = [
 ]
 
 
+PARTIAL_CASES = [
+    ('明天下午三点一', '明天下午三点一'),
+    ('明天下午三点一起', '明天下午三点一起'),
+    ('明天下午三点一起 review API', '明天下午三点一起 review API'),
+    ('数值三点一四', '数值3.14'),
+    ('上涨百分之三', '上涨百分之三'),
+    ('上涨百分之三点', '上涨百分之三点'),
+    ('上涨百分之三点一', '上涨3.1%'),
+    ('上涨百分之三点五', '上涨3.5%'),
+    ('上涨百分之三今天', '上涨3%今天'),
+]
+
 def _selftest():
     bad = 0
+    for src, want in PARTIAL_CASES:
+        got = normalize(src, final=False)
+        if got != want:
+            bad += 1
+            print('FAIL partial: %r -> %r (期望 %r)' % (src, got, want))
+    count = len(CASES) + len(PARTIAL_CASES)
     for src, want in CASES:
         got = normalize(src)
         ok = got == want
@@ -459,7 +509,7 @@ def _selftest():
             bad += 1
         print('%s  %-22s -> %-22s %s' % ('ok  ' if ok else 'FAIL', src, got,
                                          '' if ok else '(期望 %s)' % want))
-    print('\n%d/%d 通过' % (len(CASES) - bad, len(CASES)))
+    print('\n%d/%d 通过' % (count - bad, count))
     return bad
 
 

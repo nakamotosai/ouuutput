@@ -1,4 +1,4 @@
-//! 上屏：SendInput + 流式改写。
+//! 上屏：仅改写已绑定、已核验的听写范围；未知控件只预览。
 //!
 //! 手写 Win32 绑定而不是用 windows crate —— 这几个结构体的 ABI 十几年没变，
 //! 手工声明比跟 crate 版本较劲更可靠。
@@ -184,7 +184,7 @@ impl KeyMode {
 pub fn describe_target(mode: KeyMode) -> String {
     match mode {
         KeyMode::Keys => "键盘注入".to_string(),
-        KeyMode::WmChar(h) => format!("消息通道(流式){}", target::describe(h)),
+        KeyMode::WmChar(h) => format!("消息通道(须核验范围){}", target::describe(h)),
         KeyMode::WmCharFinal(h) => format!("消息通道(整句一次){}", target::describe(h)),
         KeyMode::Pebrel => "Pebrel 控制面(组合态缓冲层)".to_string(),
         KeyMode::Tsf => "TSF 组合态(写进应用的编辑上下文)".to_string(),
@@ -523,11 +523,11 @@ pub fn focused_window() -> isize {
 /// 这两条通道在系统里的处理时机不一样(SendInput 要过输入子系统,PostMessage 直接进
 /// 消息队列),混着发**先后顺序不保证** —— 真机上表现为字母插到汉字中间
 /// (`说到TOKEN` 变成 `说TO到 说TOKE到N`)。所以选定一条路就一条路走到底。
-fn type_text_with(mode: KeyMode, s: &str) -> Result<()> {
+pub(crate) fn type_text_with(mode: KeyMode, s: &str, epoch: u64) -> Result<()> {
     match mode {
         KeyMode::Keys => type_text(s),
         // 消息通道:整段都走消息(两条通道抢顺序会把字母插到汉字中间,所以不混)
-        KeyMode::WmChar(h) | KeyMode::WmCharFinal(h) => post_chars(h, s),
+        KeyMode::WmChar(h) | KeyMode::WmCharFinal(h) => post_chars(h, s, epoch),
         // 组合态不发按键:文本走 `pane.compose`。走到这里说明模式/传输层接线错了,
         // 宁可明确报错,也不要静默退化成键盘注入(那正是这条模式要避开的失败)。
         KeyMode::Pebrel => anyhow::bail!("Pebrel 组合态不走按键通道"),
@@ -535,35 +535,7 @@ fn type_text_with(mode: KeyMode, s: &str) -> Result<()> {
     }
 }
 
-/// 按当前方式退格 n 次。
-///
-/// **消息通道下退格走哪条消息要看控件类** —— 这是 2026-10-31 在私有桌面靶子上量出来的
-/// (探针 `tools/probe_backspace_flavor.py`),两个"edit 类"的答案正好相反:
-///
-/// | 控件类 | 投 `WM_KEYDOWN/UP VK_BACK` | 投 `WM_CHAR(0x08)` |
-/// |---|---|---|
-/// | 经典 `Edit` | **无效**(关掉应用的 `TranslateMessage` 后一次都不生效) | **有效** |
-/// | `RICHEDIT50W` | **有效**(自己处理,不依赖 `TranslateMessage`) | 无效 |
-/// | Qt(`qt*`) | 有效(工具链真机探针 `probe_wmchar_backspace.py`) | —— |
-///
-/// 经典控件那条尤其阴:开着 `TranslateMessage`(所有正常程序的默认)时看着"能用",
-/// 但真正删除的是**应用自己把这条 KEYDOWN 翻译出来的 `WM_CHAR(0x08)`**,
-/// 而那条消息会被排到"我们随后投出的补打字符"**之后** —— 屏幕上删掉的是句尾,
-/// 不是该删的那几个字。`--no-translate` 下才看得见真相(见 `PLAN-NEXT.md` T4.5)。
-fn backspace_with(mode: KeyMode, n: usize) -> Result<()> {
-    match mode {
-        KeyMode::Keys => backspace(n),
-        KeyMode::WmChar(h) | KeyMode::WmCharFinal(h) => post_backspace(h, n),
-        KeyMode::Pebrel => anyhow::bail!("Pebrel 组合态不做退格:整句是整体替换的"),
-        KeyMode::Tsf => anyhow::bail!("TSF 组合态不做退格:整句是整体替换的"),
-    }
-}
-
-/// 这个控件类该用 `WM_CHAR(0x08)` 退格吗?纯函数,判据见 `backspace_with` 的表。
-///
-/// 判据**故意写窄**:只有量过的类才改行为,没量过的一律保持"投 KEYDOWN/UP"
-/// (与 2026-10-30 之前完全一致)—— 换错风味是**可见的丢字/乱改**,
-/// 而"没量过的类维持现状"最坏也只是维持现状。
+/// Legacy probe information only. Production streaming never sends backspace.
 pub fn class_backspace_as_char(class: &str) -> bool {
     let c = class.to_ascii_lowercase();
     // RichEdit 一族自己处理按键消息(`richedit` 里也含 `edit`,必须先挡掉)。
@@ -573,60 +545,18 @@ pub fn class_backspace_as_char(class: &str) -> bool {
     c.contains("edit")
 }
 
-/// 目标窗口的类名(拿不到就返回空串)。
+/// Stop dispatch if the user changes the input target mid-string.
 #[cfg(windows)]
-fn class_name_of(hwnd: isize) -> String {
-    let mut buf = [0u16; 128];
-    let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
-    if n <= 0 {
-        return String::new();
-    }
-    String::from_utf16_lossy(&buf[..n as usize])
-}
-
-#[cfg(windows)]
-fn post_backspace(hwnd: isize, n: usize) -> Result<()> {
-    const WM_CHAR: u32 = 0x0102;
-    const WM_KEYDOWN: u32 = 0x0100;
-    const WM_KEYUP: u32 = 0x0101;
-    const VK_BACK: usize = 0x08;
-    if hwnd == 0 {
-        return Ok(());
-    }
-    // lParam:重复次数 | 扫描码(0x0E=Backspace)<<16 | 抬起标志
-    let scan: isize = 0x0E;
-    let down = 1 | (scan << 16);
-    let up = 1 | (scan << 16) | (1 << 30) | (1 << 31);
-    let as_char = class_backspace_as_char(&class_name_of(hwnd));
-    for _ in 0..n {
-        if as_char {
-            if unsafe { PostMessageW(hwnd, WM_CHAR, VK_BACK, 0) } == 0 {
-                anyhow::bail!("PostMessage(WM_CHAR 0x08) 失败:窗口句柄 {hwnd:#x}");
-            }
-            continue;
-        }
-        if unsafe { PostMessageW(hwnd, WM_KEYDOWN, VK_BACK, down) } == 0 {
-            anyhow::bail!("PostMessage(WM_KEYDOWN VK_BACK) 失败:窗口句柄 {hwnd:#x}");
-        }
-        if unsafe { PostMessageW(hwnd, WM_KEYUP, VK_BACK, up) } == 0 {
-            anyhow::bail!("PostMessage(WM_KEYUP VK_BACK) 失败:窗口句柄 {hwnd:#x}");
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn post_backspace(_hwnd: isize, _n: usize) -> Result<()> {
-    Ok(())
-}
-
-#[cfg(windows)]
-fn post_chars(hwnd: isize, s: &str) -> Result<()> {
+fn post_chars(hwnd: isize, s: &str, epoch: u64) -> Result<()> {
     const WM_CHAR: u32 = 0x0102;
     if hwnd == 0 {
         return Ok(());
     }
     for unit in s.encode_utf16() {
+        anyhow::ensure!(
+            crate::hotkey::user_epoch() == epoch && focused_window() == hwnd,
+            "输入状态已改变，停止发送消息"
+        );
         let ok = unsafe { PostMessageW(hwnd, WM_CHAR, unit as usize, 0) };
         if ok == 0 {
             let err = unsafe { GetLastError() };
@@ -641,7 +571,7 @@ fn post_chars(hwnd: isize, s: &str) -> Result<()> {
 }
 
 #[cfg(not(windows))]
-fn post_chars(_hwnd: isize, _s: &str) -> Result<()> {
+fn post_chars(_hwnd: isize, _s: &str,_epoch:u64) -> Result<()> {
     Ok(())
 }
 
@@ -649,7 +579,6 @@ fn post_chars(_hwnd: isize, _s: &str) -> Result<()> {
 #[link(name = "user32")]
 extern "system" {
     fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
-    fn GetClassNameW(hwnd: isize, buf: *mut u16, max: i32) -> i32;
     /// 报错时带上 win32 错误码 —— 只给一个句柄等于没给现场(2026-10-31 加)。
     fn IsWindow(hwnd: isize) -> i32;
 }
@@ -666,39 +595,13 @@ extern "system" {
     fn GetLastError() -> u32;
 }
 
-/// 消息通道里「退格之后要等多久才补打下一个字符」。
-///
-/// 真机实测(微信 4.x / Qt 5.15,挂水杉输入法;口径见 `tools/probe_wmchar_backspace.py`):
-/// 退格之后**同一批**投出的字符 5/5 次全丢(屏幕上少一个字符 —— 用户报的
-/// 「我的验证码是903721」变成「我的验证码是03721」就是这一下);
-/// 中间隔 10ms 以上 5/5 全对。
-///
-/// 取 15ms 而不是最初的 40ms(体检报告 §5.2,2026-10-31):
-/// - 10ms 是「5/5 全对」的实测点,而且 0ms 是必丢、10ms 起全对,阈值附近没有
-///   「偶发丢字」的中间样本,所以 10ms 本身就不贴边;15ms 是在它基础上再留 50%
-///   (1.5×)——「退格 + 补打」每句只有约 5% 的帧会走到,再往下压收益递减,
-///   一旦压进阈值就是**可见的丢字**,所以余量不能省。
-/// - 原来的 40ms 是 4× 余量,而这条路径每次白等 25~30ms(改口帧里唯一的固定开销),
-///   属于体检报告点名的「性能可压项」里最便宜的一个。
-#[cfg(windows)]
-const WMCHAR_BACKSPACE_SETTLE: std::time::Duration = std::time::Duration::from_millis(15);
-#[cfg(not(windows))]
-const WMCHAR_BACKSPACE_SETTLE: std::time::Duration = std::time::Duration::from_millis(0);
-
-/// 整句是不是一个阿拉伯数字串(读验证码 / 号码那种)。
-///
-/// 判据只看 ASCII 数字:**汉字数字已经在 ITN 那一步转成阿拉伯数字了**
-/// (见 `tools/itn.py` 的 `whole_digits`),所以这里不需要再认「一二三」。
-/// 空串不算 —— 空结果表示这一句还没听出东西。
-///
-/// 为什么要这条规则:用户的原话是「我想直接读验证码能贴上去」——
-/// 前面多一个空格,数字框里就贴不进去(FROZEN-v0.2.5 之后那轮,2026-10-30)。
 fn is_bare_number(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())
 }
 
+#[cfg(test)]
 fn common_prefix_chars(a: &str, b: &str) -> usize {
-    a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count()
+    a[..crate::revision::shared_prefix(a,b)].chars().count()
 }
 
 
@@ -1068,6 +971,7 @@ mod tests {
         let mut w = StreamWriter::new(8, true);
         // 屏幕上已经有一句(测试里直接摆好状态,不真的敲键盘)。
         // 必须比 final 的 32 字上限长,否则就会走进「真的退格重打」那条路。
+        w.set_mode(KeyMode::WmChar(0));
         w.injected =
             "已经上屏的这一句 hello world 后面还有一大截没说完还在继续说下去".to_string();
         assert!(w.injected.chars().count() > 32);
@@ -1225,68 +1129,40 @@ mod tests {
 
 }
 
-/// 两次「大改动重打」之间的最小间隔（改动距离超过 `max_backspace` 时）。
-///
-/// 为什么是 250ms：流式模型本身 160ms 才吐一拍，用户分不出 250ms 和 160ms 的差别；
-/// 而模型要是每拍都在回头改，这条线把重打压到最多 4 次/秒 —— 既不会把目标窗口刷爆，
-/// 也**绝不会**像老代码那样把整句冻到松手（见 `big_resync_at` 的注释）。
+/// Compatibility counters for the null-window diagnostic sink only.
 const BIG_RESYNC_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// 流式改写器：把「当前应显示的文本」增量地落到目标窗口。
-///
-/// 策略：算公共前缀 → 退格掉差异尾巴 → 补打新增部分。
-/// `max_backspace` 是安全阀：改动超过这个字数时**降频重打**（最快
-/// `BIG_RESYNC_MIN_INTERVAL` 一次），而不是永久放弃这一帧 —— 见 `big_resync_at`。
+/// Bounded in-process hypothesized text. Only a confirmed editor span or
+/// an application-owned preedit is allowed to revise text in place.
 pub struct StreamWriter {
     injected: String,
     max_backspace: usize,
     enabled: bool,
-    /// 这一句要不要在前面补一个空格（用户要的"光标前有字就插空格"）。
-    ///
-    /// 为什么放在 writer 里而不是在 typing 前拼一下：
-    /// 流式改写靠「公共前缀 → 退格差异 → 补打新增」这套算术，**屏幕上的内容必须和
-    /// `injected` 完全一致**。如果只是打的时候多敲一个空格、而 `injected` 里没有，
-    /// 下一帧算前缀就会错位，退格数算错 → 删到用户自己的字。
-    /// 所以空格作为 `prefix` 进入同一条算术：`injected` 始终等于 prefix + 逻辑文本。
     prefix: String,
-    /// 这一句要不要在**句尾**补一个空格(托盘「后面自动加空格」)。
-    ///
-    /// 和 `prefix` 同一个理由:空格必须进同一条算术
-    /// (`injected` = prefix + 正文 + 句尾空格),只多敲一个空格而不记账,
-    /// 下一帧算公共前缀就会错位、退格数算错。
-    /// 只补**一个** —— 已经是空格结尾(标点转空格那条路的尾巴)就不再补。
     trailing_space: bool,
-    /// 这一句用哪种方式上屏(每句开始时按目标窗口决定,见 `decide_key_mode`)。
-    /// 默认是键盘注入;目标线程挂着输入法时会切成 WM_CHAR(见 `auto` 那条 doc)。
     mode: KeyMode,
-    /// 组合态模式(`KeyMode::Pebrel`)的传输层:设置/提交应用自己的缓冲层。
-    /// 只在这个模式下才需要,别的模式是 `None`。
     composer: Option<Box<dyn crate::pebrel::Composer>>,
-    /// 当前**已经放进组合串**的文本 —— 屏幕上还没提交的那一版。
-    /// 组合态下 `injected` 始终是空的:没提交就是没上屏。
     composed: String,
+    /// Diagnostics only, never used to derive an edit or undo range.
     pub typed_chars: usize,
     pub backspaces: usize,
-    /// 上一次「改动距离超过 `max_backspace` 的大重打」发生在什么时候。
-    ///
-    /// 🔴 这道阀门原来是**永久放弃**：一帧改动超过 `max_backspace` 就 `return`，
-    /// 而 `injected` 保持旧值。于是后面每一条 partial 的公共前缀都还停在那个改动点，
-    /// 改动距离只增不减，**整句从此不再更新**，直到松手 finalize 才一次补上。
-    /// 用户原话（2026-11-02）：「说的稍微长一点就卡住不动，松开时一下子把后面卡住的
-    /// 文字全吐出来」；真机 186 句语料里 21 句中招，最长冻了 14.7 秒。
-    /// 诱因几乎都是标点模型在句中插一个空格（「补充一下我发的」→「补充一下 我发的」），
-    /// 改动距离 9~29 字，而默认阈值只有 8。
-    ///
-    /// 现在改成限频：同样的改动离上次大重打超过 `BIG_RESYNC_MIN_INTERVAL` 就真的退格
-    /// 重打（十几毫秒的事），屏幕永远跟得上；模型要是每拍都在来回改，这条线保证
-    /// 不会每拍都重打整句。
     big_resync_at: Option<std::time::Instant>,
-    /// 这一句已经**提交过**组合串(收尾上限到点,或收尾兜底 `commit_shown`)。
-    ///
-    /// 组合态是「整段一次写入」,没有差额补打 —— 提交过一次之后再提交一次,应用里就是
-    /// 同一句出现两遍(2026-11-01 实测)。所以提交之后:迟到的 partial 不再改组合串、
-    /// 迟到的真定稿也不再提交(它的字用户已经看见了);`reset()` 换句时清掉。
-    compose_committed: bool,
+    committed: bool,
+    capped: bool,
+    stopped: bool,
+    bound: Option<(isize, u64)>,
+    span: Option<crate::revision::Span>,
+}
+
+/// A single-use, exact native receipt. Detached from the next VAD segment.
+pub struct UndoReceipt {
+    span: crate::revision::Span,
+    text: String,
+}
+impl UndoReceipt {
+    pub fn undo(mut self) -> Result<()> {
+        self.span.undo(&self.text)
+    }
 }
 
 impl StreamWriter {
@@ -1303,348 +1179,279 @@ impl StreamWriter {
             typed_chars: 0,
             backspaces: 0,
             big_resync_at: None,
-            compose_committed: false,
+            committed: false,
+            capped: false,
+            stopped: false,
+            bound: None,
+            span: None,
         }
     }
-
-    /// 设定这一句的前缀(`" "` 或 `""`)。**每句开始时**由调用方按光标上下文决定一次。
     pub fn set_prefix(&mut self, p: &str) {
         self.prefix = p.to_string();
     }
-
-    /// 设定这一句的**句尾**要不要补一个空格。和 `set_prefix` 一样,每句开始时定一次。
     pub fn set_trailing_space(&mut self, on: bool) {
         self.trailing_space = on;
     }
-
-    /// 设定这一句的上屏方式。**每句开始时**决定一次:目标窗口可能已经换了。
-    ///
-    /// 【调用侧契约】**一句里只设一次、句中途绝不换** —— 两条通道(SendInput / PostMessage)
-    /// 在系统里处理时机不同,混发先后顺序不保证(真机上表现为字母插进汉字中间)。
-    /// 本函数不做任何拦截,"不换"由调用方(每句开始处 `install_injection_mode`)保证;
-    /// 见 `type_text_with` 的说明。
     pub fn set_mode(&mut self, m: KeyMode) {
         self.mode = m;
     }
-
     pub fn mode(&self) -> KeyMode {
         self.mode
     }
-
-    /// 装上/卸下组合态传输层。**每句开始时**由调用方按模式决定:
-    /// 组合态需要一个真客户端(每句重解析目标窗口与活动 pane)。
     pub fn set_composer(&mut self, composer: Option<Box<dyn crate::pebrel::Composer>>) {
         self.composer = composer;
     }
-
-    /// 收回已经上屏的 `n` 个字符(T5.2「收回上一句」)。
-    ///
-    /// 走 `backspace_with` —— **按本句当初用的那条通道退格**(Keys 走 SendInput、
-    /// 消息通道走 `WM_KEYDOWN/UP VK_BACK`)。直接用 `inject::backspace` 是错的:
-    /// 它只会 SendInput,在那些"必须走消息通道"的窗口里(微信 4.x、Qt、认字符不认消息的控件)
-    /// 一个都退不掉 —— 那正是当初要开第二条通道的原因。
-    ///
-    /// ⚠️ 调用方**必须先确认焦点还在那一句的窗口里**:退格打在**当前焦点**上,
-    /// 打错窗口就是删掉别人的内容。
-    pub fn undo(&mut self, n: usize) -> Result<()> {
-        if n == 0 {
-            return Ok(());
-        }
-        backspace_with(self.mode, n)?;
-        self.backspaces = self.backspaces.saturating_add(n);
-        Ok(())
-    }
-
-    /// 把**已经显示出来的这一版**提交掉 —— 组合态的收尾兜底。
-    ///
-    /// 用在所有「这一句没有正常定稿」的收尾路径上:识别报错、空定稿、侧车挂了、
-    /// 焦点守卫中止、换句时还挂着组合串。用户已经看见的字不许凭空消失
-    /// (2026-11-02 用户明确要求:不要完全丢弃的方案)。
-    ///
-    /// 按键模式什么都不做:那些字是**真按键**打进去的,本来就在屏幕上。
-    pub fn commit_shown(&mut self) -> Result<()> {
-        if !self.mode.is_compose() || self.composed.is_empty() {
-            return Ok(());
-        }
-        self.commit_composed()?;
-        // 组合态没有差额补打:这一句已经落进应用,迟到的 partial / 定稿不许再改一遍
-        self.compose_committed = true;
-        Ok(())
-    }
-
-    /// 提交组合串(不碰提交锁)。`reset` 换句时用它 —— 那时锁属于上一句,不该带到下一句。
-    fn commit_composed(&mut self) -> Result<()> {
-        if self.composed.is_empty() {
-            return Ok(());
-        }
-        let text = std::mem::take(&mut self.composed);
-        let Some(composer) = self.composer.as_mut() else {
-            // 传输层已经被换掉(组合态失败后已退档到按键通道):这一版已经由那条路打出去了,
-            // 没有组合串可提交,别把文本留在状态里。
-            return Ok(());
-        };
-        match composer.commit(&text) {
-            Ok(()) => {
-                self.typed_chars += text.chars().count();
-                self.injected = text;
-                Ok(())
-            }
-            Err(e) => {
-                // 提交失败:文本放回去,下一次收尾(reset)还能再试一次 —— 丢掉就真没了
-                self.composed = text;
-                Err(e)
-            }
-        }
-    }
-
-    /// 收尾硬上限到点时的定稿。
-    ///
-    /// 按键模式和 `finalize` 完全一样(晚到的真定稿还能差额补打尾巴);
-    /// 组合态则**提交这一版并把这一句锁上** —— 它是整段一次写入,再提交一次就是两遍
-    /// (2026-11-01 实测)。锁由 `reset` 在换句时清掉。
-    pub fn finalize_capped(&mut self, target: &str, max_bs: usize) -> Result<()> {
-        let r = self.finalize(target, max_bs);
-        if r.is_ok() && self.mode.is_compose() && self.composed.is_empty() {
-            self.compose_committed = true;
-        }
-        r
-    }
-
-    pub fn reset(&mut self) -> Result<()> {
-        // 换句时组合串还挂着 = 上一句没有正常定稿(定稿迟到 / 卡住 / 报错)。
-        // **提交它**,不许把用户已经看见的字丢掉。
-        let flushed = self.commit_composed();
-        self.injected.clear();
-        // 前缀属于"这一句"的决策,换句要重新决定(光标位置可能已经变了)
-        self.prefix.clear();
-        self.trailing_space = false;
-        // 限频钟也是"这一句"的状态:下一句的第一笔大改动必须立刻生效
-        self.big_resync_at = None;
-        // 提交锁只属于上一句
-        self.compose_committed = false;
-        flushed
-    }
-
     pub fn enabled(&self) -> bool {
         self.enabled
     }
-
     pub fn injected(&self) -> &str {
         &self.injected
     }
-
-    /// 这一句该显示成什么(含前置空格;`final_tail` 时还含句尾空格)。
-    ///
-    /// 例外:**整句就是一个数字串**时两边都不补空格(见 `is_bare_number`)。
-    ///
-    /// 为什么句尾空格只在**定稿**时补:它只是句与句之间的分隔,流式中间帧不需要;
-    /// 而带上它,每一帧都得「退掉空格 → 补打新字 → 再补空格」走一遍 ——
-    /// 白多一次退格,`WM_CHAR` 那条路上还要白等一次退格沉淀(见 `WMCHAR_BACKSPACE_SETTLE`)。
+    pub fn stopped(&self) -> bool {
+        self.stopped
+    }
+    pub fn preview(&self) -> bool {
+        self.stopped
+            || self.mode.is_final_only()
+            || !self.enabled
+            || (!self.mode.is_compose() && self.span.is_none())
+    }
+    /// Initial snapshot MUST be taken at keydown, never after the first partial.
+    /// Existing mode selection controls transport, never the ownership checks.
+    pub fn bind(&mut self, hwnd: isize, epoch: u64, leading: bool) -> Result<()> {
+        anyhow::ensure!(
+            self.injected.is_empty() && self.composed.is_empty() && !self.stopped,
+            "上一句未收尾"
+        );
+        self.bound = Some((hwnd, epoch));
+        let result = (|| {
+            self.check_target()?;
+            if let KeyMode::WmChar(h) | KeyMode::WmCharFinal(h) = self.mode {
+                anyhow::ensure!(hwnd == h, "上屏通道指向旧目标");
+            }
+            if !self.mode.is_compose() {
+                let span = crate::revision::Span::capture(hwnd, self.mode, epoch)?;
+                if leading {
+                    self.set_prefix(if span.wants_space() { " " } else { "" });
+                }
+                self.span = Some(span);
+            } else if leading {
+                self.set_prefix(" ");
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.abandon();
+        }
+        result
+    }
+    fn check_target(&self) -> Result<()> {
+        if let Some((hwnd, epoch)) = self.bound {
+            anyhow::ensure!(
+                hwnd != 0 && focused_window() == hwnd && crate::hotkey::user_epoch() == epoch,
+                "焦点或光标已变化"
+            );
+        }
+        Ok(())
+    }
+    /// Interrupting user actions are NOT an instruction to commit composition.
+    /// Drop the local transaction; don't send a fresh commit/cancel to a new focus.
+    pub fn abandon(&mut self) {
+        self.stopped = true;
+        self.span = None;
+        self.composed.clear();
+        self.composer = None;
+    }
+    pub fn undoable_len(&self) -> Option<usize> {
+        (self.span.as_ref().is_some_and(|s| s.undoable())
+            && !self.stopped
+            && (self.committed || self.capped))
+            .then(|| self.injected.chars().count())
+    }
+    pub fn take_undo(&mut self) -> Option<UndoReceipt> {
+        self.undoable_len()?;
+        Some(UndoReceipt {
+            span: self.span.take()?,
+            text: self.injected.clone(),
+        })
+    }
+    pub fn undo(&mut self, n: usize) -> Result<()> {
+        anyhow::ensure!(self.undoable_len() == Some(n), "没有核验通过的可撤回范围");
+        let result = self.span.as_mut().unwrap().undo(&self.injected);
+        self.abandon();
+        if result.is_ok() {
+            self.injected.clear();
+        }
+        result
+    }
+    pub fn commit_shown(&mut self) -> Result<()> {
+        if self.stopped || self.committed {
+            return Ok(());
+        }
+        if !self.mode.is_compose() {
+            if self.span.is_some() && !self.injected.is_empty() {
+                // A silent finish can follow a valid partial. Retain an undo
+                // receipt only if its exact, unchanged range still exists.
+                if let Err(e) = self.replace(self.injected.clone(), false, 0) {
+                    self.abandon();
+                    return Err(e);
+                }
+                self.committed = true;
+            }
+            return Ok(());
+        }
+        if self.composed.is_empty() {
+            return Ok(());
+        }
+        let shown = self.composed.clone();
+        self.commit_preedit(shown)
+    }
+    fn commit_preedit(&mut self, want: String) -> Result<()> {
+        self.committed = true; // even uncertain acknowledgement is terminal
+        let result = self.check_target().and_then(|_| {
+            self.composer
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("缺少组合态通道"))?
+                .commit(&want)
+        });
+        if result.is_err() {
+            self.abandon();
+            return result;
+        }
+        self.composed.clear();
+        self.typed_chars = want.chars().count();
+        self.injected = want;
+        Ok(())
+    }
+    pub fn reset(&mut self) -> Result<()> {
+        let flushed = self.commit_shown();
+        self.injected.clear();
+        self.composed.clear();
+        self.prefix.clear();
+        self.trailing_space = false;
+        self.big_resync_at = None;
+        self.typed_chars = 0;
+        self.backspaces = 0;
+        self.committed = false;
+        self.capped = false;
+        self.stopped = false;
+        self.span = None;
+        self.bound = None;
+        flushed
+    }
     fn want(&self, target: &str, final_tail: bool) -> String {
+        if target.is_empty() {
+            return String::new();
+        }
         let mut s = if self.prefix.is_empty() || is_bare_number(target) {
             target.to_string()
         } else {
             format!("{}{}", self.prefix, target)
         };
-        // 句尾**只补一个**空格:标点转空格那条路本来就会把结尾标点变成空格,
-        // 已经是空格结尾就不再补(用户口径:「只允许加一个就可以了」)。
-        // 纯数字句不补 —— 和前置空格同一个理由:读出来的号码要能直接贴进数字框。
-        if final_tail
-            && self.trailing_space
-            && !s.is_empty()
-            && !s.ends_with(' ')
-            && !is_bare_number(target)
-        {
+        if final_tail && self.trailing_space && !s.ends_with(' ') && !is_bare_number(target) {
             s.push(' ');
         }
         s
     }
-
-    /// 用 partial 结果更新屏幕。失败不致命,交给下一帧。
-    ///
-    /// ⚠️ WM_CHAR 模式**不流式**:一个字都不打,等定稿(`finalize`)整句一次投递。
-    /// 为什么:这条路靠 PostMessage,而「消息里的退格」(WM_CHAR(0x08))各家程序语义
-    /// 不一样 —— 真机上退格被忽略、插入照常,屏幕就成了同一句反复叠加
-    /// (`说到TOKEN` 变成 `说TO到 说TOKE到N`)。整句一次投递既不需要退格,也不存在
-    /// 「消息通道 vs 键盘通道抢先后」的问题。代价:这类窗口里没有逐字上屏。
-    pub fn update(&mut self, target: &str) -> Result<()> {
-        if self.mode.is_compose() {
-            if self.compose_committed {
-                // 这一句已经按收尾上限/兜底提交过:迟到帧不许再开一条组合串,
-                // 否则屏幕上会多出一段没人收的 preedit,下一句 reset 一提交就是两遍
-                return Ok(());
-            }
-            // 组合态:**整体替换**缓冲层,没有退格算术 —— 因为一个字节都还没上屏。
-            // 这正是「边说边改」在终端里能做到的形态:应用自己那层 preedit 可以随便
-            // 改写,屏幕(和 shell 历史)不会经过任何中间态。
-            return self.compose_set(target);
-        }
-        if self.mode.is_final_only() {
+    fn replace(&mut self, want: String, partial: bool, max_bs: usize) -> Result<()> {
+        if let Some(span) = self.span.as_mut() {
+            // A single verified selection + replacement. Even a long punctuation
+            // correction cannot freeze the sentence or send a Backspace storm.
+            span.revise(&want)?;
+            self.typed_chars = want.chars().count();
+            self.injected = want;
             return Ok(());
         }
-        if !self.enabled || target.is_empty() {
-            // 空结果一律当成「这次没听清」,绝不把已经上屏的字擦掉。
-            // final 走 finalize(),那条路径才允许改写/清空。
-            // `!enabled`(`--no-stream`)同样在这里早退:流式阶段本就不该打字,
-            // 整句留给 finalize() 一次投递(见那里的注释)。
-            return Ok(());
-        }
-        let want = self.want(target, false);
-        if want == self.injected {
-            return Ok(());
-        }
-        let common = common_prefix_chars(&self.injected, &want);
-        let bs = self.injected.chars().count().saturating_sub(common);
-        if bs > self.max_backspace {
-            // 大改动:限频重打,**绝不永久放弃** —— 见 `big_resync_at` 的注释。
-            // 老写法是直接 `return`:injected 停在旧版,后面每一条 partial 的改动距离
-            // 都还从那个点算起、只增不减,整句就冻到松手才一次吐出来。
+        // HWND 0 is the existing no-I/O accounting sink used by unit tests.
+        // Never let a live keyboard or message target enter this arithmetic.
+        anyhow::ensure!(
+            matches!(self.mode, KeyMode::WmChar(0) | KeyMode::WmCharFinal(0)),
+            "没有已验证的输入范围"
+        );
+        let cut = crate::revision::shared_prefix(&self.injected, &want);
+        let changed = self.injected[cut..].chars().count();
+        if partial && changed > self.max_backspace {
             let now = std::time::Instant::now();
-            let due = self
+            if self
                 .big_resync_at
-                .is_none_or(|t| now.duration_since(t) >= BIG_RESYNC_MIN_INTERVAL);
-            if !due {
-                return Ok(()); // 刚重打过:这一拍先不动屏幕,下一拍再来(不会冻住整句)
+                .is_some_and(|t| now.duration_since(t) < BIG_RESYNC_MIN_INTERVAL)
+            {
+                return Ok(());
             }
             self.big_resync_at = Some(now);
         }
-        let tail: String = want.chars().skip(common).collect();
-        self.backspace_then_type(bs, &tail)?;
+        if !partial && changed > max_bs {
+            return Ok(());
+        }
+        self.typed_chars += want[cut..].chars().count();
+        self.backspaces += changed;
         self.injected = want;
         Ok(())
     }
-
-    /// 「退格 n 次 → 补打 tail」这两步,update / finalize 共用。
-    ///
-    /// 消息通道(`WM_CHAR`)下**两步之间必须停一下**:退格走的是
-    /// `PostMessage(WM_KEYDOWN/UP, VK_BACK)`,紧接着投出去的字符会被目标程序
-    /// 当成本次按键产生的字符丢掉 —— 微信 4.x(Qt 5.15)真机实测:
-    /// 同一批消息里 `VK_BACK` 后面紧跟的那个字符 5/5 次全丢(读回少一个字符),
-    /// 中间隔 10ms 以上 5/5 全对。所以这里等 `WMCHAR_BACKSPACE_SETTLE`。
-    /// 键盘注入那条路不需要:SendInput 的事件本来就按真实的按键节奏进系统。
-    fn backspace_then_type(&mut self, bs: usize, tail: &str) -> Result<()> {
-        if bs > 0 {
-            backspace_with(self.mode, bs)?;
-            self.backspaces += bs;
-            if self.mode.is_wmchar() && !tail.is_empty() {
-                std::thread::sleep(WMCHAR_BACKSPACE_SETTLE);
-            }
-        }
-        if !tail.is_empty() {
-            type_text_with(self.mode, tail)?;
-            self.typed_chars += tail.chars().count();
-        }
-        Ok(())
-    }
-
-    /// 组合态:把这一句(含前缀)放进应用的缓冲层。同样的文本不重复发。
-    fn compose_set(&mut self, target: &str) -> Result<()> {
-        if !self.enabled || target.is_empty() {
-            // 空结果 = 这次没听清:不要把已经放进缓冲层的那一版擦掉,
-            // 定稿或换句时才收尾。
-            // `!enabled`(`--no-stream`)时流式阶段连缓冲层都不碰:整句在
-            // finalize() 里一次提交(见那里的注释)。
+    pub fn update(&mut self, target: &str) -> Result<()> {
+        if self.committed
+            || self.capped
+            || self.stopped
+            || !self.enabled
+            || self.mode.is_final_only()
+            || target.is_empty()
+        {
             return Ok(());
         }
         let want = self.want(target, false);
-        if want == self.composed {
+        let result = (|| {
+            self.check_target()?;
+            anyhow::ensure!(crate::revision::valid(&want), "识别结果包含控制符或过长");
+            if self.mode.is_compose() {
+                if want != self.composed {
+                    self.composer
+                        .as_mut()
+                        .ok_or_else(|| anyhow::anyhow!("缺少组合态通道"))?
+                        .set(&want)?;
+                    self.composed = want;
+                }
+            } else if want != self.injected {
+                self.replace(want, true, self.max_backspace)?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.abandon();
+        }
+        result
+    }
+    pub fn finalize_capped(&mut self, target: &str, max_bs: usize) -> Result<()> {
+        if self.capped {
             return Ok(());
         }
-        let Some(composer) = self.composer.as_mut() else {
-            anyhow::bail!("组合态模式没有装传输层(内部接线错误)");
-        };
-        composer.set(&want)?;
-        self.composed = want;
-        Ok(())
+        self.finish(target, max_bs, true)
     }
-
-
-    /// final 结果：允许更大的回退（final 通常只是把尾巴改得更准）。
-    ///
-    /// 走和 `update` **完全相同**的前缀算术（含 `prefix`），否则屏幕与 `injected` 会错位。
     pub fn finalize(&mut self, target: &str, max_bs: usize) -> Result<()> {
-        if self.mode.is_compose() && self.compose_committed {
-            // 这一句已经按收尾上限/兜底提交过:再提交一次 = 应用里同一句出现两遍
+        self.finish(target, max_bs, false)
+    }
+    fn finish(&mut self, target: &str, max_bs: usize, cap: bool) -> Result<()> {
+        if self.committed || self.stopped {
             return Ok(());
+        }
+        if target.is_empty() {
+            return self.commit_shown();
         }
         let want = self.want(target, true);
-        if !self.enabled {
-            // `--no-stream`:不流式,**松手定稿时整句一次性投递**(体检报告 §7-7)。
-            //
-            // 这一支原来只有 `self.injected = want; return` —— 一个字都不打;而
-            // `update()` 在 `!enabled` 时同样早退,于是「不要逐字重打」这个开关被
-            // 实现成了「一个字都不会上屏」,等于死代码(main.rs 的帮助文本当时也
-            // 只好写着「当前不可用」)。
-            //
-            // 现在的语义就是下面 `is_final_only()`(`WmCharFinal`)那一支,只是由
-            // **用户开关**触发而不是由目标窗口决定:整句(含前置空格)一次投递,
-            // 没有退格,也就没有「记账 vs 屏幕」的偏差;代价是字等到松手才出现。
-            //
-            // `enabled` 的另一个用途(离线演练靠 `false` 抑制注入)不受影响:
-            // `--dry-run` 那条路在主循环里就绕开了 `finalize`(main.rs 的 `handle_msg`
-            // 在 dry 时只打印文本),根本走不到这里。
-            if want == self.injected {
-                return Ok(());
-            }
+        let result = (|| {
+            self.check_target()?;
+            anyhow::ensure!(crate::revision::valid(&want), "识别结果包含控制符或过长");
             if self.mode.is_compose() {
-                // 组合态本来就是「整句一次提交」,而且一个按键都不许发
-                // (`type_text_with` 在 Pebrel 下是明确报错的)。
-                let Some(composer) = self.composer.as_mut() else {
-                    anyhow::bail!("组合态模式没有装传输层(内部接线错误)");
-                };
-                composer.commit(&want)?;
-                self.composed.clear();
-            } else {
-                type_text_with(self.mode, &want)?;
+                return self.commit_preedit(want);
             }
-            self.typed_chars += want.chars().count();
-            self.injected = want;
-            return Ok(());
+            let one_shot = !self.enabled || self.mode.is_final_only();
+            self.replace(want, false, max_bs)?;
+            self.capped = cap;
+            self.committed = !cap || one_shot;
+            Ok(())
+        })();
+        if result.is_err() {
+            self.abandon();
         }
-        if self.mode.is_compose() {
-            // 提交:清掉缓冲层,把整段作为**一次**写入交给应用(与输入法提交同一条路)。
-            // `max_bs` 在这里没有意义 —— 缓冲层是整体替换的,不存在退格。
-            if want == self.injected {
-                return Ok(());
-            }
-            let Some(composer) = self.composer.as_mut() else {
-                anyhow::bail!("组合态模式没有装传输层(内部接线错误)");
-            };
-            composer.commit(&want)?;
-            self.typed_chars += want.chars().count();
-            self.injected = want;
-            self.composed.clear();
-            return Ok(());
-        }
-        if self.mode.is_final_only() {
-            // 不流式:整句(含前置空格)一次投递,没有退格,也就没有「记账 vs 屏幕」的偏差。
-            if want == self.injected {
-                return Ok(());
-            }
-            type_text_with(self.mode, &want)?;
-            self.typed_chars += want.chars().count();
-            self.injected = want;
-            return Ok(());
-        }
-        if want == self.injected {
-            return Ok(());
-        }
-        let common = common_prefix_chars(&self.injected, &want);
-        let bs = self.injected.chars().count().saturating_sub(common);
-        if bs > max_bs {
-            // 超限:整笔放弃,**屏幕和记账都不动**。
-            //
-            // 这里原来会 `self.injected = want` —— 于是记账跑到了屏幕前面
-            // (记账说屏幕上是新文本,屏幕上其实还是旧文本)。之后每一次退格都是
-            // 照着「屏幕上有这些字」算的,算出来的退格数就会删掉用户真正的文字;
-            // 真机上表现为「说英文的那一句整段不见了」。
-            // 宁可这一笔不生效(屏幕留着上一版假设,反正下一句会 reset),
-            // 也不能让记账和屏幕对不上。
-            return Ok(());
-        }
-        let tail: String = want.chars().skip(common).collect();
-        self.backspace_then_type(bs, &tail)?;
-        self.injected = want;
-        Ok(())
+        result
     }
 }

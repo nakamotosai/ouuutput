@@ -22,7 +22,7 @@ use ouuutput_core::onboarding::{self, CaptureMode as ObCapture, EnvCheck, Onboar
 use ouuutput_core::overlay::{EdgeTint, GlowConfig, HaloTint, Overlay, GLOW_CONFIG};
 use ouuutput_core::tray::Tray;
 use ouuutput_core::{
-    audio, autostart, caretctx, context, hotkey, inject, metrics, pebrel, single, tray, wav,
+    audio, autostart, context, hotkey, inject, metrics, pebrel, single, tray, wav,
 };
 
 /// 默认模型：x-asr-160ms。
@@ -88,7 +88,7 @@ fn usage() {
          --no-onboard           跳过首次使用新手引导向导\n  \
          --show-console         不自动收起控制台窗口\n  \
          --lazy-mic             按需开麦（默认常驻预热，避免吞掉开头）\n  \
-         --max-backspace <N>    流式修正安全阀(默认 8)\n  \
+         --max-backspace <N>    兼容旧参数；核验写回不按字数退格\n  \
          --ime-wmchar <MODE>    上屏方式:auto(默认)/ on / off / on:app.exe。目标窗口挂着\n  \
                                 输入法时,注入的 ASCII 会被它收走,这时改走 WM_CHAR。\n  \
                                 auto = 只要目标线程挂着输入法就换(不看窗口类名)\n  \
@@ -96,17 +96,16 @@ fn usage() {
          --tail-ms <N>          松键后最少再收多久的尾巴音频,默认 200ms\n  \
          --tail-max-ms <N>      尾巴硬上限，默认 1200ms\n  \
          --tail-quiet-ms <N>    尾巴里连续安静这么久就收工，默认 250ms\n  \
-         --tail-pad-ms <N>      收工时一次性补灌多少毫秒底噪（模型的右上下文），默认 480ms\n  \
+         --tail-pad-ms <N>      收工时一次性补灌多少毫秒底噪（模型的右上下文），X-ASR 160 默认 800ms，其他 480ms\n  \
          --tail-rms <F>         静音判定阈值（帧 RMS），默认 0.012\n  \
          --feed-release-at <S>  测试用:--feed 喂到第 S 秒自动松键(吞字回归)\n  \
          --twopass              二遍重打（默认关）：松键后用更准的模型整句重解一遍\n  \
          --no-twopass           关掉二遍重打（默认，只用流式结果）\n  \
          --twopass-model-dir <DIR>  二遍重打用的模型目录（默认 models/{DEFAULT_TWOPASS_MODEL}）\n  \
-         --focus-guard          打开焦点守卫(默认**关**:按住说话途中切了窗口就中止本句注入。\n  \
-                                默认关是用户定的 —— 他说话时就会切窗口,开着等于丢整句)\n  \
+         --focus-guard          记录额外焦点诊断；目标与选区核验始终生效\n  \
          --python <EXE>         Python 解释器(默认按 PATH 里的绝对路径探测,\n  \
                                  可用 OUUUTPUT_PYTHON 固定)\n  \
-         --dry-run              不真的注入,只打印文本(replay / run 都可用;\n  \
+         --dry-run              不注入、不撤回、不写识别稿剪贴板,只打印文本(replay / run 都可用;\n  \
                                  run + --feed 可离线演练完整链路,不打扰当前窗口)\n\n\
          CONFIG:\n  \
          仓库根下的 {CONF_NAME} 可写日常偏好(key = value),命令行参数优先级更高。\n  \
@@ -435,11 +434,7 @@ struct Cfg {
     twopass: bool,
     /// 二遍重打用的模型目录(只有 `twopass` 打开时才会传给 sidecar)。
     twopass_model_dir: PathBuf,
-    /// 焦点守卫(`focus_guard`,**默认关**)。
-    ///
-    /// 开着 = 上屏前复核前台窗口,和按下时不一致就**中止本句注入**;代价是
-    /// 「按住说话途中切了窗口」会让整句一个字都不上屏。2026-10-31 用户明确否决了这个默认:
-    /// 实测他自己就是会边说话边切窗口,开着等于丢字。留着当选项(`focus_guard = true` 开)。
+    /// 额外的焦点变更诊断；目标核验始终开启。
     focus_guard: bool,
 }
 
@@ -648,7 +643,7 @@ fn cfg(a: &Args) -> Result<Cfg> {
             .to_ascii_lowercase(),
         twopass,
         twopass_model_dir,
-        // 焦点守卫:默认**关**(见字段注释 —— 开着会丢整句,用户否决)。
+        // 仅额外记录焦点诊断，目标核验始终启用。
         focus_guard: a.b("focus_guard", "--focus-guard", "--no-focus-guard", false),
         ctx_bias,
         // 上下文偏置的临时热词文件：默认放仓库根下 .ctx_hotwords.txt，由 run 主循环写。
@@ -1100,8 +1095,7 @@ struct Ui<'a> {
     practice: bool,
 }
 
-/// 换句收尾。组合态会在这一步把上一版组合串从应用里清掉(它挂着的时候应用是把
-/// 按键让给它的),所以失败必须看得见,不能吞。
+/// 换句时清理局部状态。中断时须先 abandon，不能把旧的组合串提交给新窗口。
 fn reset_writer(wr: &mut inject::StreamWriter) {
     if let Err(e) = wr.reset() {
         eprintln!("[inject] 收取上一句的缓冲层失败: {e}");
@@ -1116,7 +1110,7 @@ fn install_injection_mode(policy: &str, wr: &mut inject::StreamWriter, o: &RunOp
     let mode = inject::target_key_mode(policy);
     if mode.is_wmchar() && !wr.mode().is_wmchar() {
         let line = format!(
-            "[ouuutput] 上屏改用 WM_CHAR:{} —— 这类窗口里注入的字母会被输入法吃掉",
+            "[ouuutput] 选择消息策略:{}；可核验的原生编辑框优先走选区替换",
             inject::describe_target(mode)
         );
         if let Some(l) = o.log.as_ref() {
@@ -1152,151 +1146,182 @@ fn install_injection_mode(policy: &str, wr: &mut inject::StreamWriter, o: &RunOp
 }
 
 fn handle_msg(m: Msg, wr: &mut inject::StreamWriter, ui: &Ui) -> bool {
-    // 返回值 = **这次上屏失败了吗**。组合态失败要退一档重来(见 worker 里的 `tsf_fallback`)。
-    let mut failed = false;
-    let ms = ui.t0.elapsed().as_millis();
-    // 这一条消息能不能真的往屏幕上打:焦点守卫 + 用户自己动手,任一为否就停手。
-    let inject_ok = ui.focus_ok && ui.user_ok;
-    match m {
-        Msg::Ready {
-            model,
-            decoding,
-            punct,
-            itn,
-            hotwords,
-        } => {
-            println!(
-                "[asr] 就绪 model={model} decoding={decoding} 标点={} ITN={} 热词={hotwords}",
-                if punct { "开" } else { "关" },
-                if itn { "开" } else { "关" }
-            );
+    // First guard; --no-stream means one final write, --dry-run means NONE.
+    // Never install an editor, send preedit, append to history or touch the clipboard in dry mode.
+    if ui.dry {
+        match m {
+            Msg::Partial { text, .. } => println!("[dry-run] partial: {text}"),
+            Msg::Final { text, reason, .. } => println!("[dry-run] FINAL({reason}): {text}"),
+            Msg::Error { msg } => eprintln!("[asr] {msg}"),
+            _ => (),
         }
+        return false;
+    }
+    let ms = ui.t0.elapsed().as_millis();
+    let practice = ui.practice || onboarding::capture_mode() == ObCapture::SpeechPractice;
+    if !ui.focus_ok || !ui.user_ok || (practice && !ui.practice) {
+        wr.abandon();
+    }
+    let preview = |s: &str, final_: bool, stopped: bool| {
+        if !overlay_enabled() || !ui.focus_ok || !ui.user_ok {
+            return;
+        }
+        if let Some(o) = ov_get() {
+            if stopped && final_ {
+                o.show_bar(&format!("未核验 · 托盘可复制  {s}"));
+            } else {
+                o.show_bar(s);
+            }
+            if final_ {
+                o.hide_after(if stopped { 4000 } else { 1300 });
+            }
+        }
+    };
+    let result = match m {
         Msg::Partial { text, raw, ms: rms } => {
+            if practice {
+                onboarding::push_speech(false, &text);
+                return false;
+            }
             if let Some(l) = ui.log {
                 l.line(&format!("P {ms:6}ms  {text}   [raw] {raw}  ({rms:.1}ms)"));
             }
-            if ui.practice || onboarding::capture_mode() == ObCapture::SpeechPractice {
-                onboarding::push_speech(false, &text);
-                println!("[{ms:6}ms] partial: {text}   (渲染 {rms:.1}ms | 原文 {raw})");
-            } else if !inject_ok {
-                // 焦点守卫中止 / 用户已经自己动手:一个字都不再打。
-                // 屏幕上剩下的半句留在**原窗口**,这边不碰新窗口 —— 退格只会删到
-                // 别人(新窗口)自己的内容;而用户动手之后,光标可能已经被他挪走,
-                // 这时再补尾巴/补空格就是**插到他的新位置**上(2026-11-02 实测)。
-            } else {
-                // 只有「细条」模式才用文字更新悬浮窗；球模式保持球（波形照走）。
-                if overlay_mode() == 1 {
-                    if let Some(ov) = ov_get() {
-                        ov.show_bar(&text);
-                    }
-                }
-                if let Err(e) = wr.update(&text) {
-                    // 隐藏控制台时 stderr 看不见:这条路失败必须留在日志里
-                    // (组合态最常见的失败是「Pebrel 不在前台 / 被更新覆盖」)。
-                    if let Some(l) = ui.log {
-                        l.line(&format!("! partial 上屏失败: {e}"));
-                    }
-                    eprintln!("[inject] partial 失败: {e}");
-                    failed = true;
-                }
+            let result = wr.update(&text);
+            if wr.preview() || overlay_mode() == 1 {
+                preview(&text, false, wr.stopped());
             }
+            result
         }
         Msg::Final { text, raw, reason } => {
+            if practice {
+                onboarding::push_speech(true, &text);
+                return false;
+            }
             if let Some(l) = ui.log {
                 l.line(&format!("F {ms:6}ms  ({reason})  {text}   [raw] {raw}"));
             }
-            if ui.practice || onboarding::capture_mode() == ObCapture::SpeechPractice {
-                onboarding::push_speech(true, &text);
-                println!("[{ms:6}ms] FINAL({reason}): {text}");
-                if raw != text {
-                    println!("[{ms:6}ms]   ASR 原文: {raw}");
-                }
-            } else if !inject_ok {
-                // 焦点守卫中止 / 用户已经自己动手:剩下的不再上屏。
-                // 留一行回执 —— 用户得知道「刚才那句话为什么没打完」。
-                if !text.is_empty() {
-                    println!(
-                        "[ouuutput] ✗ {} {} —— {},剩下的不再上屏",
-                        reason,
-                        clip(&text, 40),
-                        if !ui.user_ok { "你已经自己动手了" } else { "焦点已变" }
-                    );
-                }
+            let max = ui.max_bs.saturating_mul(4);
+            let result = if text.is_empty() {
+                wr.commit_shown()
+            } else if reason == "cap" {
+                wr.finalize_capped(&text, max)
             } else {
-                // 空 final 绝不能当成「把屏幕清掉」——只更新内部状态。
-                // 组合态是例外:它本来就还没上屏,挂着不放会卡住那边的按键。
-                // **但已经显示出来的那一版要提交,不许丢**(2026-11-02 用户要求):
-                // 识别报错/空定稿时,屏幕上看得见的字就是用户已经拿到的东西。
-                if text.is_empty() {
-                    if let Err(e) = wr.commit_shown() {
-                        if let Some(l) = ui.log {
-                            l.line(&format!("! 提交已显示的组合串失败: {e}"));
-                        }
-                        eprintln!("[inject] 提交组合串失败: {e}");
-                        failed = true;
-                    }
-                }
-                if !text.is_empty() {
-                    // 收尾上限(`cap`)走 `finalize_capped`:按键模式和 finalize 一样
-                    // (晚到的真定稿还能补尾巴);组合态则提交后**锁住这一句**,
-                    // 迟到的真定稿不再提交(否则同一句在应用里出现两遍)。
-                    let r = if reason == "cap" {
-                        wr.finalize_capped(&text, ui.max_bs * 4)
-                    } else {
-                        wr.finalize(&text, ui.max_bs * 4)
-                    };
-                    if let Err(e) = r {
-                        if let Some(l) = ui.log {
-                            l.line(&format!("! final 上屏失败: {e}"));
-                        }
-                        eprintln!("[inject] final 失败: {e}");
-                        failed = true;
-                    }
-                }
-                if overlay_mode() == 1 {
-                    if let Some(ov) = ov_get() {
-                        if text.is_empty() {
-                            // `cap` 和 `finish` 一样是"这一句结束了",空文本就该把细条收掉。
-                            if reason == "finish" || reason == "cap" {
-                                ov.hide();
-                            }
-                        } else {
-                            ov.show_bar(&text);
-                            ov.hide_after(1100);
-                        }
-                    }
-                }
-                // 控制台也给一行回执，不然用户只能靠猜（overlay 是给眼睛看的，
-                // 日志是给排查用的）
-                if !text.is_empty() {
-                    println!("[ouuutput] ✔ {} {}", reason, clip(&text, 40));
-                }
-                // VAD 自动断句 = 这一句已经定稿。必须丢开跟踪，
-                // 否则下一句的第一个 partial 会被当成"对上一句的修正"而退格掉它。
-                if reason == "endpoint" {
-                    reset_writer(wr);
-                }
+                wr.finalize(&text, max)
+            };
+            if wr.preview() || overlay_mode() == 1 {
+                preview(&text, true, wr.stopped());
             }
+            if !text.is_empty() {
+                let status = if wr.stopped() {
+                    "保留识别稿，未确认写入"
+                } else if wr.mode().is_compose() {
+                    "组合态通道已确认"
+                } else if wr.injected().trim() == text.trim() {
+                    "已核验"
+                } else {
+                    "保留之前提交的版本"
+                };
+                println!("[ouuutput] {status} ({reason}): {}", clip(&text, 40));
+            }
+            result
         }
-        Msg::Rendered { .. } => {}
-        Msg::ResetAck => {}
         Msg::Error { msg } => {
-            // 识别这一句失败了、也不会有 final:组合态必须现在收掉 —— 但**提交**
-            // 已经显示出来的那一版,不许把它丢掉(2026-11-02 用户要求)。
-            if !ui.practice {
-                if let Err(e) = wr.commit_shown() {
-                    if let Some(l) = ui.log {
-                        l.line(&format!("! 提交已显示的组合串失败: {e}"));
-                    }
-                    eprintln!("[inject] 提交组合串失败: {e}");
-                }
-            }
+            wr.abandon();
             eprintln!("[asr] 错误: {msg}");
+            return true;
         }
+        _ => return false,
+    };
+    if let Err(e) = result {
+        if let Some(l) = ui.log {
+            l.line(&format!("! 未确认写入，已停止自动改写：{e}"));
+        }
+        eprintln!("[inject] 已停止，无重试: {e}");
+        true
+    } else {
+        false
     }
-    failed
 }
 
+fn notify_writer(o: &RunOpts, text: &str) {
+    if let Some(tx) = &o.notify {
+        let _ = tx.send(text.into());
+    }
+}
+
+fn begin_writer(
+    wr: &mut inject::StreamWriter,
+    o: &RunOpts,
+    policy: &str,
+    hwnd: isize,
+    epoch: u64,
+    practice: bool,
+) {
+    if o.dry || practice {
+        return;
+    }
+    install_injection_mode(policy, wr, o);
+    let leading = LEADING_SPACE.load(std::sync::atomic::Ordering::Relaxed);
+    wr.set_trailing_space(TRAILING_SPACE.load(std::sync::atomic::Ordering::Relaxed));
+    if let Err(e) = wr.bind(hwnd, epoch, leading) {
+        eprintln!("[inject] 仅预览，托盘可手动复制：{e}");
+    }
+}
+
+/// A fast second press must not rebind A's remaining final to B's target.
+/// Consume only A's stamped results with A's original writer; after a small
+/// budget, close on the latest hypothesis. B's audio stays in the capture queue.
+fn close_previous(
+    side: &mut Sidecar,
+    turn: &mut ouuutput_core::asr::Turn,
+    wr: &mut inject::StreamWriter,
+    ui: &Ui,
+    mut best: Option<(String, String)>,
+    capped: bool,
+) -> Option<(String, String, bool)> {
+    // Allow the model its measured tail budget; the mic's bounded queue
+    // continues collecting B. A's late packets are never assigned to B.
+    let until = Instant::now() + Duration::from_millis(350);
+    let mut finished = false;
+    while let Some(time) = until.checked_duration_since(Instant::now()) {
+        let Ok(wire) = side.rx.recv_timeout(time) else {
+            break;
+        };
+        let Some(message) = turn.accept(wire, true) else {
+            continue;
+        };
+        match message {
+            Msg::Partial { text, raw, .. } if !capped && !text.is_empty() => {
+                best = Some((text, raw))
+            }
+            Msg::Final { text, raw, reason } => {
+                finished = reason == "finish";
+                if !text.is_empty() {
+                    best = Some((text, raw));
+                }
+                break;
+            }
+            Msg::Error { .. } => {
+                wr.abandon();
+                break;
+            }
+            _ => (),
+        }
+    }
+    if let Some((text, raw)) = &best {
+        let reason = if finished { "finish" } else { "cap" };
+        handle_msg(
+            Msg::Final {
+                text: text.clone(),
+                raw: raw.clone(),
+                reason: reason.into(),
+            },
+            wr,
+            ui,
+        );
+    }
+    best.map(|(text, raw)| (text, raw, finished))
+}
 // ------------------------------------------------------------------ replay
 fn cmd_replay(args: &[String], a: &Args) -> Result<()> {
     let path = args
@@ -1305,7 +1330,7 @@ fn cmd_replay(args: &[String], a: &Args) -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("缺少 WAV：ouuutput replay <in.wav>"))?
         .clone();
     let c = cfg(a)?;
-    let dry = flag(args, "--dry-run");
+    let dry = a.b("dry_run", "--dry-run", "--no-dry-run", false);
     let streaming = a.b("stream", "--stream", "--no-stream", true);
     let max_bs = a.u("max_backspace", "--max-backspace", 8)?;
 
@@ -1324,39 +1349,62 @@ fn cmd_replay(args: &[String], a: &Args) -> Result<()> {
         streaming
     );
 
-    let mut wr = inject::StreamWriter::new(max_bs, streaming && !dry);
+    let mut wr = inject::StreamWriter::new(max_bs, streaming);
+    let mut turn = side.begin_turn(1)?;
+    let hwnd = if dry { 0 } else { inject::focused_window() };
+    let epoch = hotkey::user_epoch();
+    if !dry {
+        anyhow::ensure!(side.sequenced, "旧侧车仅支持 --dry-run 回放");
+        wr.set_mode(inject::target_key_mode("auto"));
+        wr.bind(hwnd, epoch, false)?;
+    }
     let t0 = Instant::now();
+    let ui = Ui {
+        log: None,
+        dry,
+        max_bs,
+        t0,
+        focus_ok: true,
+        user_ok: true,
+        practice: false,
+    };
+    let mut consume = |m: Msg| -> Result<bool> {
+        let finish = matches!(&m,Msg::Final{reason,..} if reason=="finish");
+        let endpoint = matches!(&m,Msg::Final{reason,..} if reason=="endpoint");
+        anyhow::ensure!(!matches!(&m, Msg::Error { .. }), "回放识别中止，未重新投递");
+        anyhow::ensure!(!handle_msg(m, &mut wr, &ui), "回放写入未核验，已停止");
+        if endpoint && !dry {
+            wr.abandon();
+            wr.reset()?;
+            wr.bind(hwnd, epoch, false)?;
+        }
+        Ok(finish)
+    };
     let mut buf: Vec<Msg> = Vec::new();
 
     for chunk in samples.chunks(audio::FRAME_SAMPLES) {
         side.send_audio(chunk)?;
         side.drain(&mut buf);
-        for m in buf.drain(..) {
-            let ui = Ui { log: None, dry, max_bs, t0, focus_ok: true, user_ok: true, practice: false };
-            handle_msg(m, &mut wr, &ui);
+        for m in turn.accept_batch(buf.drain(..), false) {
+            consume(m)?;
         }
         // 按采样的真实节奏喂（半速，够逼近实时又不至于太慢）
         std::thread::sleep(Duration::from_millis(audio::FRAME_MS as u64 / 2));
     }
+    // Same model-specific right context as the worker, but no microphone involved.
+    side.pad_silence(tail_of(a)?.pad_ms, 0.0005)?;
     side.finish()?;
 
     let deadline = Instant::now() + Duration::from_secs(8);
     let mut got_final = false;
     while Instant::now() < deadline && !got_final {
         side.drain(&mut buf);
-        for m in buf.drain(..) {
-            if matches!(m, Msg::Final { .. } | Msg::Partial { .. }) {
-                // 只看 final 决定结束
-            }
-            let is_final = matches!(m, Msg::Final { .. });
-            let ui = Ui { log: None, dry, max_bs, t0, focus_ok: true, user_ok: true, practice: false };
-            handle_msg(m, &mut wr, &ui);
-            if is_final {
-                got_final = true;
-            }
+        for m in turn.accept_batch(buf.drain(..), true) {
+            got_final |= consume(m)?;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    anyhow::ensure!(got_final, "识别侧车未按期返回 finish，未重发");
     println!(
         "[replay] 完成：上屏 {} 字，退格 {} 次，最终屏幕内容 = \"{}\"",
         wr.typed_chars,
@@ -1464,12 +1512,8 @@ fn cmd_config(a: &Args, root: &Path) -> Result<()> {
         }
     );
     println!(
-        "焦点守卫  : {}",
-        if c.focus_guard {
-            "开(上屏前复核前台窗口,切了窗口就中止本句)"
-        } else {
-            "关"
-        }
+        "目标核验  : 开；额外诊断 {}",
+        if c.focus_guard { "开" } else { "关" }
     );
     // 上屏方式:把原始策略原样打出来 —— 名单形式(on:pebrel.exe)光看标签看不出是谁
     let (label, list) = match c.ime_wmchar.split_once(':') {
@@ -1629,6 +1673,7 @@ fn open_with_shell(path: &Path) {
 /// 为什么用**一次性原子位**而不是配置项:它不落盘、只生效一次;
 /// 塞进配置会变成"永久开关",而且托盘那条 `apply_toggle` 跑在**主线程**,
 /// 记账与写入器都在 worker —— 跨线程只能靠这种一次性信号。
+static COPY_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static UNDO_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub struct Logger {
@@ -1713,8 +1758,7 @@ struct RunOpts {
     /// 演练模式(`run --dry-run`):走**完全相同**的链路,但一个字都不真的上屏。
     /// 用途:离线复现 / 定位问题(尤其配合 `--feed`)时不打扰当前焦点窗口。
     dry: bool,
-    /// 焦点守卫(体检报告 §4.3,`focus_guard` **默认关**):整句开始前记下前台窗口,
-    /// 每次要注入前复核;不一致就中止本句注入并记日志。
+    /// 是否额外打印焦点变更；始终核验写入目标。
     focus_guard: bool,
     /// 起 sidecar 的全部参数 —— sidecar 挂掉后由 worker **原地**重新 spawn
     /// (看门狗用它,见体检报告 §2)。
@@ -2101,14 +2145,11 @@ fn worker(
     // 这一句走到哪一步了。Idle 之后到达的 partial / final 一律丢掉：
     // 模型偶尔会把静音「听」出字来，落到屏幕上就是垃圾。
     let mut stage = Stage::Idle;
-    // 这一句**已经被 finish 定稿了**吗?
-    //
-    // 光看 `stage` 不够(2026-10-31 实测抓到的真缺陷):模型可能在用户**还按着**的时候就
-    // 给出 finish(端点检测 / 它自己判断说完了),于是 stage 先回 Idle;用户一松手又进
-    // `Stage::Tail`,尾巴期内到达的迟到 streaming 帧就会**把已经定稿的那句改掉**
-    // (屏幕上从「你好世界」变成「迟到的一帧」)。定稿就是定稿 —— 之后这一句的
-    // streaming 一律不认,直到下一次按下。
-    let mut finalized = false;
+    let mut turn = ouuutput_core::asr::Turn::default();
+    let mut press_epoch = 0u64;
+    let mut policy = String::new();
+    let mut recovered: Option<(Instant, String)> = None;
+    let mut undo_receipt: Option<(Instant, inject::UndoReceipt)> = None;
     // 收尾硬上限(用户第一诉求):**松手就是说完**,最多再等模型 `final_wait_ms`,
     // 到点就用"当前最好的一版"定稿,不许无限等。
     //
@@ -2130,7 +2171,12 @@ fn worker(
     let mut cap_fired = false;
     // 语料留存(见 crates/ouuutput-core/src/corpus.rs):落在**和会话日志同一个目录**的
     // corpus/ 下。跟着日志走是有意的 —— 用户关了日志(`--no-log`)时,连音频也不该留。
-    let mut corpus = match o.log.as_ref().and_then(|l| Path::new(l.path()).parent()) {
+    let mut corpus = match o
+        .log
+        .as_ref()
+        .filter(|_| !o.dry)
+        .and_then(|l| Path::new(l.path()).parent())
+    {
         Some(d) => {
             let c = Corpus::new(d.join("corpus"), chrono_like_stamp());
             if c.enabled() {
@@ -2152,32 +2198,7 @@ fn worker(
     let mut released_at: Option<Instant> = None;
     // 收尾上限这一句实际等了多久(没触发就是 None)—— 决定"上限有没有帮上忙"。
     let mut cap_waited: Option<u128> = None;
-    // TSF 通道这次运行里**坏过**吗(版本不匹配 / 端点没了 / 对面崩了)?
-    // 坏过就一直退到 auto 那条通道 —— 一句一句地重试一个坏通道,用户看到的是「说了半天一个字都没上屏」。
     let mut tsf_fallback = false;
-    // 上一句的 final 还在路上就又按下了热键：这时不能 wr.reset()，
-    // 否则那条 final 会因为「屏幕上什么都没有」而把整句重打一遍。
-    let mut defer_reset = false;
-    // 上一句的 final 还没到、新一句**已经出字**了 —— 这条 final 的账已经作废。
-    //
-    // 为什么必须有这个状态(2026-11-01 用户实测):真定稿迟到时(离线整段重解那版迟到约 2 秒),
-    // 用户早就开始说下一句了。新句子的字会写进**上一句还没归零的账**里,等上一句的定稿一到,
-    // 差额算术拿新句的字当自己的尾巴改来改去 —— 真机上就是「一句话被贴上两遍」。
-    // 所以:新句一出字就当场归零并宣告作废,那条迟到的定稿整条丢掉。
-    let mut defer_expired = false;
-    // 上一句的定稿**还没回收干净**:按下热键时它还挂在路上(`defer_reset`),
-    // 或者它已经到了一条但我们要的那条 `finish` 回执还没来。
-    //
-    // 为什么要单独一个记号(2026-11-01 定位到的第二条路径):上一句**不止一条**定稿会迟到 ——
-    //   · `endpoint`:侧车自己按静音判出来的(`tools/asr_sidecar.py` 的 VAD 那条路),
-    //   · `finish`:答复我们收尾命令的那条(**离线整段重解**那版能晚 2 秒)。
-    // 两条会**一前一后**都到。原来只挡 `finish`,于是 `endpoint` 那条照进 `handle_msg`:
-    // 它带着**上一句**的文本去走 `finalize` 的差额算术(`inject.rs` 的 common_prefix + 退格 + 补尾巴),
-    // 而账此刻是**新句**的 —— 屏幕上就是「回退再重打」,严重时上一句被贴两遍、新句整句丢掉。
-    // 侧车是单线程顺序回话的(见 `tools/asr_sidecar.py` 主循环,没有旁路线程):
-    // 在它答复我们那次 `finish` 之前,它**不可能**已经给出下一句的任何东西 ——
-    // 所以这个记号还在的时候,收到的任何定稿都属于上一句。
-    let mut prev_final_open = false;
     let mut buf: Vec<Msg> = Vec::new();
     let t0 = Instant::now();
     let mut utterances = 0usize;
@@ -2200,12 +2221,7 @@ fn worker(
     // 焦点守卫(体检报告 §4.3):按下那一刻的前台窗口,整句以它为准。
     // `focus_lost` = 中途复核发现不一致 → 本句不再注入。
     let mut guard_hwnd: isize = 0;
-    // 上一句:**在哪个窗口**、**净上屏了几个字**(供"收回上一句"用)。
-    let mut last_undo: Option<(isize, usize)> = None;
     let mut practice_utterance = false;
-    // 本句开始时的计数快照(计数是累计的,差额才是这一句真正打上去的字数)。
-    let typed0: usize = 0;
-    let bs0: usize = 0;
     // 【诊断】`OUUUTPUT_DIAG_UNDO_AFTER_MS=800`:每句定稿后自动点一次"收回上一句"。
     // 私有桌面上没有托盘可点,回归靠它驱动。
     let mut diag_undo_at: Option<std::time::Instant> = None;
@@ -2255,16 +2271,13 @@ fn worker(
             recording = false;
             stage = Stage::Idle;
             tail = None;
-            defer_reset = false;
-            focus_lost = true; // 这一句作废:别再往任何窗口补字
-            // 但**已经显示出来的那一版要交出去**(组合态),不许随着引擎一起消失
-            if let Err(e) = wr.commit_shown() {
-                if let Some(l) = &o.log {
-                    l.line(&format!("! 提交已显示的组合串失败: {e}"));
+            focus_lost = true;
+            if !o.dry && !practice_utterance {
+                if let Some((best, _)) = last_partial.take() {
+                    recovered = Some((Instant::now(), best));
                 }
-                eprintln!("[inject] 提交组合串失败: {e}");
             }
-            // 采集会话丢掉:留着它下次按下会立刻读到一条死流(和设备断开同一个坑)
+            wr.abandon();
             cap = None;
             ov_hide(&o.overlay);
             let line = format!(
@@ -2287,41 +2300,38 @@ fn worker(
         // —— 那几个状态本来就每拍都有事做(音频帧、sidecar 消息)。
         // 以前这里是无条件 `try_recv` + 循环末尾 `sleep(4ms)/sleep(8ms)`,
         // 空闲时每秒白醒 125~250 次(体检报告 §5.2)。
-            // T5.2「收回上一句」:托盘点一下(或诊断钩子到点)→ 每拍看一次。
-            // **焦点不在那一句的窗口里就拒绝** —— 退格打在当前焦点上,打错窗口会删掉别人的内容。
-            let diag_due = diag_undo_at.map_or(false, |t| std::time::Instant::now() >= t);
-            if UNDO_REQUEST.swap(false, std::sync::atomic::Ordering::SeqCst) || diag_due {
-                if diag_due {
-                    diag_undo_at = None;
-                }
-                match last_undo {
-                    Some((hwnd, n)) if n > 0 => {
-                        let cur = inject::focused_window();
-                        if cur == hwnd {
-                            match wr.undo(n) {
-                                Ok(()) => {
-                                    let l = format!("[ouuutput] 托盘 → 收回上一句:{n} 字");
-                                    println!("{l}");
-                                    if let Some(lg) = o.log.as_ref() {
-                                        lg.line(&l);
-                                    }
-                                    last_undo = None;
-                                }
-                                Err(e) => eprintln!("[ouuutput] 收回上一句失败:{e}"),
-                            }
-                        } else {
-                            let l = format!(
-                                "[ouuutput] ⚠ 没收:光标已经不在那句话的窗口里(0x{hwnd:X} → 0x{cur:X})—— 不动,免得删掉别人的内容"
-                            );
-                            println!("{l}");
-                            if let Some(lg) = o.log.as_ref() {
-                                lg.line(&l);
-                            }
-                        }
-                    }
-                    _ => println!("[ouuutput] 这一步没有可以收回的句子"),
-                }
+        if recovered
+            .as_ref()
+            .is_some_and(|(at, _)| at.elapsed() >= Duration::from_secs(120))
+        {
+            recovered = None;
+        }
+        if undo_receipt
+            .as_ref()
+            .is_some_and(|(at, _)| at.elapsed() >= Duration::from_secs(120))
+        {
+            undo_receipt = None;
+        }
+        if COPY_REQUEST.swap(false, std::sync::atomic::Ordering::SeqCst) && !o.dry {
+            let status = match recovered.as_ref() {
+                Some((_, s)) if tray::copy_recovered(s).is_ok() => "已复制最近一段识别稿",
+                Some(_) => "暂时无法复制，请重试",
+                None => "没有可复制的识别稿（只在内存保留两分钟）",
+            };
+            notify_writer(&o, status);
+        }
+        let diag_due = diag_undo_at.is_some_and(|t| Instant::now() >= t);
+        if UNDO_REQUEST.swap(false, std::sync::atomic::Ordering::SeqCst) || diag_due {
+            diag_undo_at = None;
+            if !o.dry && stage == Stage::Idle {
+                let status = match undo_receipt.take().map(|(_, r)| r.undo()) {
+                    Some(Ok(())) => "已核对并撤回本人写入的上一句",
+                    _ => "当前光标或输入框无法核验原句，未删除；请在编辑器中手动撤回",
+                };
+                notify_writer(&o, status);
+                println!("[ouuutput] {status}");
             }
+        }
         let idle_wait = !recording && tail.is_none() && stage == Stage::Idle;
         let ev = if idle_wait {
             match rx.recv_timeout(Duration::from_millis(20)) {
@@ -2337,7 +2347,9 @@ fn worker(
             }
         };
         match ev {
-            Some(hotkey::HookEvent::Down) => {
+            Some(hotkey::HookEvent::Down {
+                epoch: pressed_epoch,
+            }) => {
                 let ob_cap = onboarding::capture_mode();
                 if ob_cap != ObCapture::Off {
                     onboarding::notify_hotkey(true);
@@ -2360,35 +2372,23 @@ fn worker(
                         }
                         Err(e) => {
                             // 起不来就不能装作在录音 —— 明确说,并且不进入录音状态
-                            let line = format!("[ouuutput] ✗ ASR sidecar 重启失败,这一句发不出去: {e}");
+                            let line =
+                                format!("[ouuutput] ✗ ASR sidecar 重启失败,这一句发不出去: {e}");
                             eprintln!("{line}");
                             if let Some(l) = &o.log {
                                 l.line(&format!("! {line}"));
                             }
                             if let Some(tx) = &o.notify {
-                                let _ = tx.send("ASR 引擎重启失败,请重启 ouuutput 输入法".to_string());
+                                let _ =
+                                    tx.send("ASR 引擎重启失败,请重启 ouuutput 输入法".to_string());
                             }
                             start = false;
                         }
                     }
                 }
                 if start {
-                    // 焦点守卫:记下按下这一刻的前台窗口,整句都以它为准。
-                    // 目标模式原来只在按下时判一次「往哪个窗口打」,之后每次上屏用的都是
-                    // **当时的**焦点窗口 —— 于是「按住说话途中切窗」会把后半句打进别的窗口。
-                    guard_hwnd = if o.focus_guard { inject::focused_window() } else { 0 };
-                    if o.focus_guard {
-                        // 记下这一句盯的是哪个窗口 —— 守卫不生效时,这一行就是现场:
-                        // `0x0` 说明按下那一刻拿不到前台窗口(复核会被跳过,守卫等于没开)。
-                        let line = format!("[ouuutput] 焦点守卫:本句目标 0x{guard_hwnd:X}");
-                        println!("{line}");
-                        if let Some(l) = o.log.as_ref() {
-                            l.line(&line);
-                        }
-                    }
-                    focus_lost = false;
-                    // 上一句的尾巴还在收就又要说下一句:先把尾巴收干净再开新的,
-                    // 否则两句音频会混进同一个 stream。
+                    // Snapshot before closing A: A keeps the old target and context.
+                    let pressed = if o.dry { 0 } else { inject::focused_window() };
                     if tail.is_some() {
                         for fr in drain_mic(&cap) {
                             send_frame(&mut side, &mut corpus, &fr, &mut side_fails);
@@ -2428,65 +2428,106 @@ fn worker(
                             }
                         }
                     }
-                    recording = true;
                     if stage == Stage::AwaitFinal {
-                        // 上一句的 final 还在路上:等它到了再 reset,
-                        // 否则它会以为屏幕上什么都没有,把整句重打一遍。
-                        // (但**只要新一句出了字**,这笔账就作废 —— 见 `defer_expired`。)
-                        defer_reset = true;
-                        defer_expired = false;
-                        // 上一句的定稿(不止一条:endpoint + finish)还没回收干净。
-                        prev_final_open = true;
-                    } else {
-                        reset_writer(&mut wr);
-                        defer_expired = false;
-                        // 上一句早就收口了:记号也一并撤掉(免得侧车漏答 `finish` 时
-                        // 这个记号一直挂着,把**这一句**的定稿也挡掉)。
-                        prev_final_open = false;
+                        let old_ui = Ui {
+                            log: o.log.as_ref(),
+                            dry: o.dry,
+                            max_bs: o.max_backspace,
+                            t0,
+                            focus_ok: !focus_lost && guard_hwnd == pressed,
+                            user_ok: !user_interrupted && press_epoch == pressed_epoch,
+                            practice: practice_utterance,
+                        };
+                        let result = close_previous(
+                            &mut side,
+                            &mut turn,
+                            &mut wr,
+                            &old_ui,
+                            last_partial.take(),
+                            cap_fired,
+                        );
+                        if !o.dry && !practice_utterance {
+                            let (text, raw, done) = result.unwrap_or_default();
+                            if !text.is_empty() {
+                                recovered = Some((Instant::now(), text.clone()));
+                                if done {
+                                    history.push(if raw.is_empty() { &text } else { &raw });
+                                }
+                            }
+                            let _ = corpus.finish(serde_json::json!({
+                                "text":text,"raw":raw,
+                                "reason":if done {"finish"} else {"interrupted"},
+                                "utterance":utterances
+                            }));
+                        }
                     }
-                    // 前置空格：**每句开始时问一次**光标左边有没有字。
-                    // ⚠️ 必须在 reset **之后**设 —— reset 会清掉前缀（前缀属于"上一句"的决策），
-                    // 顺序反了就等于永远不补空格（我第一版就写反了）。
-                    // 为什么只问一次：这一句的头定了就不该再变，中途重判会让已上屏的字被改来改去；
-                    // 而且此刻用户还没说话，前台窗口/光标最稳定。
-                    // 上屏方式策略:TSF 通道这次运行里坏过就一直用 auto(见 `tsf_fallback`)。
-                    let policy: String = if tsf_fallback {
-                        "auto".to_string()
+                    // Neither an abandoned preedit nor a late timeout may be committed to B.
+                    wr.abandon();
+                    reset_writer(&mut wr);
+                    diag_undo_at = None;
+                    undo_receipt = None;
+                    // A quick re-press must not discard A's unconfirmed copy.
+                    recording = true;
+                    guard_hwnd = pressed;
+                    press_epoch = pressed_epoch;
+                    focus_lost = false;
+                    practice_utterance = ob_cap == ObCapture::SpeechPractice;
+                    policy = if tsf_fallback {
+                        "auto".into()
                     } else {
                         o.ime_wmchar.clone()
                     };
-                    if LEADING_SPACE.load(std::sync::atomic::Ordering::Relaxed) {
-                        let lc = caretctx::left_context();
-                        wr.set_prefix(if lc.wants_leading_space() { " " } else { "" });
+                    if !o.dry && !practice_utterance && !side.sequenced {
+                        // Old custom sidecars cannot distinguish late finals across presses.
+                        wr.abandon();
+                        notify_writer(
+                            &o,
+                            "识别侧车未提供语句编号校验，仅预览；请更新随附 asr_sidecar.py",
+                        );
                     } else {
-                        wr.set_prefix("");
+                        begin_writer(
+                            &mut wr,
+                            &o,
+                            &policy,
+                            guard_hwnd,
+                            press_epoch,
+                            practice_utterance,
+                        );
                     }
-                    // 句尾空格:和前置空格一样,每句开始时定一次(托盘点一下立刻生效)。
-                    // 只管"补不补" —— 具体补几个由 writer 的 `want()` 去重(只补一个)。
-                    wr.set_trailing_space(TRAILING_SPACE.load(std::sync::atomic::Ordering::Relaxed));
-                    install_injection_mode(&policy, &mut wr, &o);
-
-                    // 上下文偏置：把「刚打出去的历史」抽成热词写盘，sidecar 在开新流时读。
-                    // 必须在 reset 之前做（reset 之后 sidecar 才会重读文件）。
-                    // 每句都问一次实时开关 —— 托盘里改了要立刻生效，不能要求重开。
-                    let ctx_on = CTX_BIAS.load(std::sync::atomic::Ordering::Relaxed);
-                    if let Some(p) = &o.ctx_hotwords {
-                        if ctx_on {
-                            let terms = history.terms();
-                            let n = terms.len();
-                            if let Err(e) = context::write_hotwords(p, &terms) {
-                                eprintln!("[ouuutput] 上下文偏置写入失败（不影响识别）: {e}");
-                            } else if n > 0 && VERBOSE_CTX.load(std::sync::atomic::Ordering::Relaxed) {
-                                println!("[ouuutput] 上下文偏置: {n} 个词（来自最近 {} 句）", history.len());
+                    if !o.dry && !practice_utterance {
+                        let ctx_on = CTX_BIAS.load(std::sync::atomic::Ordering::Relaxed);
+                        if let Some(p) = &o.ctx_hotwords {
+                            if ctx_on {
+                                let terms = history.terms();
+                                let n = terms.len();
+                                if let Err(e) = context::write_hotwords(p, &terms) {
+                                    eprintln!("[ouuutput] 上下文偏置写入失败（不影响识别）: {e}");
+                                } else if n > 0
+                                    && VERBOSE_CTX.load(std::sync::atomic::Ordering::Relaxed)
+                                {
+                                    println!(
+                                        "[ouuutput] 上下文偏置: {n} 个词（来自最近 {} 句）",
+                                        history.len()
+                                    );
+                                }
+                            } else {
+                                // 关掉偏置时把文件清空，免得 sidecar 还在用上一轮的旧词
+                                let _ = context::write_hotwords(p, &[]);
                             }
-                        } else {
-                            // 关掉偏置时把文件清空，免得 sidecar 还在用上一轮的旧词
-                            let _ = context::write_hotwords(p, &[]);
                         }
                     }
+                    turn = match side.begin_turn(utterances as u64 + 1) {
+                        Ok(turn) => turn,
+                        Err(e) => {
+                            eprintln!("[asr] 无法开始新句: {e}");
+                            recording = false;
+                            stage = Stage::Idle;
+                            wr.abandon();
+                            side_fails = SIDE_WRITE_FAIL_LIMIT;
+                            continue;
+                        }
+                    };
                     stage = Stage::Recording;
-                    finalized = false;
-                    // 新一句:打断状态归零(上一句的"用户动手"不能带过来)
                     user_interrupted = false;
                     released_tick = 0;
                     // 新的一句:上限重新起算,上一句的 partial 不能带过来定稿。
@@ -2495,8 +2536,7 @@ fn worker(
                     cap_fired = false;
                     cap_waited = None;
                     released_at = None;
-                    practice_utterance = ob_cap == ObCapture::SpeechPractice;
-                    if !practice_utterance {
+                    if !practice_utterance && !o.dry {
                         corpus.begin();
                     }
                     utterances += 1;
@@ -2576,7 +2616,10 @@ fn worker(
                 let mut disconnected = false;
                 loop {
                     let next = if got == 0 {
-                        match c.rx.recv_timeout(Duration::from_millis(audio::FRAME_MS as u64)) {
+                        match c
+                            .rx
+                            .recv_timeout(Duration::from_millis(audio::FRAME_MS as u64))
+                        {
                             Ok(f) => Some(f),
                             Err(mpsc::RecvTimeoutError::Timeout) => None,
                             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -2619,6 +2662,7 @@ fn worker(
                     //      「输入法彻底卡死、还关不掉」。
                     recording = false;
                     stage = Stage::AwaitFinal;
+                    let _ = side.pad_silence(o.tail.pad_ms, 0.0005);
                     let _ = side.finish();
                     ov_record_end(&o.overlay);
                     cap_dead = true;
@@ -2639,7 +2683,16 @@ fn worker(
             let finished = {
                 let text_idle_ms = last_text_at.elapsed().as_millis() as f64;
                 let t = tail.as_mut().unwrap();
-                tail_tick(&mut side, &mut corpus, &o, &cap, &mut fst, t, text_idle_ms, &mut side_fails)
+                tail_tick(
+                    &mut side,
+                    &mut corpus,
+                    &o,
+                    &cap,
+                    &mut fst,
+                    t,
+                    text_idle_ms,
+                    &mut side_fails,
+                )
             };
             if finished {
                 if let Some(t) = tail.take() {
@@ -2684,44 +2737,7 @@ fn worker(
                     c.recycle(f);
                 }
             }
-            // 收尾硬上限:到点就把当前最好的一版**先打上屏**,不再干等模型。
-            //
-            // 只在上限到点、**且手上真有一版非空文字**时才动手 —— 没有文字可上屏时
-            // 触发等于白打一枪(还可能把这一句弄脏),宁可继续等。
-            //
-            // 组合态(`Pebrel`/`TSF`)现在也走上限:那条路是"整段一次提交",等真 final
-            // 等不到的时候,不提交就等于**整句都不上屏**(还会把应用的按键一直让给
-            // 那条挂着的组合串)。所以上限到点就提交当前这一版,并由
-            // `finalize_capped` 把这一句**锁上** —— 迟到的真定稿不会再提交一遍
-            // (整段一次写入,再提交就是应用里出现两遍,2026-11-01 实测)。
-            // 关键模式(`WmChar`/`SendInput`)仍走**差额补打**,先打一版再补尾巴是安全的。
-            //
-            // 上限到点后塞进 `buf` 的这条 `Msg::Final{reason:"cap"}` 走下面 3) 的
-            // 处理块落地:T4.1/T4.2 的守卫(定稿后不认迟到帧、不重复上屏)全都在那边,
-            // 超出 max_bs 时整笔放弃的账实一致保护也在那边;组合态的"提交后锁句"
-            // 在 `StreamWriter::finalize_capped` 里。
-            if !cap_fired && final_wait_ms > 0 {
-                if let Some(since) = await_since {
-                    let waited = since.elapsed().as_millis();
-                    if waited >= final_wait_ms {
-                        if let Some((text, raw)) = last_partial.clone().filter(|(t, _)| !t.is_empty()) {
-                            cap_fired = true;
-                            cap_waited = Some(waited);
-                            if let Some(l) = o.log.as_ref() {
-                                l.line(&format!(
-                                    "! 收尾硬上限 {}ms 到点(实际等 {}ms)→ 先把当前最好的一版打上屏(reason=cap;按键模式晚到的定稿再补尾巴,组合态这一版就是提交)",
-                                    final_wait_ms, waited
-                                ));
-                            }
-                            println!(
-                                "[ouuutput] ⏱ 等定稿超过 {}ms,先把现在的文字打上屏(按键模式:晚到的定稿再补尾巴;组合态:这一版就是提交)",
-                                final_wait_ms
-                            );
-                            buf.push(Msg::Final { text, raw, reason: "cap".into() });
-                        }
-                    }
-                }
-            }
+            // Read queued finals first; a timeout is not a second producer on this channel.
             match side.rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(m) => buf.push(m),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -2772,9 +2788,9 @@ fn worker(
                         "keep".into()
                     },
                 ),
-                "merge_terms" => serde_json::Value::Bool(
-                    MERGE_TERMS.load(std::sync::atomic::Ordering::Relaxed),
-                ),
+                "merge_terms" => {
+                    serde_json::Value::Bool(MERGE_TERMS.load(std::sync::atomic::Ordering::Relaxed))
+                }
                 "fix_case" => {
                     serde_json::Value::Bool(FIX_CASE.load(std::sync::atomic::Ordering::Relaxed))
                 }
@@ -2785,44 +2801,22 @@ fn worker(
             };
             let _ = side.send_set(&key, v);
         }
-
-        // 3) ASR 输出 → 上屏
-        //
-        // 焦点守卫(体检报告 §4.3):目标模式只在**按下时**判一次「往哪个窗口打」,
-        // 之后每次上屏注入的都是**当时的**前台窗口 —— 所以「按住热键说话途中切窗」
-        // 会把后半句打进别的窗口。这里在每次注入前复核一次:和按下时不一致就中止本句,
-        // 只在本句剩下的时间里生效(下一次按下会重新记录)。
-        // ⚠️ 只有不一致时才动手:同一个窗口内正常输入的主路径一点都不受影响。
-        if o.focus_guard && !focus_lost && guard_hwnd != 0 && stage != Stage::Idle {
-            let cur = inject::focused_window();
-            if cur != guard_hwnd {
-                focus_lost = true;
-                // 组合态:整句还挂在应用自己的组合串里(一个字节都没上屏)——
-                // **提交它**,落到那一句原本的目标窗口里(看得见、能删,不是执行);
-                // 丢掉就等于用户说了一半的字凭空消失(2026-11-02 用户明确反对)。
-                // 键盘注入路已经打到**原窗口**上的字**不能**退 —— 退格打在**当前**
-                // 窗口上,删的是别人的内容。那条路只做「不再继续注入」。
-                if !o.dry {
-                    if let Err(e) = wr.commit_shown() {
-                        if let Some(l) = &o.log {
-                            l.line(&format!("! 提交已显示的组合串失败: {e}"));
-                        }
-                        eprintln!("[inject] 提交组合串失败: {e}");
-                    }
-                }
-                let line = format!(
-                    "[ouuutput] ⚠ 说话期间前台窗口变了(0x{guard_hwnd:X} → 0x{cur:X})→ 本句中止注入,不再往新窗口里打字{}\
-                     (要关掉这个保护:focus_guard = false)",
-                    if o.dry { "〔dry-run:真实运行会中止〕" } else { "" }
-                );
-                println!("{line}");
-                if let Some(l) = &o.log {
-                    l.line(&format!("! {line}"));
-                }
+        // Guard the entire utterance, not just the release tail. The optional
+        // legacy focus flag only controls extra diagnostics, not safety checks.
+        if !o.dry
+            && !practice_utterance
+            && !focus_lost
+            && guard_hwnd != 0
+            && stage != Stage::Idle
+            && inject::focused_window() != guard_hwnd
+        {
+            focus_lost = true;
+            wr.abandon();
+            ov_hide(&o.overlay);
+            if o.focus_guard {
+                eprintln!("[inject] 焦点已改变，停止本句写入");
             }
         }
-
-        // 收尾上限的秒表:进 AwaitFinal 开始算,离开就清(所以下一句是重新起算的)。
         if stage == Stage::AwaitFinal {
             if await_since.is_none() {
                 await_since = Some(Instant::now());
@@ -2831,104 +2825,30 @@ fn worker(
             await_since = None;
         }
 
-        // 2.9) 用户自己动手了 → 这一句剩下的注入立刻停手。
-        //
-        // 只盯**松手之后**这段收尾窗口(尾巴 + 等定稿):句尾空格、迟到的定稿修正
-        // 都落在这里。用户按下热键开始新一句时 `released_tick` 归零,不会误伤。
-        // 注入事件不算(`hotkey::last_user_input_ms` 只记真的按键/点击)。
-        if !user_interrupted && stage != Stage::Idle {
+        if !o.dry && !practice_utterance && !user_interrupted && stage != Stage::Idle {
             let rel_tick = tail.as_ref().map(|t| t.start_tick).unwrap_or(released_tick);
-            let diag_fired = diag_key_after
-                .is_some_and(|ms| rel_tick != 0 && hotkey::input_clock_ms() >= rel_tick + ms);
-            if rel_tick != 0 && (hotkey::last_user_input_ms() > rel_tick || diag_fired) {
+            let simulated = diag_key_after.is_some_and(|ms| {
+                rel_tick != 0 && hotkey::input_clock_ms() >= rel_tick.saturating_add(ms)
+            });
+            if hotkey::user_epoch() != press_epoch || simulated {
                 user_interrupted = true;
-                // 组合态:这一版已经显示出来了,交出去(不然它一直占着应用的按键处理);
-                // 按键模式:什么都不做 —— 那些字是真按键打进去的,本来就在屏幕上。
-                if let Err(e) = wr.commit_shown() {
-                    if let Some(l) = &o.log {
-                        l.line(&format!("! 提交已显示的组合串失败: {e}"));
-                    }
-                    eprintln!("[inject] 提交组合串失败: {e}");
-                }
-                let line = "[ouuutput] ✋ 你已经自己动手(键盘/鼠标)→ 这一句剩下的注入立刻停手;屏幕上已有的字不动,迟到的定稿/句尾空格不再补".to_string();
-                println!("{line}");
-                if let Some(l) = &o.log {
-                    l.line(&format!("! {line}"));
-                }
+                wr.abandon();
+                ov_hide(&o.overlay);
+                eprintln!("[inject] 已检测到手工编辑，停止改写");
             }
         }
-
         side.drain(&mut buf);
-        for m in buf.drain(..) {
-            // 空闲状态下迟到的东西一律丢掉(别把已经上屏的字擦掉、也别让
-            // 模型把静音「听」成字打到屏幕上)
+        for m in turn.accept_batch(buf.drain(..), stage == Stage::AwaitFinal) {
             if stage == Stage::Idle {
                 continue;
             }
-            // 这一句已经定稿了:迟到的 streaming 一律不认(见 `finalized` 的注释)。
-            // 留一行日志 —— 「为什么这句没上屏」是用户真会问的问题。
-            if finalized && matches!(&m, Msg::Partial { .. }) {
-                if let Some(l) = o.log.as_ref() {
-                    l.line("[ouuutput] ! 丢弃已定稿后的迟到 streaming(不回头改屏幕上那句话)");
-                }
+            if cap_fired && matches!(&m, Msg::Partial { .. }) {
                 continue;
             }
-            // 上一句的定稿还没回来,但**新一句已经出字**了 —— 这笔账当场作废。
-            //
-            // 不这么做的后果(2026-11-01 用户实测「一句话被贴上两遍」):新句子的字写进
-            // 上一句没归零的账里,上一句的定稿一到,差额算术就把新句的字当成自己的尾巴
-            // 改来改去。这里归零 + 标记作废,那条迟到的定稿到点后整条丢掉
-            // (它的字早就在屏幕上:流式 partial 一路打过去,加上 cap 那一版)。
-            if defer_reset && matches!(&m, Msg::Partial { .. }) {
-                reset_writer(&mut wr);
-                defer_reset = false;
-                defer_expired = true;
-                if let Some(l) = o.log.as_ref() {
-                    l.line(
-                        "! 上一句的定稿未回而新句已出字:作废上一句的末字修正(它的字已上屏),\
-                         新句从干净的账开始",
-                    );
-                }
-            }
-            // `cap` = 收尾硬上限到点时,我们**自己**把"当前最好的一版"先打上屏的那一次
-            // (见 `final_wait_ms`)。它 **不是**这一句的结束:真 final 通常还在路上,
-            // 到了以后照常走 finish 那条路 —— 关键模式下 `finalize` 是**差额补打**
-            // (common_prefix + 只打多出来的尾巴),所以晚到的那一版只会把最后那个字补上,
-            // 不会重复上屏、也不会把这一句判死。
-            // 所以这里**不能**把 cap 归进 is_final_finish:那会让 stage 提前变 Idle,
-            // 之后真 final 反而被当迟到帧丢掉 —— 用户的"最后一个字"就真没了。
+            let is_error = matches!(&m, Msg::Error { .. });
             let is_final_finish = matches!(&m, Msg::Final { reason, .. } if reason == "finish");
             let is_final_endpoint = matches!(&m, Msg::Final { reason, .. } if reason == "endpoint");
-            // 上一句的定稿还挂着(`prev_final_open`):这段时间收到的定稿都属于**上一句**。
-            //
-            // 分两种情形(见 `prev_final_open` 那段的注释):
-            //   · **新句还没出字**(`!defer_expired`):账还是完整的上句文本,让那条
-            //     `finish` 回执走正常路径只做**差额补打** —— 它只会把上一句的尾巴修得更准
-            //     (这就是 `defer_reset` 当初的设计目的),补完再由下面那条分支归零。
-            //   · **新句已经出字**(`defer_expired`):账已经作废,一并丢掉 —— 放它进来
-            //     `finalize` 就会拿新句的字当上一句的尾巴改,屏幕上先回退成上一句、
-            //     再把新句重打一遍。
-            // ⚠️ `endpoint` 这一类**无论哪种情形**都丢:它只是上一句"自己判到端点",
-            // 而上一句的收尾我们早就发了 `finish`;放它进来不但会改屏幕,它自己那条
-            // `reason == "endpoint"` 还会顺手把账归零(`handle_msg` 里那一步),
-            // 于是紧随其后的 `finish` 回执就变成"往空白账上整句重打" ——
-            // 实测后果是「上一句被贴两遍、新句一个字都没上屏」。
-            if prev_final_open && (is_final_finish || is_final_endpoint) {
-                // 只有我们**要**的那条回执能让记号退休 —— 它才是"上一句到此为止"的凭据。
-                // 一丢就撤是错的:两条一起迟到时,第二条会从"作废"里漏出去(实测踩到)。
-                if is_final_finish {
-                    prev_final_open = false;
-                }
-                if !(is_final_finish && !defer_expired) {
-                    if let Some(l) = o.log.as_ref() {
-                        l.line(&format!(
-                            "! 丢弃上一句迟到的定稿({}):它的字已上屏,不再回头改;当前句状态不受影响",
-                            if is_final_finish { "finish" } else { "endpoint" }
-                        ));
-                    }
-                    continue;
-                }
-            }
+
             let ui = Ui {
                 log: o.log.as_ref(),
                 dry: o.dry,
@@ -2941,16 +2861,29 @@ fn worker(
             if let Msg::Partial { text, raw, .. } = &m {
                 last_text_at = Instant::now();
                 // 记下"当前最好的一版":收尾上限到点时靠它定稿(见 `final_wait_ms`)。
-                last_partial = Some((text.clone(), raw.clone()));
+                if !text.is_empty() {
+                    last_partial = Some((text.clone(), raw.clone()));
+                    undo_receipt = None;
+                }
             }
             // 上下文偏置：定稿时记下这句的**原文**（不是渲染后的文本 ——
             // 渲染层做过标点/空格整形，拿来抽术语反而更脏）。要在 handle_msg 之前取。
-            if !practice_utterance {
+            if !practice_utterance
+                && !o.dry
+                && onboarding::capture_mode() != ObCapture::SpeechPractice
+            {
                 if let Msg::Final { text, raw, reason } = &m {
+                    if !text.is_empty() {
+                        recovered = Some((Instant::now(), text.clone()));
+                    }
                     // cap 是"先打上屏的那一版",不是这一句的终稿:别让它进上下文偏置历史
                     // (否则同一句会进两次,抽术语时算重)。
                     if reason != "cap" {
-                        let rec = if raw.is_empty() { text.as_str() } else { raw.as_str() };
+                        let rec = if raw.is_empty() {
+                            text.as_str()
+                        } else {
+                            raw.as_str()
+                        };
                         history.push(rec);
                     }
                     // 语料:一句一份(音频在 send_frame 那边攒好了,这里收口)。
@@ -2983,77 +2916,147 @@ fn worker(
                     }
                 }
             }
-            // 只在组合态才克隆消息(便宜),别的模式不白花这一次拷贝。
-            let retry = if wr.mode().is_compose() { Some(m.clone()) } else { None };
+            let nonempty_final = matches!(&m,Msg::Final{text,..} if !text.is_empty());
+            let uncertain = wr.mode() == inject::KeyMode::Tsf;
             let failed = handle_msg(m, &mut wr, &ui);
-            // finish 的 final = 这一句彻底定稿;尾巴期间的 endpoint 也已经定稿
-            if failed {
-                if let Some(msg) = retry {
-                    if wr.mode() == inject::KeyMode::Tsf && !tsf_fallback {
-                        tsf_fallback = true;
-                        let line = "[ouuutput] TSF 通道不可用(版本不匹配 / 端点没了 / 对面挂了)"
-                            .to_string()
-                            + " → 之后改走 auto 那条通道,这一句重试一次";
-                        if let Some(l) = o.log.as_ref() {
-                            l.line(&format!("! {line}"));
-                        }
-                        eprintln!("{line}");
-                    }
-                    // 退档用哪条策略:生产就是 `auto`(按窗口判,该 WM_CHAR 就 WM_CHAR)。
-                    // 【测试专用】`OUUUTPUT_DIAG_FALLBACK_POLICY=on` 可以把它钉死,
-                    // 好在私有桌面(那里 SendInput 进不去)上验"退档真的把字打上了"。
-                    let fb = std::env::var("OUUUTPUT_DIAG_FALLBACK_POLICY")
-                        .unwrap_or_else(|_| "auto".to_string());
-                    install_injection_mode(&fb, &mut wr, &o);
-                    let _ = handle_msg(msg, &mut wr, &ui);
-                }
+            if failed && uncertain {
+                // A lost acknowledgement may have applied. Never replay via a second channel.
+                tsf_fallback = true;
             }
-            if is_final_finish || (is_final_endpoint && stage != Stage::Recording) {
-                if defer_reset {
-                    // 这条定稿属于**上一句**(新一句已经开始 —— `defer_reset` 就是这个记号):
-                    // 只让它把上一句的尾巴补完(handle_msg 已经跑过),然后归零。
-                    //
-                    // ⚠️ 绝不能在这里把 `stage = Idle` / `finalized = true` 按下去 ——
-                    // 那两个状态此刻属于**新一句**。按下去之后,新句子的后续帧会被上面
-                    // 那两处守卫(Idle 跳过、finalized 丢弃迟到 streaming)当成迟到帧丢掉,
-                    // 用户看到的就是「后半句直接没了」。
-                    reset_writer(&mut wr);
-                    defer_reset = false;
-                    if let Some(l) = o.log.as_ref() {
-                        l.line("! 上一句的定稿到了(新句已开始):只补它的尾巴,不动当前句的状态");
+            if is_error {
+                recording = false;
+                tail = None;
+                stage = Stage::Idle;
+                wr.abandon();
+                ov_hide(&o.overlay);
+                if !o.dry && !practice_utterance {
+                    if let Some((text, raw)) = last_partial.take() {
+                        recovered = Some((Instant::now(), text.clone()));
+                        let _ = corpus
+                            .finish(serde_json::json!({"text":text,"raw":raw,"reason":"error"}));
                     }
+                    notify_writer(&o, "识别中止，未重发；可在托盘复制最近识别稿");
+                }
+                practice_utterance = false;
+            } else if is_final_finish || is_final_endpoint {
+                if !o.dry
+                    && !practice_utterance
+                    && wr.stopped()
+                    && nonempty_final
+                    && recovered.is_some()
+                {
+                    notify_writer(
+                        &o,
+                        "未能确认输入框内容，已停止自动改写；两分钟内可在托盘点「复制识别稿」",
+                    );
+                }
+                // Keep the last verified native range through a trailing empty
+                // finish. Never carry A's receipt across a new press or real B.
+                if !o.dry && !practice_utterance && (nonempty_final || !wr.injected().is_empty()) {
+                    undo_receipt = wr.take_undo().map(|r| (Instant::now(), r));
+                }
+                last_partial = None;
+                if is_final_endpoint {
+                    // An endpoint is a segment boundary, not an acknowledgement of finish.
+                    // Do not transfer a failed/abandoned field to the next segment.
+                    if !wr.stopped() && !focus_lost && !user_interrupted {
+                        wr.abandon();
+                        reset_writer(&mut wr);
+                        begin_writer(
+                            &mut wr,
+                            &o,
+                            &policy,
+                            guard_hwnd,
+                            press_epoch,
+                            practice_utterance,
+                        );
+                    }
+                    cap_fired = false;
+                    await_since = None;
                 } else {
-                    if is_final_finish {
-                        // 定稿之后这一句的 streaming 一律不认(见 `finalized` 的注释)
-                        finalized = true;
-                        // T5.2:记下这一句落在哪个窗口、净打上去几个字 —— "收回上一句"要用。
-                        // 净字数 = 这一句的差额(打字 - 退格),不是累计值。
-                        if !practice_utterance {
-                            let typed = wr.typed_chars.saturating_sub(typed0);
-                            let bs = wr.backspaces.saturating_sub(bs0);
-                            let net = typed.saturating_sub(bs);
-                            let target = inject::focused_window();
-                            last_undo = Some((target, net));
-                            if let Some(ms) = diag_undo_ms {
-                                diag_undo_at = Some(std::time::Instant::now() + std::time::Duration::from_millis(ms));
-                            }
-                        }
+                    wr.abandon();
+                    reset_writer(&mut wr);
+                    if !o.dry && !practice_utterance && undo_receipt.is_some() {
+                        diag_undo_at = diag_undo_ms
+                            .and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
                     }
                     stage = Stage::Idle;
                     practice_utterance = false;
                 }
             }
         }
+        // Only the ASR sidecar produces wire finals. Decide on a provisional
+        // handoff after consuming that turn's queued events, not before.
+        if let Some((waited, text, raw)) = cap_due(
+            stage,
+            cap_fired,
+            final_wait_ms,
+            await_since.map(|t| t.elapsed().as_millis()),
+            last_partial.as_ref(),
+        ) {
+            cap_fired = true;
+            cap_waited = Some(waited);
+            let ui = Ui {
+                log: o.log.as_ref(),
+                dry: o.dry,
+                max_bs: o.max_backspace,
+                t0,
+                focus_ok: !focus_lost,
+                user_ok: !user_interrupted,
+                practice: practice_utterance,
+            };
+            if !o.dry && !practice_utterance {
+                recovered = Some((Instant::now(), text.clone()));
+            }
+            handle_msg(
+                Msg::Final {
+                    text,
+                    raw,
+                    reason: "cap".into(),
+                },
+                &mut wr,
+                &ui,
+            );
+        }
     }
+}
+
+fn cap_due(
+    stage: Stage,
+    already: bool,
+    limit: u128,
+    elapsed: Option<u128>,
+    best: Option<&(String, String)>,
+) -> Option<(u128, String, String)> {
+    let waited = elapsed?;
+    if stage != Stage::AwaitFinal || already || limit == 0 || waited < limit {
+        return None;
+    }
+    let (text, raw) = best?;
+    if text.is_empty() {
+        return None;
+    }
+    Some((waited, text.clone(), raw.clone()))
 }
 
 /// 尾巴参数（run 和 config 都用它，保证两边说的是一回事）。
 fn tail_of(a: &Args) -> Result<TailCfg> {
+    // The bundled X-ASR 160 still improves with ~800 ms of right context.
+    // This is synthetic audio decoded immediately, not a longer mic recording.
+    let model = a
+        .s("model_dir", "--model-dir")
+        .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+    let pad_default = if Path::new(&model).file_name() == Some(std::ffi::OsStr::new(DEFAULT_MODEL))
+    {
+        800
+    } else {
+        480
+    };
     Ok(TailCfg {
         min_ms: a.u("tail_ms", "--tail-ms", 200)? as u32,
         max_ms: a.u("tail_max_ms", "--tail-max-ms", 1200)? as u32,
         quiet_ms: a.u("tail_quiet_ms", "--tail-quiet-ms", 250)? as u32,
-        pad_ms: a.u("tail_pad_ms", "--tail-pad-ms", 480)? as u32,
+        pad_ms: a.u("tail_pad_ms", "--tail-pad-ms", pad_default)? as u32,
         rms: a.f("tail_rms", "--tail-rms", 0.012)? as f32,
     })
 }
@@ -3814,7 +3817,7 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(1500));
             loop {
-                let _ = press_tx.send(hotkey::HookEvent::Down);
+                let _ = press_tx.send(hotkey::HookEvent::Down{epoch:hotkey::user_epoch()});
                 std::thread::sleep(Duration::from_millis(ms));
                 let _ = press_tx.send(hotkey::HookEvent::Up);
                 std::thread::sleep(Duration::from_millis(1500));
@@ -4012,6 +4015,10 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
                 TRAILING_SPACE.store(v, O::Relaxed);
                 ("trailing_space", if v { "true" } else { "false" },
                  if v { "后面自动加空格:开(只补一个)" } else { "后面自动加空格:关" }.to_string())
+            }
+            tray::TrayToggle::CopyRecovered => {
+                COPY_REQUEST.store(true,std::sync::atomic::Ordering::SeqCst);
+                return;
             }
             tray::TrayToggle::UndoLast => {
                 // 只是置位:真正的退格在 worker 里做(它才持有写入器与上一句的记账)
@@ -4652,6 +4659,9 @@ fn cmd_selftest(args: &[String]) -> Result<()> {
 
             let mut w = inject::StreamWriter::new(max_bs, true);
             w.set_mode(mode);
+            if !mode.is_compose() {
+                w.bind(inject::focused_window(),hotkey::user_epoch(),false)?;
+            }
             if mode == inject::KeyMode::Tsf {
                 // `--pid` 是**测试床用**的显式目标:窗口在别的桌面上时
                 // `GetWindowThreadProcessId` 会返回 0(句柄是桌面作用域的),
@@ -4858,5 +4868,127 @@ fn main() -> Result<()> {
             usage();
             std::process::exit(2);
         }
+    }
+}
+#[cfg(test)]
+mod revision_tests {
+    use super::*;
+
+    fn message(w: &mut inject::StreamWriter, ui: &Ui, s: &str, reason: &str) {
+        let m = if reason == "partial" {
+            Msg::Partial {
+                text: s.into(),
+                raw: s.into(),
+                ms: 0.,
+            }
+        } else {
+            Msg::Final {
+                text: s.into(),
+                raw: s.into(),
+                reason: reason.into(),
+            }
+        };
+        assert!(!handle_msg(m, w, ui));
+    }
+    fn ui(dry: bool) -> Ui<'static> {
+        Ui {
+            log: None,
+            dry,
+            max_bs: 8,
+            t0: Instant::now(),
+            focus_ok: true,
+            user_ok: true,
+            practice: false,
+        }
+    }
+    #[test]
+    fn dry_never_writes_even_on_cap_or_when_streaming_disabled() {
+        for stream in [false, true] {
+            for mode in [inject::KeyMode::WmChar(0), inject::KeyMode::WmCharFinal(0)] {
+                let mut w = inject::StreamWriter::new(8, stream);
+                w.set_mode(mode);
+                for r in ["partial", "endpoint", "cap", "finish"] {
+                    message(&mut w, &ui(true), "明天见", r);
+                }
+                assert!(w.injected().is_empty());
+                assert_eq!((w.typed_chars, w.backspaces), (0, 0));
+            }
+        }
+    }
+    #[test]
+    fn cap_wins_once_for_one_shot_late_partial_cannot_duplicate() {
+        for (stream, mode) in [
+            (false, inject::KeyMode::WmChar(0)),
+            (true, inject::KeyMode::WmCharFinal(0)),
+        ] {
+            let mut w = inject::StreamWriter::new(8, stream);
+            w.set_mode(mode);
+            for (s, r) in [
+                ("晚安", "partial"),
+                ("晚安", "cap"),
+                ("乱序", "partial"),
+                ("晚安啦", "finish"),
+                ("晚安到明天", "finish"),
+            ] {
+                message(&mut w, &ui(false), s, r);
+            }
+            assert_eq!(w.injected(), "晚安");
+            assert_eq!((w.typed_chars, w.backspaces), (2, 0));
+        }
+    }
+    #[test]
+    fn real_finish_may_revise_owned_cap_but_late_partial_cannot() {
+        let mut w = inject::StreamWriter::new(8, true);
+        w.set_mode(inject::KeyMode::WmChar(0));
+        message(&mut w, &ui(false), "晚安", "cap");
+        message(&mut w, &ui(false), "乱序", "partial");
+        assert_eq!(w.injected(), "晚安");
+        message(&mut w, &ui(false), "晚安啦", "finish");
+        message(&mut w, &ui(false), "迟到的其他字", "finish");
+        assert_eq!(w.injected(), "晚安啦");
+    }
+    #[test]
+    fn interruption_stops_every_later_message_and_has_no_blind_undo() {
+        for focus in [true, false] {
+            let mut w = inject::StreamWriter::new(8, true);
+            w.set_mode(inject::KeyMode::WmChar(0));
+            message(&mut w, &ui(false), "春夏秋冬", "finish");
+            reset_writer(&mut w);
+            message(&mut w, &ui(false), "再见", "partial");
+            assert_eq!(w.typed_chars, 2);
+            let mut lost = ui(false);
+            lost.focus_ok = focus;
+            lost.user_ok = !focus;
+            message(&mut w, &lost, "不要回退", "partial");
+            message(&mut w, &ui(false), "迟到改写", "finish");
+            assert_eq!(w.injected(), "再见");
+            assert_eq!((w.typed_chars, w.backspaces), (2, 0));
+            assert!(w.undo(2).is_err());
+            assert!(w.undo(6).is_err());
+        }
+    }
+
+    #[test]
+    fn timeout_is_considered_only_after_wire_finals() {
+        let p = ("本句".to_owned(), "".to_owned());
+        assert!(cap_due(Stage::AwaitFinal, false, 1200, Some(1201), Some(&p)).is_some());
+        assert!(cap_due(Stage::Idle, false, 1200, Some(1201), Some(&p)).is_none());
+        assert!(cap_due(Stage::Recording, false, 1200, Some(1201), Some(&p)).is_none());
+        assert!(cap_due(Stage::AwaitFinal, true, 1200, Some(1201), Some(&p)).is_none());
+        assert!(cap_due(Stage::AwaitFinal, false, 1200, Some(1199), Some(&p)).is_none());
+        assert!(cap_due(Stage::AwaitFinal, false, 0, Some(1201), Some(&p)).is_none());
+        assert!(cap_due(Stage::AwaitFinal, false, 1200, Some(1201), None).is_none());
+    }
+    #[test]
+    fn extra_context_is_only_for_bundled_x160_and_does_not_override_settings() {
+        let st = Settings::default();
+        let parse = |cli: &[String]| tail_of(&Args { cli, st: &st }).unwrap().pad_ms;
+        assert_eq!(parse(&[]), 800);
+        assert_eq!(
+            parse(&["--model-dir".into(), format!("models/{DEFAULT_MODEL}")]),
+            800
+        );
+        assert_eq!(parse(&["--model-dir".into(), "other".into()]), 480);
+        assert_eq!(parse(&["--tail-pad-ms".into(), "320".into()]), 320);
     }
 }

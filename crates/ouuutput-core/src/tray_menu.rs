@@ -18,7 +18,7 @@ use crate::tray::{
     ID_HALO_SPREAD_BASE, ID_HALO_TINT_BASE, ID_HOTKEY_BASE, ID_LEADING_SPACE, ID_MERGE_TERMS,
     ID_ONBOARD, ID_ORB_RESET, ID_ORB_SIZE_BASE, ID_OVERLAY_BASE, ID_PUNCT_SPACE, ID_RELEASE_KEYS,
     ID_RESTART, ID_RING_SENS_BASE, ID_RING_SIZE_BASE, ID_SHOW_CONSOLE, ID_SILENCE_BASE,
-    ID_TRAILING_SPACE, ID_UNDO_LAST, INDICATOR_SIZE_NAMES, RING_SENS_NAMES, SILENCE_CHOICES,
+    ID_TRAILING_SPACE, ID_UNDO_LAST, ID_COPY_RECOVERED, INDICATOR_SIZE_NAMES, RING_SENS_NAMES, SILENCE_CHOICES,
     TrayFlags,
 };
 
@@ -934,11 +934,29 @@ fn build_layout(f: &TrayFlags, open: Option<Drawer>, title_ver: &str) -> Layout 
     }
     y += tools_h + 10.0;
 
-    // 7) 底部操作行：撤回上一句 + 退出
+    // 7) 底部操作行：撤回上一句 + 复制识别稿 + 退出
     let exit_w = 72.0;
-    let undo_w = inner_w - exit_w - 8.0;
+    let undo_w = (inner_w - exit_w - 16.0) / 2.0;
     w.push(Widget {
-        rect: RectF { l: inner_l, t: y, r: inner_l + undo_w, b: y + 32.0 },
+        rect: RectF {
+            l: inner_l + undo_w + 8.0,
+            t: y,
+            r: inner_r - exit_w - 8.0,
+            b: y + 32.0,
+        },
+        kind: WidgetKind::FooterBtn {
+            text: "复制识别稿".into(),
+            danger: false,
+        },
+        action: Some(Action::CommandClose(ID_COPY_RECOVERED)),
+    });
+    w.push(Widget {
+        rect: RectF {
+            l: inner_l,
+            t: y,
+            r: inner_l + undo_w,
+            b: y + 32.0,
+        },
         kind: WidgetKind::FooterBtn {
             text: "撤回上一句".into(),
             danger: false,
@@ -946,7 +964,12 @@ fn build_layout(f: &TrayFlags, open: Option<Drawer>, title_ver: &str) -> Layout 
         action: Some(Action::CommandClose(ID_UNDO_LAST)),
     });
     w.push(Widget {
-        rect: RectF { l: inner_r - exit_w, t: y, r: inner_r, b: y + 32.0 },
+        rect: RectF {
+            l: inner_r - exit_w,
+            t: y,
+            r: inner_r,
+            b: y + 32.0,
+        },
         kind: WidgetKind::FooterBtn {
             text: "退出".into(),
             danger: true,

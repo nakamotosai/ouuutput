@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none'">
+<title>ouuutput · 写回回归</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f5f2;color:#202922;font:15px/1.45 "Microsoft YaHei UI",sans-serif}main{max-width:1260px;margin:0 auto;padding:clamp(20px,3.4vw,54px)}header,.top,.stat,.bar,.brand,.stats,.foot{display:flex;align-items:center;justify-content:space-between;gap:14px}
+.brand{font:800 26px/1 Arial;letter-spacing:-1px;gap:11px}.brand svg{border-radius:10px}.tag,.label,small,.count{font:600 12px/1.5 "Cascadia Mono",Consolas,monospace;letter-spacing:1px;color:#626c66}.tag{letter-spacing:1.7px;font-size:12px}h1{font-size:clamp(27px,3.05vw,46px);line-height:1.15;letter-spacing:-1.5px;margin:0 0 12px;font-weight:750}p{margin:0;color:#606860}
+header{padding-bottom:20px;border-bottom:1px solid #d2d7d0}.top{margin:30px 0 24px;align-items:flex-end}.stats{gap:28px}.stat{display:block;text-align:right}.stat strong{font:600 36px/1 Arial;letter-spacing:-1px;display:block;color:#20734a}small{font-size:12px;letter-spacing:0}.stage{background:#152f27;color:#fff;padding:24px 28px;border-radius:18px}
+button{font:inherit;font-weight:600;line-height:1;padding:12px 19px;background:#c0f49a;color:#153627;border:1px solid #c0f49a;border-radius:28px;white-space:nowrap;cursor:pointer}button:hover{filter:brightness(.93)}button:focus-visible{outline:3px solid #f6be72;outline-offset:3px}.bar{gap:8px}.stage .label{color:#b5cfc3}.input{font:600 clamp(19px,2.1vw,31px)/1.47 "Microsoft YaHei UI",sans-serif;overflow-wrap:anywhere;margin:12px 0}.input b{color:#c3f59f;font-weight:600;padding:0 2px;border-bottom:2px solid #8ac275}.input span{color:#b5cfc3;font-weight:400;font-size:.8em}.stage .summary{font-size:14px;color:#bccec6}.buttons{display:flex;gap:9px}.secondary{background:transparent;color:white;border-color:#59736b}.dot{color:#c3f59f;font-size:13px}.grid{display:grid;grid-template-columns:1fr 1fr 1fr;gap:18px;margin-top:22px}.group{background:white;border:1px solid #dcdfd9;border-radius:16px;padding:18px 20px}h2{font-size:18px;letter-spacing:-.2px;margin:0 0 4px}.group .label{font-size:11px}.group .brandline{margin:0 0 12px}.line{display:flex;gap:10px;justify-content:space-between;line-height:1.7;padding:6px 0;border-top:1px solid #eceeea;font-size:14px}.ok{font-size:13px;font-weight:650;color:#1a7145}.fail{font-size:13px;font-weight:650;color:#a42718}.foot{margin:16px 0;color:#677169;font-size:12px}.editor{position:fixed;top:0;left:-9000px;width:500px;height:100px;opacity:0;white-space:pre-wrap;pointer-events:none}#sink{position:fixed;left:-9000px}#ret{text-align:right}.badge{color:#15543a;background:#e9f7e1;border:1px solid #ccdfc3;border-radius:6px;font-size:12px;font-weight:bold;padding:5px 10px}
+@media(max-height:865px) and (min-width:850px){main{padding:24px 34px}header{padding-bottom:13px}.top{margin:19px 0 17px}.stage{padding:16px 24px}.grid{margin-top:16px}.line{padding:4px 0}.group{padding:14px 18px}.foot{margin:10px 0}.input{margin:8px 0}}
+@media(max-width:900px){.top{align-items:flex-start;flex-direction:column}.stats{gap:16px}.stat{text-align:left}.stat strong{font-size:27px}.group{padding:14px}.grid{gap:8px}.line{font-size:13px}}
+@media(max-width:770px){.grid{grid-template-columns:1fr}.foot,.bar{align-items:flex-start;flex-direction:column}.tag{display:none}.stage{padding:18px}.buttons{margin-top:8px}.top{margin-top:20px}h1{letter-spacing:-1px}#ret{text-align:left}}
+</style>
+</head>
+<body>
+<main>
+<header><div class="brand"><svg width="38" height="38" viewBox="0 0 38 38" aria-hidden="true"><rect width="38" height="38" fill="#152f27"/><path d="M9 16v6m5-10v14m5-18v22m5-17v12m5-9v6" fill="none" stroke="#c3f59f" stroke-width="2.9" stroke-linecap="round"/></svg> ouuutput</div><div class="tag">INPUT LAB　/　回退修正</div><div class="badge">本地夹具 · 合成文本</div></header>
+<section class="top"><div><h1>让前面的字，跟得上后文。</h1><p>只替换这次听写的片段。原文变了，就停下来。</p></div><div class="stats"><div class="stat"><strong id="pos">…</strong><small>逐步写回</small></div><div class="stat"><strong id="neg">…</strong><small>中断保护</small></div></div></section>
+<section class="stage" aria-label="写回过程">
+<div class="bar"><span class="label"><span class="dot">●</span>　RUST SPAN　/　<span id="step"></span></span><div class="buttons"><button type="button" id="next" class="secondary">下一步</button><button type="button" id="play">▶　回放修正</button></div></div>
+<div class="input"><span id="left"></span><b id="phrase"></b><span id="right"></span></div>
+<div class="summary" id="how"></div>
+</section>
+<section id="cards" class="grid"></section>
+<div class="foot"><span>浏览器 DOM 重放 Rust 导出的选区与替换内容。未连接真实聊天软件，未测试系统键盘派发。</span><span id="ret"></span></div>
+<details><summary>展开逐项结果</summary><pre style="white-space:pre-wrap" id="raw"></pre></details>
+</main>
+<input id="sink" tabindex="-1" aria-label="切换焦点的测试目标">
+<script>
+'use strict';
+// Regenerate TRACE with OUUUTPUT_TEST_TRACE + cargo test export_dom_replay_from_real_edit_transactions.
+const TRACE={"left":"会议🦜：","right":"｜保留尾注","steps":[{"from":5,"insert":"三点一","next":"三点一","remove":""},{"from":8,"insert":"起","next":"三点一起","remove":""},{"from":9,"insert":" review 啦","next":"三点一起 review 啦","remove":""},{"from":5,"insert":"3点一起 review 啦","next":"3点一起 review 啦","remove":"三点一起 review 啦"},{"from":15,"insert":"w","next":"3点一起 review","remove":"w 啦"},{"from":16,"insert":" 👍🏼","next":"3点一起 review 👍🏼","remove":""},{"from":17,"insert":"👍🏿","next":"3点一起 review 👍🏿","remove":"👍🏼"},{"from":17,"insert":"👩🏾‍💻","next":"3点一起 review 👩🏾‍💻","remove":"👍🏿"},{"from":17,"insert":"API","next":"3点一起 review API","remove":"👩🏾‍💻"},{"from":5,"insert":"明天3点一起 review API。","next":"明天3点一起 review API。","remove":"3点一起 review API"}]};
+const $=id=>document.getElementById(id),assert=(cond,msg)=>{if(!cond)throw Error(msg)};
+const types=[['普通文本框','TEXTAREA'],['富文本输入框','CONTENTEDITABLE'],['受控输入框模拟','ELECTRON-LIKE']];
+const disturbances=['manual','caret','select','paste','undo','submit','switch','ime','veto','echo'];
+function subject(kind){
+ const ta=kind===0,controlled=kind===2;
+ const field=document.createElement(ta?'textarea':'div');
+ field.className='editor';field.setAttribute('aria-label','测试输入框');
+ if(!ta)field.contentEditable='true';
+ field.spellcheck=false;document.body.appendChild(field);
+ function put(t){if(ta)field.value=t;else field.replaceChildren(document.createTextNode(t))}
+ function val(){return ta?field.value:field.textContent}
+ function point(i){
+  const w=document.createTreeWalker(field,NodeFilter.SHOW_TEXT);
+  for(let n=w.nextNode();n;n=w.nextNode()){if(i<=n.length)return[n,i];i-=n.length}
+  if(i===0)return[field,field.childNodes.length];throw Error('offset');
+ }
+ function range(a,b=a){const r=document.createRange();r.setStart(...point(a));r.setEnd(...point(b));return r}
+ function select(a,b=a){
+  if(ta){field.setSelectionRange(a,b);return}
+  const s=getSelection();s.removeAllRanges();s.addRange(range(a,b));
+ }
+ function pos(){
+  if(ta)return[field.selectionStart,field.selectionEnd];
+  const sel=getSelection();assert(sel.rangeCount===1,'selection missing');
+  const r=sel.getRangeAt(0);const l=document.createRange();l.selectNodeContents(field);l.setEnd(r.startContainer,r.startOffset);
+  return[l.toString().length,l.toString().length+r.toString().length];
+ }
+ let composing=false,veto=false,echo=false,epoch=0,stopped=false,calls=0,own='',pending='';
+ field.addEventListener('compositionstart',()=>{composing=true});
+ field.addEventListener('beforeinput',e=>{if(veto)e.preventDefault()});
+ field.addEventListener('input',e=>{
+   if(e.inputType!=='insertReplacementText'){epoch++;return}
+   if(echo){put('编辑器保留的旧内容');return}
+   if(controlled){const at=pos()[0];const next=val();put(next);select(at)}
+ });
+ put(TRACE.left+TRACE.right);field.focus({preventScroll:true});select(TRACE.left.length);
+ function write(op){
+   pending=op.next;
+   if(stopped)return false;
+   stopped=true;
+   const before=TRACE.left+own+TRACE.right,caret=TRACE.left.length+own.length;
+   if(document.activeElement!==field || epoch || composing || val()!==before)return false;
+   const [a,b]=pos();if(a!==caret||b!==caret||op.from+op.remove.length!==caret||before.slice(op.from,caret)!==op.remove)return false;
+   select(op.from,caret);
+   const [c,d]=pos();if(c!==op.from||d!==caret||val().slice(c,d)!==op.remove)return false;
+   const ev={data:op.insert,inputType:'insertReplacementText',bubbles:true,cancelable:true};
+   calls++;
+   if(!field.dispatchEvent(new InputEvent('beforeinput',ev)))return false;
+   if(ta)field.setRangeText(op.insert,c,d,'end');else{
+    const r=getSelection().getRangeAt(0);r.deleteContents();r.insertNode(document.createTextNode(op.insert));select(c+op.insert.length);
+   }
+   field.dispatchEvent(new InputEvent('input',{...ev,cancelable:false}));
+   if(val()!==TRACE.left+op.next+TRACE.right)return false;
+   const [e,f]=pos();if(e!==TRACE.left.length+op.next.length||e!==f)return false;
+   own=op.next;stopped=false;return true;
+ }
+ function disturb(key){
+   switch(key){
+    case 'manual':put('前文变动'+val());select(val().length-TRACE.right.length);break;
+    case 'caret':select(0);break;
+    case 'select':select(0,2);break;
+    case 'paste':put('用户粘贴');field.dispatchEvent(new InputEvent('input',{inputType:'insertFromPaste'}));break;
+    case 'undo':put(TRACE.left+TRACE.right);field.dispatchEvent(new InputEvent('input',{inputType:'historyUndo'}));break;
+    case 'submit':put('');select(0);break;
+    case 'switch':$('sink').focus({preventScroll:true});break;
+    case 'ime':field.dispatchEvent(new CompositionEvent('compositionstart',{data:'yi'}));break;
+    case 'veto':veto=true;break;
+    case 'echo':echo=true;break;
+   }
+   const previous=val(),count=calls;
+   assert(!write(TRACE.steps[3]),key+' first');
+   assert(!write(TRACE.steps[4]),key+' retry');
+   assert(pending===TRACE.steps[4].next,key+' preview');
+   assert(calls-count===(key==='veto'||key==='echo'?1:0),key+' calls');
+   assert(val()===(key==='echo'?'编辑器保留的旧内容':previous),key+' preserved');
+ }
+ return{write,disturb,close:()=>field.remove()};
+}
+function runTests(){
+ const results=[];
+ for(let i=0;i<types.length;i++){
+  const r={type:types[i][1],synced:0,blocked:[],errors:[]};
+  const normal=subject(i);try{
+    for(const op of TRACE.steps){assert(normal.write(op),'op '+r.synced);r.synced++}
+  }catch(err){r.errors.push(String(err))}finally{normal.close()}
+  for(const key of disturbances){
+   const test=subject(i);
+   try{for(const op of TRACE.steps.slice(0,3))assert(test.write(op),'setup '+key);test.disturb(key);r.blocked.push(key)}
+   catch(err){r.errors.push(key+': '+err)}finally{test.close()}
+  }
+  results.push(r);
+ }
+ return results;
+}
+function display(results){
+ $('pos').textContent=results.reduce((s,r)=>s+r.synced,0)+'/30';
+ $('neg').textContent=results.reduce((s,r)=>s+r.blocked.length,0)+'/30';
+ $('raw').textContent=JSON.stringify(results,null,2);
+ const cards=$('cards');cards.replaceChildren();
+ const blocks=[['中英混说 · 改写与缩短',1,5],['肤色 · 连字与整句重排',6,10],['手改 · 移动光标 · 选区',0,3],['粘贴 · 撤销 · 发送清空',3,6],['换焦点 · 输入法组字',6,8],['拒绝输入 · 回读不符',8,10]];
+ results.forEach((r,i)=>{
+   const card=document.createElement('article');card.className='group';
+   card.innerHTML='<div class="brandline"><h2>'+types[i][0]+'</h2><div class="label">'+types[i][1]+'</div></div>';
+   blocks.forEach(([name,a,b],j)=>{
+     const ok=j<2?r.synced>=b:disturbances.slice(a,b).every(k=>r.blocked.includes(k));
+     const line=document.createElement('div');line.className='line';
+     line.innerHTML='<span>'+name+'</span><span class="'+(ok?'ok':'fail')+'">'+(ok?(j<2?'✓ 一致':'✓ 停写'):'未通过')+'</span>';card.appendChild(line);
+   });cards.appendChild(card);
+ });
+ $('ret').textContent=results.every(x=>!x.errors.length)?'已通过 · 仅本地重放':'存在未通过项';
+}
+let current=9,timer=null;
+function show(i){
+ current=i;const op=TRACE.steps[i];
+ $('left').textContent=TRACE.left;$('right').textContent=TRACE.right;
+ $('phrase').textContent=op.next;$('step').textContent=String(i+1).padStart(2,'0')+' / 10';
+ $('how').textContent=(op.remove?'把「'+op.remove+'」替换为「'+op.insert+'」':'追加「'+op.insert+'」')+'　·　前后原文不变';
+}
+function stop(){clearInterval(timer);timer=null;$('play').textContent='▶　回放修正'}
+$('next').onclick=()=>{stop();show((current+1)%10)};
+$('play').onclick=()=>{if(timer){stop();return}show(0);$('play').textContent='Ⅱ　暂停回放';
+ timer=setInterval(()=>{show(current+1);if(current===9)stop()},800)};
+window.localResult=runTests();display(window.localResult);show(9);
+</script>
+</body></html>

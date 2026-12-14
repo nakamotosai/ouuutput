@@ -30,7 +30,9 @@ const XBUTTON2: u32 = 0x0002;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookEvent {
-    Down,
+    /// Capture physical edit generation in the hook. A busy UIA worker must
+    /// not adopt an editor changed while this event was queued.
+    Down { epoch: u64 },
     Up,
 }
 
@@ -221,7 +223,19 @@ pub fn last_user_input_ms() -> u64 {
 }
 
 /// 记一笔"用户自己按了键"。注入事件不记(见 `LAST_USER_INPUT_MS`)。
+static USER_EPOCH: AtomicU64 = AtomicU64::new(0);
+// A tray click should not itself invalidate Undo. Typing something manually,
+// even if the editor later restores exactly the same string, must do so.
+static KEY_EPOCH: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn key_epoch() -> u64 { KEY_EPOCH.load(Ordering::Acquire) }
+
+/// Physical edits, including two keydowns in the same millisecond, invalidate a live span.
+pub fn user_epoch() -> u64 {
+    USER_EPOCH.load(Ordering::Acquire)
+}
+
 fn mark_user_input() {
+    USER_EPOCH.fetch_add(1, Ordering::Release);
     LAST_USER_INPUT_MS.store(input_clock_ms(), Ordering::Relaxed);
 }
 static HOOK: AtomicIsize = AtomicIsize::new(0);
@@ -276,7 +290,7 @@ fn feed(is_down: bool) -> bool {
         if KEY_DOWN.swap(true, Ordering::Relaxed) {
             return true;
         }
-        HookEvent::Down
+        HookEvent::Down { epoch: user_epoch() }
     } else {
         if !KEY_DOWN.swap(false, Ordering::Relaxed) {
             return true; // 没按下过的抬起，一样丢掉
@@ -423,6 +437,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: usize, lparam: isize) -> 
         // 用户自己按了键(不是我们注入的、也不是热键本身)→ 记一笔:
         // 松手之后的收尾注入(补句尾空格 / 迟到的定稿修正)要据此**立刻停手**。
         if is_down && (*kb).flags & LLKHF_INJECTED == 0 && !is_trigger_key {
+            KEY_EPOCH.fetch_add(1,Ordering::Release);
             mark_user_input();
         }
         if is_trigger_key {

@@ -243,8 +243,8 @@ ouuutput $Version - local Windows voice input (no network at runtime)
   1. Unzip anywhere. No installer needed.
   2. Double-click ouuutput.exe or start.bat (use run.bat to keep a console window).
   3. Put the caret somewhere that accepts text (Notepad, browser, WeChat...).
-  4. Hold Right Ctrl, speak, release. Live corrections require a verifiable edit range.
-     If unavailable, check the preview and use the tray to copy the latest draft.
+  4. Hold Right Ctrl, speak, release. Live revisions appear in the floating HUD
+     alongside the halo animation, then deliver in one shot on release.
   5. Quit: right-click the tray icon -> Exit.
 
 Supported languages:

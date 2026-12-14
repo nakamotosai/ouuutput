@@ -7,6 +7,20 @@
 
 ## [Unreleased]
 
+## [0.4.5] - 2026-12-14
+
+### Changed
+
+- **常驻默认改为「HUD 实时流式修订 → 松手一次直投」**：说话过程中的改口、标点与回退修订全部在悬浮 HUD 内实时完成，目标窗口 0 退格；松手定稿后若焦点仍在原窗口且未手工打断，直接通过 `SendInput` / `WM_CHAR` 一次性投递整句终稿。需要逐字直接写入目标框时仍可通过 `--stream` 或 `stream = true` 开启。
+- **彻底移除跨进程 UIA 核验路径**：删除 `revision` 模块及 `Win32_UI_Accessibility` / `unicode-segmentation` 依赖，不再初始化跨进程 UI Automation COM，彻底消除微信、终端、浏览器、Electron 等不暴露 UIA 光标的宿主被误判拒写（`manual_or_focus`）或因跨进程 ALPC 等待导致快捷键无响应的问题。
+- **保护用户系统剪贴板**：正常直投上屏后不再覆盖系统剪贴板；仅在切窗失焦、手工打断或投递失败时自动复制到剪贴板兜底（带剪贴板代数防竞态检查，不会覆盖其他程序新复制的内容），托盘「复制识别稿」仍保留约 120 秒内存恢复稿。
+
+### Fixed
+
+- **悬浮 HUD 字幕与全屏流光/声波/白环动画同时显示**：在 `overlay.rs` 中将实时 HUD 字幕拆分为独立叠加层（`set_hud_text` / `clear_hud` / `clear_hud_after`），通过固定尺寸离屏缓存按字变更重绘并在 60fps 动画帧上预乘 alpha 叠混，不再因首字回显覆盖 `Mode::Halo` / `Orb` / `Ring` 而掐断全屏流动动画。
+- **修复悬浮层被普通窗口/终端挡住的 Z-order 问题**：将全屏悬浮窗高度设为 `sh - 1` 规避 Windows `win32k` 对精确整屏非激活 `WS_POPUP` 的后台全屏降层判定，并在首次显示（先 `ShowWindow` 后 `SetWindowPos`）及每次唤起/字幕更新时无尺寸变更、无焦点抢占重申 `HWND_TOPMOST`，保证流光与 HUD 始终浮在终端及其他窗口最顶层。
+- **消除前导空格探测的跨进程阻塞风险**：`caretctx.rs` 读取光标前文从无限阻塞的 `SendMessageW` 改为 30ms 超时的 `SendMessageTimeoutW(..., SMTO_ABORTIFHUNG)`，避免被卡住的目标控件拖死听写工作线程。
+
 ## [0.4.4] - 2026-12-14
 
 ### Fixed

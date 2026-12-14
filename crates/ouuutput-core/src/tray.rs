@@ -885,12 +885,34 @@ unsafe fn request_exit() {
         PostThreadMessageW(tid, 0x0012, 0, 0); // WM_QUIT
     }
 }
-/// Explicit tray action only. Never borrow the clipboard to type or read back.
+/// Try a brief busy period, but never overwrite a newer clipboard generation.
+/// Only acquisition is retried. An uncertain write MUST NOT be replayed.
+fn acquire_clipboard(
+    sequence: impl Fn() -> u32,
+    mut open: impl FnMut() -> bool,
+    close: impl FnOnce(),
+    mut wait: impl FnMut(u64),
+) -> anyhow::Result<()> {
+    let initial = sequence();
+    for delay in [0,2,4,8,16,24] {
+        if delay > 0 { wait(delay); }
+        anyhow::ensure!(sequence()==initial,"剪贴板已被其他程序更新");
+        if open() {
+            if sequence()==initial { return Ok(()); }
+            close();
+            anyhow::bail!("剪贴板已被其他程序更新");
+        }
+    }
+    anyhow::bail!("剪贴板正被其他程序使用")
+}
+
+/// Explicit tray action or one user-requested terminal transcript. Never
+/// borrow the clipboard to type or inspect/restore its previous contents.
 pub fn copy_recovered(text: &str) -> anyhow::Result<()> {
     use windows::Win32::{
         Foundation::{GlobalFree, HANDLE, HWND as Handle},
         System::{
-            DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
+            DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,GetClipboardSequenceNumber},
             Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
         },
     };
@@ -899,26 +921,64 @@ pub fn copy_recovered(text: &str) -> anyhow::Result<()> {
         .filter(|h| **h != 0)
         .ok_or_else(|| anyhow::anyhow!("托盘不可用"))?;
     anyhow::ensure!(
-        !text.is_empty() && crate::revision::valid(text),
+        !text.is_empty() && !text.contains('\0') && text.encode_utf16().count() <= 262144,
         "没有可恢复文本"
     );
     let utf16 = text.encode_utf16().chain([0]).collect::<Vec<_>>();
     unsafe {
         let h = GlobalAlloc(GMEM_MOVEABLE, utf16.len() * 2)?;
+        let mut transferred = false;
         let result = (|| -> anyhow::Result<()> {
             let dst = GlobalLock(h) as *mut u16;
             anyhow::ensure!(!dst.is_null(), "剪贴板缓冲区不可用");
             std::ptr::copy_nonoverlapping(utf16.as_ptr(), dst, utf16.len());
             let _ = GlobalUnlock(h);
-            OpenClipboard(Handle(hwnd))?;
+            acquire_clipboard(
+                || GetClipboardSequenceNumber(),
+                || OpenClipboard(Handle(hwnd)).is_ok(),
+                || { let _ = CloseClipboard(); },
+                |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+            )?;
             let copied = EmptyClipboard().and_then(|_| SetClipboardData(13, HANDLE(h.0 as isize)));
-            let _ = CloseClipboard();
+            let closed = CloseClipboard();
             copied?;
+            // SetClipboardData succeeded. Windows owns the allocation now,
+            // even if CloseClipboard failed, so the caller must not free it.
+            transferred = true;
+            closed?;
             Ok(())
         })();
-        if result.is_err() {
+        if !transferred {
             let _ = GlobalFree(h);
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    use super::acquire_clipboard;
+    use std::cell::Cell;
+
+    #[test]
+    fn busy_then_free_and_permanent_busy() {
+        let mut attempts = 0;
+        acquire_clipboard(|| 7, || { attempts+=1; attempts==3 },||panic!(),|_|()).unwrap();
+        assert_eq!(attempts,3);
+        assert!(acquire_clipboard(|| 7, || false,||panic!(),|_|()).is_err());
+    }
+
+    #[test]
+    fn neither_racing_writer_nor_new_copy_during_lock_is_replaced() {
+        for locked in [false,true] {
+            let seq=Cell::new(1u32);
+            let closed=Cell::new(false);
+            assert!(acquire_clipboard(
+                ||seq.get(),
+                || {seq.set(2);locked},
+                || closed.set(true), |_|()
+            ).is_err());
+            assert_eq!(closed.get(),locked);
+        }
     }
 }

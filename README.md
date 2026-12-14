@@ -1,18 +1,18 @@
 # ouuutput 输入法 —— 低延迟、全本地的语音输入法
 
-**Windows 10/11 x64** · **MIT License** · **Rust 主体 + Python ASR 子进程** · 版本 `0.4.4`
+**Windows 10/11 x64** · **MIT License** · **Rust 主体 + Python ASR 子进程** · 版本 `0.4.5`
 
-> **0.4.4 变更：按本次听写的文本范围修正，无法确认就停写。**
-> 可读回的输入框只改写本句文本；选区、光标、焦点或上下文改变时停写。不支持的控件走预览，托盘「复制识别稿」可手动取回最近一段。请一并更新 Rust 程序和随附的 Python 侧车。[使用限制及回归方法](docs/REVISION-SAFETY.md)
+> **0.4.5 变更：HUD 实时流式修订 + 松手一次直投，移除跨进程 UIA 核验。**
+> 说话中在悬浮 HUD 实时展示并修订识别文字，同时保留全屏流光/声波/白环动画并始终置顶在终端及应用窗口之上；松手定稿后直接一次性写入原窗口（目标窗口 0 退格），正常上屏不覆盖系统剪贴板，仅在切窗、手工打断或投递失败时自动复制到剪贴板兜底。[行为说明及离线回归](docs/REVISION-SAFETY.md)
 
-按住热键说话，松开定稿；可核验的输入框支持逐字改写，自带标点、阿拉伯数字归一化和热词。
+按住热键说话，松开定稿上屏；自带自动标点、阿拉伯数字归一化和热词。
 识别与标点全部在本机完成，**运行期不联网**。
 
 ```
 便携包：直接双击 ouuutput.exe 或 start.bat（源码目录双击 start.bat）
-→ 光标放进能打字的窗口（记事本 / 浏览器 / 微信 / VSCode）
-→ 按住【右 Ctrl】说话，松开
-→ 可核验时逐字上屏；否则看本地预览，确认后手动复制
+→ 光标放进能打字的窗口（记事本 / 浏览器 / 微信 / 终端 / VSCode）
+→ 按住【右 Ctrl】说话，悬浮 HUD 实时显示并修订
+→ 松开后整句直接上屏（切窗或打断时自动复制到剪贴板，托盘也可 120 秒内取回）
 → 托盘图标常驻；退出走「右键托盘 → 退出 ouuutput」
 ```
 
@@ -25,10 +25,10 @@
 
 | 项 | 值 |
 |---|---|
-| 版本 | `0.4.4` |
-| 发布 | [GitHub Release v0.4.4](https://github.com/nakamotosai/ouuutput/releases/tag/v0.4.4)（Windows x64 便携包与 SHA-256） |
+| 版本 | `0.4.5` |
+| 发布 | [GitHub Release v0.4.5](https://github.com/nakamotosai/ouuutput/releases/tag/v0.4.5)（Windows x64 便携包与 SHA-256） |
 | 官网 | [https://input.ouuut.com/](https://input.ouuut.com/)（下载链接如仍为旧版，请以本次 GitHub Release 为准） |
-| 说明 | [回写与验证边界](docs/REVISION-SAFETY.md) · [更新记录](CHANGELOG.md) |
+| 说明 | [上屏行为与离线回归](docs/REVISION-SAFETY.md) · [更新记录](CHANGELOG.md) |
 
 **升级**：先完成本句，在托盘退出旧版。解压完整便携包到新目录，保留旧目录和原配置。仅迁移个人 `ouuutput.conf`、`hotwords.txt` 等，不要混搭旧程序或旧脚本。若路径变化，请在新版托盘确认开机自启项指向新路径。
 
@@ -265,12 +265,12 @@ ouuutput selftest inject "文字"                只测上屏路径
 | `--ctx-hotwords <FILE>` | 偏置临时热词文件（默认 `.ctx_hotwords.txt`） |
 | `--merge-terms` / `--no-merge-terms` | 英文拆字合并(默认开) |
 | `--fix-case` / `--no-fix-case` | 英文大小写修复(默认开) |
-| `--ime-wmchar auto\|on\|off\|<策略>:<exe>[,<exe>]` | 默认 `auto`。经典 Edit / 简单 RichEdit 优先使用核验过的编辑范围；其他控件须能由 UI Automation 读回，才会使用策略选定的输入通道。`nostream:` 仅整句投递；Pebrel / TSF 为专用组合态，未确认的提交不重发。指定通道不等于解除核验。 |
-| `--leading-space` / `--no-leading-space` | 光标前有字时补空格（默认开） |
+| `--ime-wmchar auto\|on\|off\|<策略>:<exe>[,<exe>]` | 默认 `auto`：目标线程挂着中文/日文输入法时改走 `WM_CHAR` 避免英文字母被吃；`nostream:` 强制整句投递；Pebrel / TSF 为可选组合态 |
+| `--leading-space` / `--no-leading-space` | 光标前有字时补空格（默认开，探测带 30ms 超时保护） |
 | `--beam` / `--no-beam` | `modified_beam_search`（更准、稍慢；热词需要它） |
 | `--threads N` | 推理线程数（默认 2） |
 | `--throttle-ms N` | 流式渲染节拍（默认 80ms） |
-| `--max-backspace N` | 旧参数兼容；真实写回按核验范围替换，不按字数发送退格 |
+| `--max-backspace N` | 显式开启 `--stream` 时的单次流式退格阈值（默认 8）；默认 HUD 模式下不发送退格 |
 | `--device <NAME>` | 指定麦克风 |
 | `--lazy-mic` / `--warm-mic` | 按需开麦 / 常驻预热（默认预热） |
 | `--overlay-mode off\|orb\|halo\|ring` | 悬浮显示方式(默认 `halo`) |
@@ -285,7 +285,7 @@ ouuutput selftest inject "文字"                只测上屏路径
 | `--dry-run` | `replay` / `run` 不写入编辑框、不撤回、不复制。安全的 WAV 离线验证请用 `replay --dry-run` |
 | `--feed <WAV>` + `--feed-release-at <秒>` | 测试用：把 WAV 当麦克风喂，到第 N 秒自动松键（吞字回归） |
 
-> `--no-stream` 只在定稿时尝试提交一次，仍需绑定目标；在无法核验的控件中也不会强行写入。仅改显示策略，不改变模型。
+> 常驻默认 `--no-stream`：边说边在悬浮 HUD 内实时修订（同时保留流光/声波/白环动画），松手定稿后一次性直投目标窗口；传入 `--stream` 可切换为在目标框内逐字流式改写。正常上屏不覆盖系统剪贴板，仅在未上屏时自动复制到剪贴板兜底。
 > 默认 X-ASR 160 模型的 `tail_pad_ms` 在未指定时为 800，其他模型为 480。这是快速补灌合成底噪的音频长度，不是延长麦克风监听时间。
 
 ---

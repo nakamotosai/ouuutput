@@ -9,6 +9,8 @@
 //!   run                     常驻：按住热键说话，松开上屏
 //!   selftest inject <text>  只测上屏路径
 
+mod delivery;
+use delivery::Delivery;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -22,7 +24,7 @@ use ouuutput_core::onboarding::{self, CaptureMode as ObCapture, EnvCheck, Onboar
 use ouuutput_core::overlay::{EdgeTint, GlowConfig, HaloTint, Overlay, GLOW_CONFIG};
 use ouuutput_core::tray::Tray;
 use ouuutput_core::{
-    audio, autostart, context, hotkey, inject, metrics, pebrel, single, tray, wav,
+    audio, autostart, caretctx, context, hotkey, inject, metrics, pebrel, single, tray, wav,
 };
 
 /// 默认模型：x-asr-160ms。
@@ -81,14 +83,15 @@ fn usage() {
          --toggle               按一下开始、再按一下结束（默认按住说话）\n  \
          --hold                 按住说话（默认）\n  \
          --device <NAME>        指定麦克风（默认系统默认设备）\n  \
-         --no-stream            不逐字上屏：流式阶段一个字都不打，松手定稿时整句一次性打字\n  \
+         --no-stream            常驻默认：边说边在临时 HUD 自动修订退格，松手一次直投目标窗口\n  \
+         --stream               直接在目标窗口内逐字流式改写\n  \
          --overlay-mode <M>     悬浮显示：halo（流光光晕，默认）/ ring（白环）/ orb（声波）/ off\n  \
          --no-tray              关掉系统托盘图标\n  \
          --onboard              强制打开首次使用新手引导向导\n  \
          --no-onboard           跳过首次使用新手引导向导\n  \
          --show-console         不自动收起控制台窗口\n  \
          --lazy-mic             按需开麦（默认常驻预热，避免吞掉开头）\n  \
-         --max-backspace <N>    兼容旧参数；核验写回不按字数退格\n  \
+         --max-backspace <N>    流式改写单次退格阈值（仅 --stream 生效，默认 8）\n  \
          --ime-wmchar <MODE>    上屏方式:auto(默认)/ on / off / on:app.exe。目标窗口挂着\n  \
                                 输入法时,注入的 ASCII 会被它收走,这时改走 WM_CHAR。\n  \
                                 auto = 只要目标线程挂着输入法就换(不看窗口类名)\n  \
@@ -102,7 +105,7 @@ fn usage() {
          --twopass              二遍重打（默认关）：松键后用更准的模型整句重解一遍\n  \
          --no-twopass           关掉二遍重打（默认，只用流式结果）\n  \
          --twopass-model-dir <DIR>  二遍重打用的模型目录（默认 models/{DEFAULT_TWOPASS_MODEL}）\n  \
-         --focus-guard          记录额外焦点诊断；目标与选区核验始终生效\n  \
+         --focus-guard          记录额外焦点变更诊断日志\n  \
          --python <EXE>         Python 解释器(默认按 PATH 里的绝对路径探测,\n  \
                                  可用 OUUUTPUT_PYTHON 固定)\n  \
          --dry-run              不注入、不撤回、不写识别稿剪贴板,只打印文本(replay / run 都可用;\n  \
@@ -1106,11 +1109,11 @@ fn reset_writer(wr: &mut inject::StreamWriter) {
 ///
 /// 抽出来是因为有**两个**地方要装:每句开始时按策略装一次;组合态通道坏了要**退一档重装**
 /// (见 worker 里的 `tsf_fallback`)。两处必须用同一套逻辑,否则"退档"会把日志和状态说岔。
-fn install_injection_mode(policy: &str, wr: &mut inject::StreamWriter, o: &RunOpts) {
-    let mode = inject::target_key_mode(policy);
+fn install_injection_mode(policy: &str, hwnd: isize, wr: &mut inject::StreamWriter, o: &RunOpts) {
+    let mode = inject::target_key_mode_for(policy, hwnd);
     if mode.is_wmchar() && !wr.mode().is_wmchar() {
         let line = format!(
-            "[ouuutput] 选择消息策略:{}；可核验的原生编辑框优先走选区替换",
+            "[ouuutput] 上屏策略: {}",
             inject::describe_target(mode)
         );
         if let Some(l) = o.log.as_ref() {
@@ -1162,18 +1165,15 @@ fn handle_msg(m: Msg, wr: &mut inject::StreamWriter, ui: &Ui) -> bool {
     if !ui.focus_ok || !ui.user_ok || (practice && !ui.practice) {
         wr.abandon();
     }
-    let preview = |s: &str, final_: bool, stopped: bool| {
+    let preview = |s: &str| {
         if !overlay_enabled() || !ui.focus_ok || !ui.user_ok {
             return;
         }
         if let Some(o) = ov_get() {
-            if stopped && final_ {
-                o.show_bar(&format!("未核验 · 托盘可复制  {s}"));
-            } else {
+            if overlay_mode() == 1 {
                 o.show_bar(s);
-            }
-            if final_ {
-                o.hide_after(if stopped { 4000 } else { 1300 });
+            } else {
+                o.set_hud_text(s);
             }
         }
     };
@@ -1188,7 +1188,7 @@ fn handle_msg(m: Msg, wr: &mut inject::StreamWriter, ui: &Ui) -> bool {
             }
             let result = wr.update(&text);
             if wr.preview() || overlay_mode() == 1 {
-                preview(&text, false, wr.stopped());
+                preview(&text);
             }
             result
         }
@@ -1208,16 +1208,15 @@ fn handle_msg(m: Msg, wr: &mut inject::StreamWriter, ui: &Ui) -> bool {
             } else {
                 wr.finalize(&text, max)
             };
-            if wr.preview() || overlay_mode() == 1 {
-                preview(&text, true, wr.stopped());
-            }
+            // A real final receipt is drawn by complete_delivery only after both
+            // independent destinations have returned, never for a VAD boundary.
             if !text.is_empty() {
                 let status = if wr.stopped() {
-                    "保留识别稿，未确认写入"
+                    "已中止写入（可在剪贴板/托盘取回）"
                 } else if wr.mode().is_compose() {
-                    "组合态通道已确认"
+                    "组合态通道已提交"
                 } else if wr.injected().trim() == text.trim() {
-                    "已核验"
+                    "已上屏"
                 } else {
                     "保留之前提交的版本"
                 };
@@ -1243,6 +1242,76 @@ fn handle_msg(m: Msg, wr: &mut inject::StreamWriter, ui: &Ui) -> bool {
     }
 }
 
+/// Only the hotkey path owns the clipboard. CLI replay, practice, a cap and
+/// an empty utterance cannot enter the write branch. A lost acknowledgement
+/// must never cause a replay or a second paste.
+fn complete_delivery(
+    d: &mut Delivery,
+    wr: &inject::StreamWriter,
+    ui: &Ui,
+    o: &RunOpts,
+    hwnd: isize,
+    failed: bool,
+    recovered: &mut Option<(Instant, String)>,
+) {
+    if ui.dry || ui.practice || onboarding::capture_mode() != ObCapture::Off {
+        return;
+    }
+    let Some(text) = d.take_terminal() else {
+        if d.release {
+            if overlay_mode() == 1 {
+                ov_hide(&o.overlay);
+            } else if let Some(hud) = ov_get() {
+                hud.clear_hud();
+            }
+        }
+        return;
+    };
+    let written = !failed
+        && !wr.stopped()
+        && (!d.release || wr.injected().trim() == text.trim());
+    // 始终保留 120 秒内存恢复稿供托盘「复制识别稿」随时取回；
+    // 正常已上屏时不覆盖用户系统剪贴板，仅在未上屏（切焦/手工打断/投递失败）时自动写入剪贴板兜底。
+    *recovered = Some((Instant::now(), text.clone()));
+    let copied = if !written && d.can_copy {
+        tray::copy_recovered(&text).is_ok()
+    } else {
+        false
+    };
+    if let Some(l) = &o.log {
+        let code = if written {
+            "sent"
+        } else if !ui.focus_ok || hwnd != inject::focused_window() {
+            "focus"
+        } else if !ui.user_ok {
+            "user"
+        } else {
+            "err"
+        };
+        l.line(&format!("D output={code} copied={copied}"));
+    }
+    let label = delivery::status(written, failed || (!d.release && wr.stopped()), copied);
+    if overlay_enabled() {
+        if let Some(hud) = ov_get() {
+            let line = if label.is_empty() {
+                text.clone()
+            } else {
+                format!("{label}  {text}")
+            };
+            let hold = if written { 650 } else { 3200 };
+            if overlay_mode() == 1 {
+                hud.show_bar(&line);
+                hud.hide_after(hold);
+            } else {
+                hud.set_hud_text(&line);
+                hud.clear_hud_after(hold);
+            }
+        }
+    } else if !written {
+        notify_writer(o, label);
+    }
+}
+
 fn notify_writer(o: &RunOpts, text: &str) {
     if let Some(tx) = &o.notify {
         let _ = tx.send(text.into());
@@ -1260,11 +1329,29 @@ fn begin_writer(
     if o.dry || practice {
         return;
     }
-    install_injection_mode(policy, wr, o);
+    install_injection_mode(policy, hwnd, wr, o);
     let leading = LEADING_SPACE.load(std::sync::atomic::Ordering::Relaxed);
+    if leading {
+        let want_prefix = wr.mode().is_compose()
+            || matches!(caretctx::left_context(), caretctx::LeftContext::HasText);
+        wr.set_prefix(if want_prefix { " " } else { "" });
+    } else {
+        wr.set_prefix("");
+    }
     wr.set_trailing_space(TRAILING_SPACE.load(std::sync::atomic::Ordering::Relaxed));
-    if let Err(e) = wr.bind(hwnd, epoch, leading) {
-        eprintln!("[inject] 仅预览，托盘可手动复制：{e}");
+    if let Err(e) = wr.bind(hwnd, epoch) {
+        eprintln!("[inject] 绑定目标窗口失败，退回预览/剪贴板：{e}");
+        if let Some(l) = &o.log {
+            l.line(&format!("D bind=err reason={e}"));
+        }
+    } else if let Some(l) = &o.log {
+        let mode = match wr.mode() {
+            inject::KeyMode::Keys => "keys",
+            inject::KeyMode::WmChar(_) | inject::KeyMode::WmCharFinal(_) => "wmchar",
+            inject::KeyMode::Pebrel => "pebrel",
+            inject::KeyMode::Tsf => "tsf",
+        };
+        l.line(&format!("D bind=direct mode={mode}"));
     }
 }
 
@@ -1278,6 +1365,7 @@ fn close_previous(
     ui: &Ui,
     mut best: Option<(String, String)>,
     capped: bool,
+    delivery: &mut Delivery,
 ) -> Option<(String, String, bool)> {
     // Allow the model its measured tail budget; the mic's bounded queue
     // continues collecting B. A's late packets are never assigned to B.
@@ -1294,6 +1382,10 @@ fn close_previous(
             Msg::Partial { text, raw, .. } if !capped && !text.is_empty() => {
                 best = Some((text, raw))
             }
+            Msg::Final { text, raw, reason } if reason == "endpoint" && delivery.release => {
+                delivery.next(Msg::Final {text,raw,reason});
+                best = None;
+            }
             Msg::Final { text, raw, reason } => {
                 finished = reason == "finish";
                 if !text.is_empty() {
@@ -1308,19 +1400,21 @@ fn close_previous(
             _ => (),
         }
     }
-    if let Some((text, raw)) = &best {
-        let reason = if finished { "finish" } else { "cap" };
-        handle_msg(
-            Msg::Final {
-                text: text.clone(),
-                raw: raw.clone(),
-                reason: reason.into(),
-            },
-            wr,
-            ui,
-        );
+    if finished {
+        let (text,raw)=best.unwrap_or_default();
+        if let Some(Msg::Final {text,raw,reason})=delivery.next(Msg::Final{text,raw,reason:"finish".into()}) {
+            handle_msg(Msg::Final{text:text.clone(),raw:raw.clone(),reason},wr,ui);
+            return Some((text,raw,true));
+        }
+        return None;
     }
-    best.map(|(text, raw)| (text, raw, finished))
+    // A forced handoff is not a final. Never apply this draft to the new target.
+    if let Some((text, raw)) = &best {
+        if !delivery.release {
+            handle_msg(Msg::Final{text:text.clone(),raw:raw.clone(),reason:"cap".into()},wr,ui);
+        }
+    }
+    best.map(|(text, raw)| (delivery.preview(&text), raw, false))
 }
 // ------------------------------------------------------------------ replay
 fn cmd_replay(args: &[String], a: &Args) -> Result<()> {
@@ -1356,7 +1450,7 @@ fn cmd_replay(args: &[String], a: &Args) -> Result<()> {
     if !dry {
         anyhow::ensure!(side.sequenced, "旧侧车仅支持 --dry-run 回放");
         wr.set_mode(inject::target_key_mode("auto"));
-        wr.bind(hwnd, epoch, false)?;
+        wr.bind(hwnd, epoch)?;
     }
     let t0 = Instant::now();
     let ui = Ui {
@@ -1376,7 +1470,7 @@ fn cmd_replay(args: &[String], a: &Args) -> Result<()> {
         if endpoint && !dry {
             wr.abandon();
             wr.reset()?;
-            wr.bind(hwnd, epoch, false)?;
+            wr.bind(hwnd, epoch)?;
         }
         Ok(finish)
     };
@@ -1585,10 +1679,10 @@ fn cmd_config(a: &Args, root: &Path) -> Result<()> {
     );
     println!(
         "流式上屏  : {}",
-        if a.b("stream", "--stream", "--no-stream", true) {
-            "开"
+        if a.b("stream", "--stream", "--no-stream", false) {
+            "开（直接逐字写入目标窗口）"
         } else {
-            "关"
+            "关（默认：HUD 内实时流式修订，松键一次直投）"
         }
     );
     let om = match a.s("overlay_mode", "--overlay-mode").as_deref() {
@@ -2138,6 +2232,8 @@ fn worker(
     o: RunOpts,
     ctl: mpsc::Receiver<String>,
 ) -> Result<()> {
+    // 默认在临时 HUD 上实时修订、松手一次直投目标窗口，不再初始化跨进程 UIA COM。
+    let mut delivery = Delivery::default();
     let mut wr = inject::StreamWriter::new(o.max_backspace, o.streaming);
     let mut cap: Option<audio::Capture> = None;
     let mut recording = false;
@@ -2149,7 +2245,7 @@ fn worker(
     let mut press_epoch = 0u64;
     let mut policy = String::new();
     let mut recovered: Option<(Instant, String)> = None;
-    let mut undo_receipt: Option<(Instant, inject::UndoReceipt)> = None;
+    let mut last_sent: Option<(Instant, isize, inject::KeyMode, usize, u64)> = None;
     // 收尾硬上限(用户第一诉求):**松手就是说完**,最多再等模型 `final_wait_ms`,
     // 到点就用"当前最好的一版"定稿,不许无限等。
     //
@@ -2273,8 +2369,8 @@ fn worker(
             tail = None;
             focus_lost = true;
             if !o.dry && !practice_utterance {
-                if let Some((best, _)) = last_partial.take() {
-                    recovered = Some((Instant::now(), best));
+                if let Some((best, _)) = last_partial.take().filter(|_| delivery.can_copy) {
+                    recovered = Some((Instant::now(), delivery.preview(&best)));
                 }
             }
             wr.abandon();
@@ -2306,14 +2402,15 @@ fn worker(
         {
             recovered = None;
         }
-        if undo_receipt
+        if last_sent
             .as_ref()
-            .is_some_and(|(at, _)| at.elapsed() >= Duration::from_secs(120))
+            .is_some_and(|(at, ..)| at.elapsed() >= Duration::from_secs(120))
         {
-            undo_receipt = None;
+            last_sent = None;
         }
         if COPY_REQUEST.swap(false, std::sync::atomic::Ordering::SeqCst) && !o.dry {
             let status = match recovered.as_ref() {
+                _ if stage != Stage::Idle => "识别尚未结束，请稍后再试",
                 Some((_, s)) if tray::copy_recovered(s).is_ok() => "已复制最近一段识别稿",
                 Some(_) => "暂时无法复制，请重试",
                 None => "没有可复制的识别稿（只在内存保留两分钟）",
@@ -2324,11 +2421,17 @@ fn worker(
         if UNDO_REQUEST.swap(false, std::sync::atomic::Ordering::SeqCst) || diag_due {
             diag_undo_at = None;
             if !o.dry && stage == Stage::Idle {
-                let status = match undo_receipt.take().map(|(_, r)| r.undo()) {
-                    Some(Ok(())) => "已核对并撤回本人写入的上一句",
-                    _ => "当前光标或输入框无法核验原句，未删除；请在编辑器中手动撤回",
+                let status = match last_sent.take() {
+                    Some((_, hwnd, mode, chars, key_ep))
+                        if chars > 0
+                            && !mode.is_compose()
+                            && hotkey::key_epoch() == key_ep
+                            && inject::undo_chars(mode, chars, hwnd).is_ok() =>
+                    {
+                        "已撤回上一句"
+                    }
+                    _ => "当前焦点已变化或已有手工输入，未撤回；请在编辑器中手动撤回",
                 };
-                notify_writer(&o, status);
                 println!("[ouuutput] {status}");
             }
         }
@@ -2445,11 +2548,15 @@ fn worker(
                             &old_ui,
                             last_partial.take(),
                             cap_fired,
+                            &mut delivery,
                         );
+                        complete_delivery(&mut delivery,&wr,&old_ui,&o,guard_hwnd,wr.stopped(),&mut recovered);
                         if !o.dry && !practice_utterance {
                             let (text, raw, done) = result.unwrap_or_default();
                             if !text.is_empty() {
-                                recovered = Some((Instant::now(), text.clone()));
+                                if !done && delivery.can_copy {
+                                    recovered = Some((Instant::now(), text.clone()));
+                                }
                                 if done {
                                     history.push(if raw.is_empty() { &text } else { &raw });
                                 }
@@ -2465,7 +2572,7 @@ fn worker(
                     wr.abandon();
                     reset_writer(&mut wr);
                     diag_undo_at = None;
-                    undo_receipt = None;
+                    last_sent = None;
                     // A quick re-press must not discard A's unconfirmed copy.
                     recording = true;
                     guard_hwnd = pressed;
@@ -2516,6 +2623,8 @@ fn worker(
                             }
                         }
                     }
+                    let can_copy = !o.dry && !practice_utterance && side.sequenced;
+                    delivery = Delivery::start(wr.final_only() && !o.dry && !practice_utterance,can_copy);
                     turn = match side.begin_turn(utterances as u64 + 1) {
                         Ok(turn) => turn,
                         Err(e) => {
@@ -2845,6 +2954,22 @@ fn worker(
             if cap_fired && matches!(&m, Msg::Partial { .. }) {
                 continue;
             }
+            // Pause markers are not a user release. Keep one field binding
+            // and aggregate all segments, including a trailing empty finish.
+            let segment = matches!(&m,Msg::Final {reason,..} if reason=="endpoint");
+            if let Msg::Partial { text, raw, .. } = &m {
+                last_text_at = Instant::now();
+                if !text.is_empty() {
+                    last_partial = Some((text.clone(), raw.clone()));
+                    last_sent = None;
+                }
+            }
+            let Some(m) = delivery.next(m) else { continue; };
+            if segment && delivery.release {
+                last_partial = None;
+                cap_fired = false;
+                await_since = None;
+            }
             let is_error = matches!(&m, Msg::Error { .. });
             let is_final_finish = matches!(&m, Msg::Final { reason, .. } if reason == "finish");
             let is_final_endpoint = matches!(&m, Msg::Final { reason, .. } if reason == "endpoint");
@@ -2858,13 +2983,12 @@ fn worker(
                 user_ok: !user_interrupted,
                 practice: practice_utterance,
             };
-            if let Msg::Partial { text, raw, .. } = &m {
-                last_text_at = Instant::now();
-                // 记下"当前最好的一版":收尾上限到点时靠它定稿(见 `final_wait_ms`)。
-                if !text.is_empty() {
-                    last_partial = Some((text.clone(), raw.clone()));
-                    undo_receipt = None;
-                }
+            // Deliver before optional disk I/O, never after a slow corpus flush.
+            let nonempty_final = matches!(&m,Msg::Final{text,..} if !text.is_empty());
+            let uncertain = wr.mode() == inject::KeyMode::Tsf;
+            let failed = handle_msg(m.clone(), &mut wr, &ui);
+            if is_final_finish {
+                complete_delivery(&mut delivery,&wr,&ui,&o,guard_hwnd,failed,&mut recovered);
             }
             // 上下文偏置：定稿时记下这句的**原文**（不是渲染后的文本 ——
             // 渲染层做过标点/空格整形，拿来抽术语反而更脏）。要在 handle_msg 之前取。
@@ -2873,9 +2997,6 @@ fn worker(
                 && onboarding::capture_mode() != ObCapture::SpeechPractice
             {
                 if let Msg::Final { text, raw, reason } = &m {
-                    if !text.is_empty() {
-                        recovered = Some((Instant::now(), text.clone()));
-                    }
                     // cap 是"先打上屏的那一版",不是这一句的终稿:别让它进上下文偏置历史
                     // (否则同一句会进两次,抽术语时算重)。
                     if reason != "cap" {
@@ -2916,9 +3037,6 @@ fn worker(
                     }
                 }
             }
-            let nonempty_final = matches!(&m,Msg::Final{text,..} if !text.is_empty());
-            let uncertain = wr.mode() == inject::KeyMode::Tsf;
-            let failed = handle_msg(m, &mut wr, &ui);
             if failed && uncertain {
                 // A lost acknowledgement may have applied. Never replay via a second channel.
                 tsf_fallback = true;
@@ -2930,8 +3048,8 @@ fn worker(
                 wr.abandon();
                 ov_hide(&o.overlay);
                 if !o.dry && !practice_utterance {
-                    if let Some((text, raw)) = last_partial.take() {
-                        recovered = Some((Instant::now(), text.clone()));
+                    if let Some((text, raw)) = last_partial.take().filter(|_| delivery.can_copy) {
+                        recovered = Some((Instant::now(), delivery.preview(&text)));
                         let _ = corpus
                             .finish(serde_json::json!({"text":text,"raw":raw,"reason":"error"}));
                     }
@@ -2941,19 +3059,19 @@ fn worker(
             } else if is_final_finish || is_final_endpoint {
                 if !o.dry
                     && !practice_utterance
-                    && wr.stopped()
-                    && nonempty_final
-                    && recovered.is_some()
+                    && !wr.stopped()
+                    && (nonempty_final || !wr.injected().is_empty())
                 {
-                    notify_writer(
-                        &o,
-                        "未能确认输入框内容，已停止自动改写；两分钟内可在托盘点「复制识别稿」",
-                    );
-                }
-                // Keep the last verified native range through a trailing empty
-                // finish. Never carry A's receipt across a new press or real B.
-                if !o.dry && !practice_utterance && (nonempty_final || !wr.injected().is_empty()) {
-                    undo_receipt = wr.take_undo().map(|r| (Instant::now(), r));
+                    let chars = wr.injected().chars().count();
+                    if chars > 0 && !wr.mode().is_compose() && guard_hwnd != 0 {
+                        last_sent = Some((
+                            Instant::now(),
+                            guard_hwnd,
+                            wr.mode(),
+                            chars,
+                            hotkey::key_epoch(),
+                        ));
+                    }
                 }
                 last_partial = None;
                 if is_final_endpoint {
@@ -2976,7 +3094,7 @@ fn worker(
                 } else {
                     wr.abandon();
                     reset_writer(&mut wr);
-                    if !o.dry && !practice_utterance && undo_receipt.is_some() {
+                    if !o.dry && !practice_utterance && last_sent.is_some() {
                         diag_undo_at = diag_undo_ms
                             .and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
                     }
@@ -2994,6 +3112,12 @@ fn worker(
             await_since.map(|t| t.elapsed().as_millis()),
             last_partial.as_ref(),
         ) {
+            // A timeout is not a final; keep the HUD live, don't commit a
+            // partial or change the clipboard before the actual finish.
+            if delivery.release {
+                cap_waited = Some(waited);
+                continue;
+            }
             cap_fired = true;
             cap_waited = Some(waited);
             let ui = Ui {
@@ -3005,7 +3129,7 @@ fn worker(
                 user_ok: !user_interrupted,
                 practice: practice_utterance,
             };
-            if !o.dry && !practice_utterance {
+            if !o.dry && !practice_utterance && delivery.can_copy {
                 recovered = Some((Instant::now(), text.clone()));
             }
             handle_msg(
@@ -3606,7 +3730,9 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
             autostart: autostart::is_enabled(),
         });
     }
-    let streaming = a.b("stream", "--stream", "--no-stream", true);
+    // Live recognition/HUD is always incremental; by default the target sees
+    // one final after release. Explicit --stream keeps verified live revision.
+    let streaming = a.b("stream", "--stream", "--no-stream", false);
     let max_bs = a.u("max_backspace", "--max-backspace", 8)?;
     let device = a.s("device", "--device");
     let vk_name = a.s("hotkey", "--hotkey").unwrap_or_else(|| "rightctrl".to_string());
@@ -4660,7 +4786,7 @@ fn cmd_selftest(args: &[String]) -> Result<()> {
             let mut w = inject::StreamWriter::new(max_bs, true);
             w.set_mode(mode);
             if !mode.is_compose() {
-                w.bind(inject::focused_window(),hotkey::user_epoch(),false)?;
+                w.bind(inject::focused_window(), hotkey::user_epoch())?;
             }
             if mode == inject::KeyMode::Tsf {
                 // `--pid` 是**测试床用**的显式目标:窗口在别的桌面上时
@@ -4963,9 +5089,29 @@ mod revision_tests {
             message(&mut w, &ui(false), "迟到改写", "finish");
             assert_eq!(w.injected(), "再见");
             assert_eq!((w.typed_chars, w.backspaces), (2, 0));
-            assert!(w.undo(2).is_err());
-            assert!(w.undo(6).is_err());
+            assert!(w.stopped());
         }
+    }
+
+    #[test]
+    fn hud_first_mode_never_backspaces_and_delivers_final_once() {
+        let mut w = inject::StreamWriter::new(8, false);
+        w.set_mode(inject::KeyMode::WmChar(0));
+        w.set_trailing_space(true);
+        // 说话中任意流式改口/缩短都只在 HUD 预览，目标窗口 0 写入、0 退格
+        for p in ["今天", "今天天", "今天天气", "今天天气不", "今天天", "今天天气真不错"] {
+            message(&mut w, &ui(false), p, "partial");
+            assert!(w.injected().is_empty());
+            assert_eq!((w.typed_chars, w.backspaces), (0, 0));
+        }
+        // 松手定稿：一次性投递完整终稿并保留句尾空格
+        message(&mut w, &ui(false), "今天天气真不错。", "finish");
+        assert_eq!(w.injected(), "今天天气真不错。 ");
+        assert_eq!(w.backspaces, 0);
+        assert_eq!(w.typed_chars, "今天天气真不错。 ".chars().count());
+        // 重复/迟到的 finish 不重复投递
+        message(&mut w, &ui(false), "迟到的重复稿", "finish");
+        assert_eq!(w.injected(), "今天天气真不错。 ");
     }
 
     #[test]

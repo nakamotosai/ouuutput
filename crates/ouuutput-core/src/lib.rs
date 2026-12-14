@@ -24,4 +24,3 @@ pub mod tray;
 pub mod tray_menu;
 pub mod tsf;
 pub mod wav;
-mod revision;

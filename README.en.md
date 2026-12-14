@@ -1,7 +1,7 @@
 # ouuutput — low-latency, fully local voice input for Windows
 
 `ouuutput` turns speech into text at the caret of whatever window you are typing in.
-> [Windows x64 v0.4.4](https://github.com/nakamotosai/ouuutput/releases/tag/v0.4.4): live corrections now require a verifiable editor range. Unsupported targets fall back to a local preview and explicit tray copy. Ship the CLI and the Python sidecar together. See [editor safety and tests](docs/REVISION-SAFETY.md).
+> [Windows x64 v0.4.5](https://github.com/nakamotosai/ouuutput/releases/tag/v0.4.5): live revisions now render inside the always-on-top floating HUD alongside the ambient Halo/Orb/Ring animation, then deliver the final sentence in one shot without cross-process UIA gating. Ship the CLI and the Python sidecar together. See [delivery behavior and tests](docs/REVISION-SAFETY.md).
 
 Hold a hotkey, speak, release — words appear as you talk, with automatic punctuation
 and digit normalization. Speech recognition and punctuation run entirely on your CPU;
@@ -51,7 +51,7 @@ Copy `ouuutput.conf.example` to `ouuutput.conf` (and optionally `hotwords.exampl
 
 ## Key features
 
-- **Streaming Chinese/English transcription**, verified range edits or local preview when the target cannot be checked
+- **Streaming Chinese/English transcription**: live revision in the floating HUD (concurrent with Halo/Orb/Ring animations) and one-shot direct delivery on release, or optional `--stream` incremental typing
 - **Automatic punctuation** (，。？！) and conservative Arabic-digit normalization
 - **Hotwords** for names/jargon (`hotwords.txt`), plus **context biasing** from the text
   before the caret
@@ -78,9 +78,7 @@ Double-click `ouuutput.exe` (or run `ouuutput` with no arguments) to start immed
 `--tail-quiet-ms`, `--tail-max-ms`, `--tail-pad-ms`, `--tail-rms`, `--overlay-mode`,
 `--orb-size`, `--ring-size`, `--ring-sens`, `--log-dir`, `--show-console`, ...).
 
-Note: `--no-stream` disables incremental typing — nothing is typed while you speak, and the
-whole sentence is typed in one go when you release the key. The default (streaming) is what
-you want for character-by-character output.
+Note: `--no-stream` is the default in `run` mode — live partials revise in the floating HUD with zero target-window backspaces, and the final sentence is delivered in one shot on key release. Pass `--stream` if you prefer character-by-character editing directly inside the target window.
 
 ## Models
 

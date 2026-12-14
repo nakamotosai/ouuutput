@@ -55,7 +55,15 @@ mod win {
         fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
         fn GetGUIThreadInfo(tid: u32, info: *mut GuiThreadInfo) -> i32;
         fn GetClassNameW(hwnd: isize, buf: *mut u16, max: i32) -> i32;
-        fn SendMessageW(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize;
+        fn SendMessageTimeoutW(
+            hwnd: isize,
+            msg: u32,
+            wp: usize,
+            lp: isize,
+            flags: u32,
+            timeout: u32,
+            result: *mut usize,
+        ) -> isize;
     }
 
     #[repr(C)]
@@ -126,17 +134,34 @@ mod win {
     }
 
     /// 问控件的「光标位置」和「光标前一个字」。
+    unsafe fn send_timeout(hwnd: isize, msg: u32, wp: usize, lp: isize) -> Option<usize> {
+        const SMTO_BLOCK: u32 = 0x0001;
+        const SMTO_ABORTIFHUNG: u32 = 0x0002;
+        const TIMEOUT_MS: u32 = 30;
+        let mut out: usize = 0;
+        let ok = SendMessageTimeoutW(
+            hwnd,
+            msg,
+            wp,
+            lp,
+            SMTO_BLOCK | SMTO_ABORTIFHUNG,
+            TIMEOUT_MS,
+            &mut out,
+        );
+        (ok != 0).then_some(out)
+    }
+
     fn read_left_char(hwnd: isize) -> Option<LeftContext> {
         // EM_GETSEL 返回值：低 16 位是选区起点（= 光标位置）。
         // ⚠️ 注意：超过 65535 字符的长文档这里会被截断 —— 但我们只需要判断
         // "左边有没有字"，而且真到那种长度，返回值也不会正好是 0。
-        let sel = unsafe { SendMessageW(hwnd, EM_GETSEL, 0, 0) } as u32;
+        let sel = unsafe { send_timeout(hwnd, EM_GETSEL, 0, 0) }? as u32;
         let caret = (sel & 0xFFFF) as usize;
         if caret == 0 {
             return Some(LeftContext::AtStart);
         }
 
-        let len = unsafe { SendMessageW(hwnd, WM_GETTEXTLENGTH, 0, 0) } as usize;
+        let len = unsafe { send_timeout(hwnd, WM_GETTEXTLENGTH, 0, 0) }?;
         if len == 0 {
             // 有光标位但读不到长度：说不清，保守补空格
             return Some(LeftContext::Unknown);
@@ -144,13 +169,13 @@ mod win {
         let want = len.min(MAX_READ_CHARS);
         let mut buf = vec![0u16; want + 2];
         let got = unsafe {
-            SendMessageW(
+            send_timeout(
                 hwnd,
                 WM_GETTEXT,
                 buf.len(),
                 buf.as_mut_ptr() as *mut c_void as isize,
             )
-        } as usize;
+        }?;
         if got == 0 {
             return Some(LeftContext::Unknown);
         }

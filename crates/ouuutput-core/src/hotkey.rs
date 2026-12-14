@@ -227,7 +227,7 @@ static USER_EPOCH: AtomicU64 = AtomicU64::new(0);
 // A tray click should not itself invalidate Undo. Typing something manually,
 // even if the editor later restores exactly the same string, must do so.
 static KEY_EPOCH: AtomicU64 = AtomicU64::new(0);
-pub(crate) fn key_epoch() -> u64 { KEY_EPOCH.load(Ordering::Acquire) }
+pub fn key_epoch() -> u64 { KEY_EPOCH.load(Ordering::Acquire) }
 
 /// Physical edits, including two keydowns in the same millisecond, invalidate a live span.
 pub fn user_epoch() -> u64 {

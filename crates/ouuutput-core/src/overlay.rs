@@ -45,7 +45,10 @@ const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
 
 const SW_SHOWNOACTIVATE: i32 = 4;
 const HWND_TOPMOST: isize = -1;
+const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOMOVE: u32 = 0x0002;
 const SWP_NOACTIVATE: u32 = 0x0010;
+const SWP_NOOWNERZORDER: u32 = 0x0200;
 
 const WM_PAINT: u32 = 0x000F;
 const WM_ERASEBKGND: u32 = 0x0014;
@@ -144,6 +147,7 @@ const BAR_LINE_H: i32 = 28;
 const BAR_MIN_W: i32 = 320;
 const BAR_MAX_W: i32 = 860;
 const BAR_MIN_H: i32 = 44;
+const BAR_MAX_H: i32 = 260;
 /// 估宽用：ASCII 字符宽 / 中日韩字符宽（设计像素）。
 const BAR_CHAR_ASCII: i32 = 10;
 const BAR_CHAR_CJK: i32 = 18;
@@ -759,6 +763,9 @@ struct State {
     mode: Mode,
     status: String,
     text: String,
+    /// 叠加在 Halo / Orb / Ring 动画上的实时 HUD 字幕（与 `mode` 互不覆盖）。
+    hud_text: String,
+    hud_seq: u64,
     seq: u64,
     at: Option<(i32, i32)>,
     /// 悬浮声波 / 白环：实时原始音量、自适应底噪/峰值 AGC 与归一化驱动（0..1）。
@@ -1085,6 +1092,8 @@ impl Overlay {
             s.mode = Mode::Bar;
             s.status.clear();
             s.text = text.to_string();
+            s.hud_text.clear();
+            s.hud_seq += 1;
             s.at = None;
             s.seq += 1;
             if text.is_empty() {
@@ -1112,6 +1121,8 @@ impl Overlay {
             s.mode = Mode::Orb;
             s.status.clear();
             s.text.clear();
+            s.hud_text.clear();
+            s.hud_seq += 1;
             s.at = None;
             s.orb_holding = true;
             s.orb_fading = false;
@@ -1140,6 +1151,8 @@ impl Overlay {
             s.mode = Mode::Ring;
             s.status.clear();
             s.text.clear();
+            s.hud_text.clear();
+            s.hud_seq += 1;
             s.at = None;
             s.orb_holding = true;
             s.orb_fading = false;
@@ -1164,6 +1177,8 @@ impl Overlay {
             s.mode = Mode::Orb;
             s.status.clear();
             s.text.clear();
+            s.hud_text.clear();
+            s.hud_seq += 1;
             s.at = None;
             s.orb_holding = false;
             s.orb_fading = false;
@@ -1185,6 +1200,8 @@ impl Overlay {
             s.mode = Mode::Ring;
             s.status.clear();
             s.text.clear();
+            s.hud_text.clear();
+            s.hud_seq += 1;
             s.at = None;
             s.orb_holding = false;
             s.orb_fading = false;
@@ -1229,6 +1246,8 @@ impl Overlay {
             s.mode = Mode::Edge;
             s.status.clear();
             s.text.clear();
+            s.hud_text.clear();
+            s.hud_seq += 1;
             s.at = None;
             s.edge_target = 1.0;
             s.seq += 1;
@@ -1262,6 +1281,8 @@ impl Overlay {
             s.mode = Mode::Halo;
             s.status.clear();
             s.text.clear();
+            s.hud_text.clear();
+            s.hud_seq += 1;
             s.at = None;
             s.edge_target = 1.0;
             s.seq += 1;
@@ -1271,6 +1292,66 @@ impl Overlay {
     /// 让流光光晕淡出（松手后调用）。
     pub fn fade_halo(&self) {
         self.fade_edge();
+    }
+
+    /// 在当前动画（流光光晕 / 声波 / 白环）之上叠加显示实时修订 HUD 字幕，不打断动画模式。
+    pub fn set_hud_text(&self, text: &str) {
+        if !self.enabled {
+            return;
+        }
+        if let Ok(mut s) = state().lock() {
+            if s.mode == Mode::Bar {
+                s.text = text.to_string();
+                s.hud_text.clear();
+                s.visible = !text.is_empty();
+            } else {
+                s.hud_text = text.to_string();
+                if !text.is_empty() {
+                    s.visible = true;
+                }
+            }
+            s.hud_seq += 1;
+            s.seq += 1;
+        }
+    }
+
+    /// 立即清空叠加的 HUD 字幕（若背景动画仍在淡出则不强行掐断动画）。
+    pub fn clear_hud(&self) {
+        if !self.enabled {
+            return;
+        }
+        if let Ok(mut s) = state().lock() {
+            if !s.hud_text.is_empty() {
+                s.hud_text.clear();
+                s.hud_seq += 1;
+                s.seq += 1;
+            }
+            let anim_idle = match s.mode {
+                Mode::Bar => s.text.is_empty(),
+                Mode::Edge | Mode::Halo => s.edge_target <= 0.0 && s.edge_level <= 0.01,
+                Mode::Orb | Mode::Ring => !s.orb_holding && s.orb_alpha <= 0.004,
+            };
+            if anim_idle {
+                s.visible = false;
+                s.seq += 1;
+            }
+        }
+    }
+
+    /// 延迟 `ms` 毫秒后清空叠加的 HUD 字幕；期间若有新句子/新字幕则自动取消。
+    pub fn clear_hud_after(&self, ms: u64) {
+        if !self.enabled {
+            return;
+        }
+        let cur = state().lock().map(|s| s.hud_seq).unwrap_or(0);
+        let me = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(ms));
+            let should_clear = state().lock().map(|s| s.hud_seq == cur).unwrap_or(false);
+            if should_clear {
+                me.clear_hud();
+            }
+        });
     }
 
     /// 推一帧音量（0..1）给悬浮声波。
@@ -1304,6 +1385,8 @@ impl Overlay {
         }
         if let Ok(mut s) = state().lock() {
             s.visible = false;
+            s.hud_text.clear();
+            s.hud_seq += 1;
             s.orb_alpha = 0.0;
             s.orb_env = 0.0;
             s.orb_fading = false;
@@ -1381,6 +1464,13 @@ unsafe fn set_dpi_aware() {
     }
 }
 
+/// 悬浮层画布与窗口尺寸：宽度等于主屏宽度，高度比主屏少 1 物理像素以避开 Win32 全屏降层判定。
+unsafe fn overlay_size() -> (i32, i32) {
+    let sw = GetSystemMetrics(0).max(1);
+    let sh = (GetSystemMetrics(1) - 1).max(1);
+    (sw, sh)
+}
+
 unsafe fn create_window() -> Option<isize> {
     set_dpi_aware();
     let inst = GetModuleHandleW(ptr::null());
@@ -1409,8 +1499,11 @@ unsafe fn create_window() -> Option<isize> {
     // 分层窗口的尺寸一变,系统就会重建它的表面,而那份表面在 NVIDIA 驱动上不回收
     // (见 sync 的注释:每说一句漏一块 32 MiB)。细条/悬浮球改成画在画布内的对应位置。
     // WS_EX_TRANSPARENT 保证这块全屏窗口不吃鼠标点击。
-    let sw = GetSystemMetrics(0).max(1);
-    let sh = GetSystemMetrics(1).max(1);
+    // 故意比显示器高度矮 1 个物理像素（落在任务栏底边不可见区域）：
+    // Windows win32k 会把覆盖整屏 (0,0)-(sw,sh) 的非前台 WS_POPUP 判定为“后台全屏应用”，
+    // 从而在切到任意普通窗口后把它的 Z-order 强行降到普通窗口下面（即使 WS_EX_TOPMOST 仍为 1）。
+    // 少 1 像素即可彻底规避全屏降层，确保流光与 HUD 永远置顶。
+    let (sw, sh) = overlay_size();
     let hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
         cls.as_ptr(),
@@ -1615,18 +1708,19 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
 ///
 /// 🔴 窗口**尺寸恒定 = 整屏**,而且只在第一次 ShowWindow,之后永不 hide/show。
 unsafe fn sync(hwnd: isize) {
-    let (visible, seq, mode, status, text, at) = match state().lock() {
+    let (visible, seq, mode, status, text, hud_text, at) = match state().lock() {
         Ok(s) => (
             s.visible,
             s.seq,
             s.mode,
             s.status.clone(),
             s.text.clone(),
+            s.hud_text.clone(),
             s.at,
         ),
         Err(_) => return,
     };
-
+    let has_hud = !hud_text.is_empty() && mode != Mode::Bar;
     let dragging = ORB_DRAG
         .get_or_init(|| Mutex::new(DragState::default()))
         .lock()
@@ -1635,6 +1729,7 @@ unsafe fn sync(hwnd: isize) {
 
     // 边缘光/流光：按真实帧间隔缓动
     let mut edge_done = false;
+    let mut edge_active = false;
     let is_fullscreen_anim = matches!(mode, Mode::Edge | Mode::Halo);
     if is_fullscreen_anim {
         let mut g = match state().lock() {
@@ -1643,6 +1738,7 @@ unsafe fn sync(hwnd: isize) {
         };
         let target = g.edge_target;
         let cur = g.edge_level;
+        let was_active = cur > 0.005;
         let dt_ms = {
             let mut last = EDGE_LAST_TICK
                 .get_or_init(|| Mutex::new(std::time::Instant::now()))
@@ -1661,9 +1757,12 @@ unsafe fn sync(hwnd: isize) {
         g.edge_level = next;
         if target == 0.0 && next <= 0.01 {
             g.edge_level = 0.0;
-            g.visible = false;
-            edge_done = true;
+            if g.hud_text.is_empty() {
+                g.visible = false;
+            }
+            edge_done = was_active;
         }
+        edge_active = g.edge_level > 0.005 || g.edge_target > 0.0;
     }
 
     // 悬浮声波 / 白环（Mode::Orb | Mode::Ring）：按住热键淡入并持续可见，松手平滑淡出
@@ -1688,11 +1787,13 @@ unsafe fn sync(hwnd: isize) {
         let t_sec = halo_clock_secs() as f32;
         let (alpha_now, target_alpha, done) =
             tick_indicator_state(&mut g, dt_ms, t_sec, dragging, std::time::Instant::now());
+        if done && !g.hud_text.is_empty() {
+            g.visible = true;
+        }
         orb_alpha_now = alpha_now;
         orb_target_now = target_alpha;
         orb_done = done;
     }
-
     let visible = if edge_done || orb_done {
         match state().lock() {
             Ok(g) => g.visible,
@@ -1713,10 +1814,10 @@ unsafe fn sync(hwnd: isize) {
     };
 
     let orb_active_anim = visible && is_indicator && (orb_alpha_now > 0.004 || orb_target_now > 0.0);
-    set_high_res_timer(visible && (is_fullscreen_anim || orb_active_anim));
+    set_high_res_timer(visible && ((is_fullscreen_anim && edge_active) || orb_active_anim));
     set_click_through(hwnd, !(visible && is_indicator && (orb_alpha_now > 0.02 || dragging)));
 
-    let edge_due = is_fullscreen_anim && {
+    let edge_due = is_fullscreen_anim && edge_active && {
         let fps = edge_fps().max(1);
         let budget_ms = if fps >= 60 { 11 } else { 28 };
         let budget = std::time::Duration::from_millis(budget_ms);
@@ -1731,10 +1832,8 @@ unsafe fn sync(hwnd: isize) {
             false
         }
     };
-    let repaint = changed || edge_due || (is_indicator && orb_alpha_now > 0.004);
-
-    let sw = GetSystemMetrics(0);
-    let sh = GetSystemMetrics(1);
+    let repaint = changed || edge_due || edge_done || orb_done || (is_indicator && orb_alpha_now > 0.004);
+    let (sw, sh) = overlay_size();
     if sw <= 0 || sh <= 0 {
         return;
     }
@@ -1777,25 +1876,71 @@ unsafe fn sync(hwnd: isize) {
         right: x + w,
         bottom: y + h,
     };
+    let bar_panel = if visible && has_hud {
+        let shown = hud_tail_text(&hud_text);
+        let (bw, bh) = measure("", &shown);
+        let bx = ((sw - bw) / 2).clamp(4, (sw - bw - 4).max(4));
+        let by = if is_indicator {
+            (work_area_bottom(sh) - bh - h - px(20)).clamp(4, (sh - bh - 4).max(4))
+        } else {
+            anchor_pos(bw, bh).1.clamp(4, (sh - bh - 4).max(4))
+        };
+        Some(Rect {
+            left: bx,
+            top: by,
+            right: bx + bw,
+            bottom: by + bh,
+        })
+    } else {
+        None
+    };
     if let Ok(mut slot) = CURRENT_ORB_RECT.get_or_init(|| Mutex::new(None)).lock() {
-        *slot = if visible && is_indicator { Some(panel) } else { None };
+        *slot = if visible && is_indicator && orb_alpha_now > 0.004 {
+            Some(panel)
+        } else {
+            None
+        };
     }
 
     if !WINDOW_PLACED.load(Ordering::Relaxed) {
-        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, sw, sh, SWP_NOACTIVATE);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            sw,
+            sh,
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
         WINDOW_PLACED.store(true, Ordering::Relaxed);
     }
 
-    if !visible || (is_indicator && orb_alpha_now <= 0.004) {
+    let nothing_visible = !visible
+        || (!has_hud && is_indicator && orb_alpha_now <= 0.004)
+        || (!has_hud && is_fullscreen_anim && !edge_active);
+    if nothing_visible {
         if PAINTED.load(Ordering::Relaxed) {
-            paint(hwnd, &panel, false);
+            paint(hwnd, &panel, None, false);
             PAINTED.store(false, Ordering::Relaxed);
         }
         return;
     }
+    let waking = !PAINTED.load(Ordering::Relaxed);
+    if waking || changed {
+        // 每次唤起或内容更新时重申 HWND_TOPMOST（不改尺寸、不抢焦点），防止被其他置顶窗口压住。
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
+    }
     if repaint {
-        paint(hwnd, &panel, true);
+        paint(hwnd, &panel, bar_panel.as_ref(), true);
         PAINTED.store(true, Ordering::Relaxed);
     }
 }
@@ -1897,7 +2042,18 @@ fn measure(_status: &str, text: &str) -> (i32, i32) {
         (text_w as f32 / usable as f32).ceil() as i32
     };
     let h = px(BAR_PAD_Y) * 2 + lines * px(BAR_LINE_H);
-    (w, h.max(px(BAR_MIN_H)))
+    (w, h.clamp(px(BAR_MIN_H), px(BAR_MAX_H)))
+}
+
+fn hud_tail_text(text: &str) -> std::borrow::Cow<'_, str> {
+    const MAX_HUD_CHARS: usize = 260;
+    let count = text.chars().count();
+    if count <= MAX_HUD_CHARS {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        let tail: String = text.chars().skip(count - MAX_HUD_CHARS).collect();
+        std::borrow::Cow::Owned(format!("…{tail}"))
+    }
 }
 
 /// 悬浮声波 / 白环尺寸（设计像素按大中小预设缩放）。
@@ -2032,22 +2188,24 @@ unsafe fn caret_pos(hwnd: isize, _w: i32, _h: i32) -> (i32, i32) {
 /// ⚠️ 尺寸唯一真源 = 屏幕:以前这里跟着「细条/悬浮球/边缘光」算 (w,h),
 /// 于是每句话都在整屏 ↔ 小面板之间重建位图、同时窗口也跟着改尺寸 ——
 /// 那正是"一句一块 32 MiB"的来源(见 sync 的注释)。
-unsafe fn paint(hwnd: isize, panel: &Rect, draw: bool) {
-    let (mode, _status, text, orb_alpha, orb_env, orb_bass, orb_mid, orb_treble) = match state().lock() {
-        Ok(s) => (
-            s.mode,
-            s.status.clone(),
-            s.text.clone(),
-            s.orb_alpha,
-            s.orb_env,
-            s.orb_bass,
-            s.orb_mid,
-            s.orb_treble,
-        ),
-        Err(_) => return,
-    };
-    let sw = GetSystemMetrics(0);
-    let sh = GetSystemMetrics(1);
+unsafe fn paint(hwnd: isize, panel: &Rect, bar_panel: Option<&Rect>, draw: bool) {
+    let (mode, _status, text, hud_text, edge_level, orb_alpha, orb_env, orb_bass, orb_mid, orb_treble) =
+        match state().lock() {
+            Ok(s) => (
+                s.mode,
+                s.status.clone(),
+                s.text.clone(),
+                s.hud_text.clone(),
+                s.edge_level,
+                s.orb_alpha,
+                s.orb_env,
+                s.orb_bass,
+                s.orb_mid,
+                s.orb_treble,
+            ),
+            Err(_) => return,
+        };
+    let (sw, sh) = overlay_size();
     if sw <= 0 || sh <= 0 {
         return;
     }
@@ -2077,12 +2235,21 @@ unsafe fn paint(hwnd: isize, panel: &Rect, draw: bool) {
     // 下面的并集正好退化成「只把上一帧的残留抹掉」——正是隐藏要的效果。
     let halo_cfg_snap = halo_config();
     let scale_snap = scale().max(0.5);
-    let cur = if draw {
+    let primary_active = match mode {
+        Mode::Bar => true,
+        Mode::Edge | Mode::Halo => edge_level > 0.005,
+        Mode::Orb | Mode::Ring => orb_alpha > 0.004,
+    };
+    let mut cur = if draw && primary_active {
         content_rects_with_cfg(mode, panel, sw, sh, &halo_cfg_snap, scale_snap)
     } else {
         [EMPTY_RECT; DIRTY_MAX]
     };
-    // 画布:按**屏幕**尺寸缓存(整进程就这一块;屏幕变了才重建)。
+    if draw {
+        if let Some(bp) = bar_panel {
+            cur[DIRTY_MAX - 1] = pad1(bp);
+        }
+    }
     //
     // 这里只借一下 CANVAS 把 (mem_dc, bits) 拿出来就还回去 —— 后面的清零/绘制只用这两个值。
     // (画布本身归缓存管,拿裸指针出去不会被回收,Drop 只在尺寸变化或线程结束时跑。)
@@ -2129,37 +2296,41 @@ unsafe fn paint(hwnd: isize, panel: &Rect, draw: bool) {
         }
 
         if draw {
-            match mode {
-                Mode::Bar => d2d_paint_bar(mem_dc, &canvas, clear, &layout, offset, &text),
-                Mode::Orb => paint_orb_silk_wave(
-                    bits,
-                    sw,
-                    sh,
-                    panel,
-                    orb_alpha,
-                    orb_env,
-                    orb_bass,
-                    orb_mid,
-                    orb_treble,
-                    scale_snap,
-                ),
-                Mode::Ring => paint_orb_white_ring(
-                    bits,
-                    sw,
-                    sh,
-                    panel,
-                    orb_alpha,
-                    orb_env,
-                    scale_snap,
-                ),
-                Mode::Edge => {
-                    let lv = state().lock().map(|g| g.edge_level).unwrap_or(0.0);
-                    d2d_paint_edge(mem_dc, &canvas, clear, &layout, offset, lv);
+            if primary_active {
+                match mode {
+                    Mode::Bar => d2d_paint_bar(mem_dc, &canvas, clear, &layout, offset, &text),
+                    Mode::Orb => paint_orb_silk_wave(
+                        bits,
+                        sw,
+                        sh,
+                        panel,
+                        orb_alpha,
+                        orb_env,
+                        orb_bass,
+                        orb_mid,
+                        orb_treble,
+                        scale_snap,
+                    ),
+                    Mode::Ring => paint_orb_white_ring(
+                        bits,
+                        sw,
+                        sh,
+                        panel,
+                        orb_alpha,
+                        orb_env,
+                        scale_snap,
+                    ),
+                    Mode::Edge => {
+                        d2d_paint_edge(mem_dc, &canvas, clear, &layout, offset, edge_level);
+                    }
+                    Mode::Halo => {
+                        paint_halo_with_cfg(bits, sw, sh, edge_level, &halo_cfg_snap, scale_snap);
+                    }
                 }
-                Mode::Halo => {
-                    let lv = state().lock().map(|g| g.edge_level).unwrap_or(0.0);
-                    paint_halo_with_cfg(bits, sw, sh, lv, &halo_cfg_snap, scale_snap);
-                }
+            }
+            if let Some(bp) = bar_panel {
+                let shown = hud_tail_text(&hud_text);
+                composite_hud_bar(bits, sw, sh, bp, &shown, scale_snap);
             }
         }
     });
@@ -2348,8 +2519,8 @@ impl Drop for Canvas {
     }
 }
 
-/// 一帧最多几块脏矩形:细条/悬浮球是 1 块,边缘光是 4 条光带。
-const DIRTY_MAX: usize = 4;
+/// 一帧最多几块脏矩形:细条/悬浮球是 1 块,边缘光/流光是 4 条光带,额外 1 块留给叠加的 HUD 字幕。
+const DIRTY_MAX: usize = 5;
 /// 空矩形(`left == right`)—— 数组里没用到的槽位都用它,统一由空判断过滤掉,
 /// 这样「本帧不画任何东西」不用换一种数据结构来表达。
 const EMPTY_RECT: Rect = Rect {
@@ -2615,6 +2786,212 @@ fn d2d_paint_bar(hdc: isize, canvas: &Rect, clear: &[Rect], rc: &Rect, offset: (
         }
 
         draw_bar_text(target, &body.rect, text);
+    });
+}
+
+/// 叠加 HUD 字幕的离屏缓存：固定最大尺寸、独立 D2D 目标与画刷（进程内只绑一次，不触碰主 RT）。
+/// 仅在 `hud_text` 变化时重绘，60fps 动画帧里只做极快的小矩形预乘 alpha 叠混（<0.05ms）。
+struct BarCache {
+    // 声明顺序保证 Drop 先放画刷、再放 D2D 目标、最后释放 DIB/DC。
+    bg: windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    border: windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    ink: windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    rt: RtCache,
+    canvas: Canvas,
+    text: String,
+    scale_milli: u32,
+    rendered_w: i32,
+    rendered_h: i32,
+}
+
+thread_local! {
+    static BAR_CACHE: std::cell::RefCell<Option<BarCache>> = const { std::cell::RefCell::new(None) };
+}
+
+unsafe fn create_bar_cache(max_w: i32, max_h: i32, scale_milli: u32) -> Option<BarCache> {
+    use windows::core::Interface;
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Direct2D as d2d;
+    use windows::Win32::Graphics::Direct2D::Common as d2dc;
+    use windows::Win32::Graphics::Gdi::HDC;
+
+    let canvas = Canvas::create(max_w, max_h)?;
+    ptr::write_bytes(canvas.bits, 0, (max_w * max_h * 4) as usize);
+
+    let factory: d2d::ID2D1Factory =
+        d2d::D2D1CreateFactory(d2d::D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()?;
+    let props = d2d::D2D1_RENDER_TARGET_PROPERTIES {
+        r#type: d2d::D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        pixelFormat: d2dc::D2D1_PIXEL_FORMAT {
+            format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: d2dc::D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 0.0,
+        dpiY: 0.0,
+        usage: d2d::D2D1_RENDER_TARGET_USAGE_NONE,
+        minLevel: d2d::D2D1_FEATURE_LEVEL_DEFAULT,
+    };
+    let rt: d2d::ID2D1DCRenderTarget = factory.CreateDCRenderTarget(&props).ok()?;
+    let sub = RECT {
+        left: 0,
+        top: 0,
+        right: max_w,
+        bottom: max_h,
+    };
+    rt.BindDC(HDC(canvas.mem_dc), &sub).ok()?;
+    let target: d2d::ID2D1RenderTarget = rt.cast().ok()?;
+    let bg = target.CreateSolidColorBrush(&argb(BAR_BG) as *const _, None).ok()?;
+    let border = target.CreateSolidColorBrush(&argb(BAR_BORDER) as *const _, None).ok()?;
+    let ink = target.CreateSolidColorBrush(&argb(BAR_INK) as *const _, None).ok()?;
+    let bound = Some((canvas.mem_dc, 0, 0, max_w, max_h));
+    Some(BarCache {
+        bg,
+        border,
+        ink,
+        rt: RtCache {
+            _factory: factory,
+            rt,
+            target,
+            bound,
+        },
+        canvas,
+        text: String::new(),
+        scale_milli,
+        rendered_w: 0,
+        rendered_h: 0,
+    })
+}
+
+/// 将预乘 BGRA 源位图 (src_w × src_h，步长 src_stride) 按 Porter-Duff SRC_OVER 叠混到目标画布 (dst_x, dst_y)。
+unsafe fn blend_premul_over(
+    dst_bits: *mut u8,
+    dst_w: i32,
+    dst_h: i32,
+    dst_x: i32,
+    dst_y: i32,
+    src_bits: *const u8,
+    src_stride: i32,
+    copy_w: i32,
+    copy_h: i32,
+) {
+    if copy_w <= 0 || copy_h <= 0 || dst_w <= 0 || dst_h <= 0 {
+        return;
+    }
+    let x0 = dst_x.max(0);
+    let y0 = dst_y.max(0);
+    let x1 = (dst_x + copy_w).min(dst_w);
+    let y1 = (dst_y + copy_h).min(dst_h);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let sx0 = x0 - dst_x;
+    let sy0 = y0 - dst_y;
+    let cols = (x1 - x0) as usize;
+    let rows = (y1 - y0) as usize;
+    for row in 0..rows {
+        let srow = src_bits.add(((sy0 as usize + row) * src_stride as usize + sx0 as usize) * 4);
+        let drow = dst_bits.add(((y0 as usize + row) * dst_w as usize + x0 as usize) * 4);
+        for col in 0..cols {
+            let off = col * 4;
+            let sa = *srow.add(off + 3);
+            if sa == 0 {
+                continue;
+            }
+            if sa == 255 {
+                ptr::copy_nonoverlapping(srow.add(off), drow.add(off), 4);
+                continue;
+            }
+            let inv = 255u32 - sa as u32;
+            for c in 0..4 {
+                let s = *srow.add(off + c) as u32;
+                let d = *drow.add(off + c) as u32;
+                *drow.add(off + c) = (s + (d * inv + 127) / 255).min(255) as u8;
+            }
+        }
+    }
+}
+
+unsafe fn composite_hud_bar(
+    dst_bits: *mut u8,
+    sw: i32,
+    sh: i32,
+    bar_panel: &Rect,
+    text: &str,
+    s: f32,
+) {
+    use windows::Foundation::Numerics::Matrix3x2;
+    use windows::Win32::Graphics::Direct2D as d2d;
+    use windows::Win32::Graphics::Direct2D::Common as d2dc;
+
+    let bw = (bar_panel.right - bar_panel.left).max(0);
+    let bh = (bar_panel.bottom - bar_panel.top).max(0);
+    if bw <= 0 || bh <= 0 || text.is_empty() {
+        return;
+    }
+    let scale_milli = (s * 1000.0).round() as u32;
+    let max_w = (px(BAR_MAX_W) + 8).max(bw);
+    let max_h = (px(BAR_MAX_H) + 8).max(bh);
+
+    BAR_CACHE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let need_new = match slot.as_ref() {
+            Some(c) => c.scale_milli != scale_milli || c.canvas.w < bw || c.canvas.h < bh,
+            None => true,
+        };
+        if need_new {
+            *slot = create_bar_cache(max_w, max_h, scale_milli);
+        }
+        let Some(cache) = slot.as_mut() else {
+            return;
+        };
+        let need_draw = cache.text != text || cache.rendered_w != bw || cache.rendered_h != bh;
+        if need_draw {
+            let mut dead = false;
+            let target = &cache.rt.target;
+            target.BeginDraw();
+            target.SetTransform(&Matrix3x2::identity());
+            target.Clear(Some(&color(0, 0, 0, 0.0)));
+            let body = d2d::D2D1_ROUNDED_RECT {
+                rect: d2dc::D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: bw as f32,
+                    bottom: bh as f32,
+                },
+                radiusX: px(BAR_RADIUS) as f32,
+                radiusY: px(BAR_RADIUS) as f32,
+            };
+            target.FillRoundedRectangle(&body, &cache.bg);
+            target.DrawRoundedRectangle(&body, &cache.border, 1.0, None);
+            draw_bar_text_with_brush(target, &body.rect, text, &cache.ink);
+            if let Err(e) = target.EndDraw(None, None) {
+                log_d2d_err("BarCache::EndDraw", &e);
+                dead = true;
+            } else {
+                cache.text.clear();
+                cache.text.push_str(text);
+                cache.rendered_w = bw;
+                cache.rendered_h = bh;
+            }
+            if dead {
+                *slot = None;
+                return;
+            }
+        }
+        let Some(cache) = slot.as_ref() else {
+            return;
+        };
+        blend_premul_over(
+            dst_bits,
+            sw,
+            sh,
+            bar_panel.left,
+            bar_panel.top,
+            cache.canvas.bits,
+            cache.canvas.w,
+            cache.rendered_w,
+            cache.rendered_h,
+        );
     });
 }
 
@@ -4045,29 +4422,18 @@ pub fn dwrite_reset_counts() {
     N_BRUSH.store(0, Ordering::Relaxed);
 }
 
-fn draw_bar_text(
-    target: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
-    body: &windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F,
-    text: &str,
-) {
+fn ensure_text_format() -> Option<windows::Win32::Graphics::DirectWrite::IDWriteTextFormat> {
     use windows::core::PCWSTR;
-    use windows::Win32::Graphics::Direct2D as d2d;
-    use windows::Win32::Graphics::Direct2D::Common as d2dc;
     use windows::Win32::Graphics::DirectWrite::{
         DWriteCreateFactory, DWRITE_FACTORY_TYPE_SHARED,
         DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-        DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+        DWRITE_FONT_WEIGHT_NORMAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
     };
 
     take_drop_request();
-    // 字号随 DPI 缩放变;它变了才需要换 TextFormat。
     let size_key = (BAR_FONT * scale()).round() as i32;
-
-    // ⚠️ 从缓存里**克隆出来用**,不要握着 `RefCell` 的借用去调 D2D:
-    // 绘制路径里再碰一次这个 thread_local 就是借用冲突(panick)。
-    // COM 克隆只加一次引用计数,比每帧重建便宜得多。
-    let pair = DW.with(|d| {
+    DW.with(|d| {
         let mut g = d.borrow_mut();
         if g.factory.is_none() {
             match unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) } {
@@ -4097,8 +4463,6 @@ fn draw_bar_text(
                 )
             } {
                 Ok(f) => {
-                    // ⚠️ DrawText 默认是**左上对齐**。不设这两项,文字会贴着面板上边往右排
-                    // ——看起来就是"歪的"(用户实测指出)。
                     unsafe {
                         let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                         let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -4112,6 +4476,48 @@ fn draw_bar_text(
                 }
             }
         }
+        Some(g.format.as_ref()?.1.clone())
+    })
+}
+
+fn draw_bar_text_with_brush(
+    target: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
+    body: &windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F,
+    text: &str,
+    br: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+) {
+    use windows::Win32::Graphics::Direct2D as d2d;
+    use windows::Win32::Graphics::Direct2D::Common as d2dc;
+    use windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL;
+
+    let Some(f_text) = ensure_text_format() else { return };
+    let tx = wide(text);
+    let rect = d2dc::D2D_RECT_F {
+        left: body.left + px(BAR_PAD_X) as f32,
+        top: body.top,
+        right: body.right - px(BAR_PAD_X) as f32,
+        bottom: body.bottom,
+    };
+    unsafe {
+        let _ = target.DrawText(
+            &tx[..tx.len().saturating_sub(1)],
+            &f_text,
+            &rect,
+            br,
+            d2d::D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+    }
+}
+
+fn draw_bar_text(
+    target: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
+    body: &windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F,
+    text: &str,
+) {
+    let Some(f_text) = ensure_text_format() else { return };
+    let br = DW.with(|d| {
+        let mut g = d.borrow_mut();
         if g.ink.is_none() {
             match unsafe { target.CreateSolidColorBrush(&argb(BAR_INK) as *const _, None) } {
                 Ok(b) => {
@@ -4121,10 +4527,12 @@ fn draw_bar_text(
                 Err(_) => return None,
             }
         }
-        Some((g.format.as_ref()?.1.clone(), g.ink.as_ref()?.clone()))
+        g.ink.clone()
     });
-
-    let Some((f_text, br)) = pair else { return };
+    let Some(br) = br else { return };
+    use windows::Win32::Graphics::Direct2D as d2d;
+    use windows::Win32::Graphics::Direct2D::Common as d2dc;
+    use windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL;
     let tx = wide(text);
     let rect = d2dc::D2D_RECT_F {
         left: body.left + px(BAR_PAD_X) as f32,
@@ -4767,5 +5175,49 @@ mod tests {
             DeleteObject(dib);
             DeleteDC(mem_dc);
         }
+    }
+
+    #[test]
+    fn set_hud_text_preserves_active_animation_mode() {
+        let ov = Overlay { enabled: true };
+        for mode in [Mode::Halo, Mode::Orb, Mode::Ring] {
+            match mode {
+                Mode::Halo => ov.show_halo(),
+                Mode::Orb => ov.show_orb(),
+                Mode::Ring => ov.show_ring(),
+                _ => {}
+            }
+            ov.set_hud_text("正在实时修订的句子");
+            let g = state().lock().unwrap();
+            assert_eq!(g.mode, mode, "叠加 HUD 字幕不能覆盖动画模式 {mode:?}");
+            assert_eq!(g.hud_text, "正在实时修订的句子");
+            assert!(g.visible);
+            drop(g);
+            ov.hide();
+        }
+    }
+
+    #[test]
+    fn blend_premul_over_keeps_background_and_valid_premultiplied_alpha() {
+        let mut dst = vec![0u8; 4 * 4 * 4];
+        // 背景填充一层半透明紫色流光（预乘 BGRA：b=120, g=30, r=100, a=140）
+        for px in dst.chunks_exact_mut(4) {
+            px.copy_from_slice(&[120, 30, 100, 140]);
+        }
+        // 2x2 叠加一块半透明暖墨 HUD（预乘 BGRA：b=12, g=14, r=16, a=136）
+        let mut src = vec![0u8; 2 * 2 * 4];
+        for px in src.chunks_exact_mut(4) {
+            px.copy_from_slice(&[12, 14, 16, 136]);
+        }
+        unsafe {
+            blend_premul_over(dst.as_mut_ptr(), 4, 4, 1, 1, src.as_ptr(), 2, 2, 2);
+        }
+        // 未覆盖区域保持原流光像素
+        assert_eq!(&dst[0..4], &[120, 30, 100, 140]);
+        // 覆盖区域既保留背景透出又满足预乘约束 (b,g,r <= a)
+        let center = &dst[(1 * 4 + 1) * 4..(1 * 4 + 1) * 4 + 4];
+        assert!(center[3] > 140 && center[3] <= 255);
+        assert!(center[0] <= center[3] && center[1] <= center[3] && center[2] <= center[3]);
+        assert!(center[0] > 12, "半透明 HUD 下应透出底层紫色流光");
     }
 }

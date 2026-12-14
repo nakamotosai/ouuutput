@@ -1,10 +1,27 @@
-//! 上屏：仅改写已绑定、已核验的听写范围；未知控件只预览。
+//! 上屏：默认在临时 HUD 内流式实时修订，松手后直接一次性投递到目标窗口（无需 UIA 核验）。
 //!
 //! 手写 Win32 绑定而不是用 windows crate —— 这几个结构体的 ABI 十几年没变，
 //! 手工声明比跟 crate 版本较劲更可靠。
 
 use anyhow::Result;
 
+const TEXT_LIMIT: usize = 8192;
+
+/// 过滤控制字符（禁止注入回车/换行/Tab 等导致聊天框误发）与超长异常文本。
+pub fn valid_text(s: &str) -> bool {
+    !s.chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        && s.encode_utf16().count() <= TEXT_LIMIT
+}
+
+/// 两个 UTF-8 字符串按字符对齐的公共前缀字节长度。
+fn common_prefix(a: &str, b: &str) -> usize {
+    a.chars()
+        .zip(b.chars())
+        .take_while(|(x, y)| x == y)
+        .map(|(x, _)| x.len_utf8())
+        .sum()
+}
 const INPUT_KEYBOARD: u32 = 1;
 const KEYEVENTF_KEYUP: u32 = 0x0002;
 const KEYEVENTF_UNICODE: u32 = 0x0004;
@@ -184,7 +201,7 @@ impl KeyMode {
 pub fn describe_target(mode: KeyMode) -> String {
     match mode {
         KeyMode::Keys => "键盘注入".to_string(),
-        KeyMode::WmChar(h) => format!("消息通道(须核验范围){}", target::describe(h)),
+        KeyMode::WmChar(h) => format!("消息通道 {}", target::describe(h)),
         KeyMode::WmCharFinal(h) => format!("消息通道(整句一次){}", target::describe(h)),
         KeyMode::Pebrel => "Pebrel 控制面(组合态缓冲层)".to_string(),
         KeyMode::Tsf => "TSF 组合态(写进应用的编辑上下文)".to_string(),
@@ -457,8 +474,20 @@ mod target {
         unsafe { GetForegroundWindow() }
     }
 
-    pub fn key_mode(policy: &str) -> KeyMode {
-        let hwnd = focused_hwnd();
+    pub fn class_name(hwnd: isize) -> String {
+        if hwnd == 0 {
+            return String::new();
+        }
+        let mut buf = [0u16; 128];
+        let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if n > 0 {
+            String::from_utf16_lossy(&buf[..n as usize])
+        } else {
+            String::new()
+        }
+    }
+
+    pub fn key_mode_for(policy: &str, hwnd: isize) -> KeyMode {
         // 只有策略里真写了 tsf 才去探端点 —— 别的策略下每句多一次系统调用是白花。
         let wants_tsf = policy.split(':').next().unwrap_or("").trim() == "tsf";
         let tsf_available =
@@ -470,6 +499,10 @@ mod target {
             &exe_name(hwnd),
             tsf_available,
         )
+    }
+
+    pub fn key_mode(policy: &str) -> KeyMode {
+        key_mode_for(policy, focused_hwnd())
     }
 
     /// 只给日志用:一眼看出为什么走了 WM_CHAR。
@@ -494,6 +527,12 @@ mod target {
     pub fn focused_pid() -> u32 {
         0
     }
+    pub fn class_name(_hwnd: isize) -> String {
+        String::new()
+    }
+    pub fn key_mode_for(_policy: &str, _hwnd: isize) -> KeyMode {
+        KeyMode::Keys
+    }
     pub fn key_mode(_policy: &str) -> KeyMode {
         KeyMode::Keys
     }
@@ -506,7 +545,7 @@ mod target {
 }
 
 pub use target::key_mode as target_key_mode;
-
+pub use target::key_mode_for as target_key_mode_for;
 /// 前台窗口所属进程 pid(拿不到就 0)。
 pub fn focused_pid() -> u32 {
     target::focused_pid()
@@ -523,9 +562,17 @@ pub fn focused_window() -> isize {
 /// 这两条通道在系统里的处理时机不一样(SendInput 要过输入子系统,PostMessage 直接进
 /// 消息队列),混着发**先后顺序不保证** —— 真机上表现为字母插到汉字中间
 /// (`说到TOKEN` 变成 `说TO到 说TOKE到N`)。所以选定一条路就一条路走到底。
-pub(crate) fn type_text_with(mode: KeyMode, s: &str, epoch: u64) -> Result<()> {
+pub(crate) fn type_text_with(mode: KeyMode, s: &str, hwnd: isize, epoch: u64) -> Result<()> {
     match mode {
-        KeyMode::Keys => type_text(s),
+        KeyMode::Keys => {
+            if hwnd != 0 {
+                anyhow::ensure!(
+                    crate::hotkey::user_epoch() == epoch && focused_window() == hwnd,
+                    "输入状态已改变，停止发送按键"
+                );
+            }
+            type_text(s)
+        }
         // 消息通道:整段都走消息(两条通道抢顺序会把字母插到汉字中间,所以不混)
         KeyMode::WmChar(h) | KeyMode::WmCharFinal(h) => post_chars(h, s, epoch),
         // 组合态不发按键:文本走 `pane.compose`。走到这里说明模式/传输层接线错了,
@@ -535,7 +582,33 @@ pub(crate) fn type_text_with(mode: KeyMode, s: &str, epoch: u64) -> Result<()> {
     }
 }
 
-/// Legacy probe information only. Production streaming never sends backspace.
+/// 退格通道（仅用于显式 `--stream` / `selftest` / 托盘手动「收回上一句」；默认 HUD 模式从不调用）。
+fn backspace_with(mode: KeyMode, n: usize, hwnd: isize, epoch: Option<u64>) -> Result<()> {
+    if n == 0 {
+        return Ok(());
+    }
+    match mode {
+        KeyMode::Keys => {
+            if hwnd != 0 {
+                anyhow::ensure!(focused_window() == hwnd, "焦点已改变，停止退格");
+            }
+            if let Some(ep) = epoch {
+                anyhow::ensure!(crate::hotkey::user_epoch() == ep, "检测到手工输入，停止退格");
+            }
+            backspace(n)
+        }
+        KeyMode::WmChar(h) | KeyMode::WmCharFinal(h) => post_backspace(h, n, epoch),
+        KeyMode::Pebrel | KeyMode::Tsf => anyhow::bail!("组合态不支持退格通道"),
+    }
+}
+
+/// 托盘手动「收回上一句」：仅当焦点仍在原窗口时按原通道退格指定字数。
+pub fn undo_chars(mode: KeyMode, n: usize, hwnd: isize) -> Result<()> {
+    anyhow::ensure!(hwnd != 0 && focused_window() == hwnd, "焦点已改变");
+    backspace_with(mode, n, hwnd, None)
+}
+
+/// Legacy probe & classic Edit backspace flavor check.
 pub fn class_backspace_as_char(class: &str) -> bool {
     let c = class.to_ascii_lowercase();
     // RichEdit 一族自己处理按键消息(`richedit` 里也含 `edit`,必须先挡掉)。
@@ -571,7 +644,47 @@ fn post_chars(hwnd: isize, s: &str, epoch: u64) -> Result<()> {
 }
 
 #[cfg(not(windows))]
-fn post_chars(_hwnd: isize, _s: &str,_epoch:u64) -> Result<()> {
+fn post_chars(_hwnd: isize, _s: &str, _epoch: u64) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(windows)]
+fn post_backspace(hwnd: isize, n: usize, epoch: Option<u64>) -> Result<()> {
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_KEYUP: u32 = 0x0101;
+    const WM_CHAR: u32 = 0x0102;
+    if hwnd == 0 || n == 0 {
+        return Ok(());
+    }
+    let as_char = class_backspace_as_char(&target::class_name(hwnd));
+    for _ in 0..n {
+        if let Some(ep) = epoch {
+            anyhow::ensure!(
+                crate::hotkey::user_epoch() == ep && focused_window() == hwnd,
+                "输入状态已改变，停止发送退格"
+            );
+        } else {
+            anyhow::ensure!(focused_window() == hwnd, "焦点已改变，停止发送退格");
+        }
+        let ok = if as_char {
+            unsafe { PostMessageW(hwnd, WM_CHAR, VK_BACK as usize, 0) }
+        } else {
+            let down = unsafe { PostMessageW(hwnd, WM_KEYDOWN, VK_BACK as usize, 0) };
+            let up = unsafe { PostMessageW(hwnd, WM_KEYUP, VK_BACK as usize, 0) };
+            if down != 0 && up != 0 { 1 } else { 0 }
+        };
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            anyhow::bail!("PostMessage(VK_BACK) 失败:窗口句柄 {hwnd:#x} win32_err={err}");
+        }
+    }
+    // Qt 窗口需要短沉淀，否则紧跟在退格后的第一个 WM_CHAR 会被吞掉。
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn post_backspace(_hwnd: isize, _n: usize, _epoch: Option<u64>) -> Result<()> {
     Ok(())
 }
 
@@ -601,7 +714,7 @@ fn is_bare_number(s: &str) -> bool {
 
 #[cfg(test)]
 fn common_prefix_chars(a: &str, b: &str) -> usize {
-    a[..crate::revision::shared_prefix(a,b)].chars().count()
+    a[..common_prefix(a, b)].chars().count()
 }
 
 
@@ -1129,11 +1242,10 @@ mod tests {
 
 }
 
-/// Compatibility counters for the null-window diagnostic sink only.
 const BIG_RESYNC_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// Bounded in-process hypothesized text. Only a confirmed editor span or
-/// an application-owned preedit is allowed to revise text in place.
+/// 上屏写入器：默认（`enabled == false`）全程在临时 HUD 实时修订，松手定稿后一次性直投目标窗口；
+/// 无需任何 UIA 控件核验，只要焦点仍在原窗口且未手工打断即可直接写入。
 pub struct StreamWriter {
     injected: String,
     max_backspace: usize,
@@ -1143,7 +1255,6 @@ pub struct StreamWriter {
     mode: KeyMode,
     composer: Option<Box<dyn crate::pebrel::Composer>>,
     composed: String,
-    /// Diagnostics only, never used to derive an edit or undo range.
     pub typed_chars: usize,
     pub backspaces: usize,
     big_resync_at: Option<std::time::Instant>,
@@ -1151,18 +1262,6 @@ pub struct StreamWriter {
     capped: bool,
     stopped: bool,
     bound: Option<(isize, u64)>,
-    span: Option<crate::revision::Span>,
-}
-
-/// A single-use, exact native receipt. Detached from the next VAD segment.
-pub struct UndoReceipt {
-    span: crate::revision::Span,
-    text: String,
-}
-impl UndoReceipt {
-    pub fn undo(mut self) -> Result<()> {
-        self.span.undo(&self.text)
-    }
 }
 
 impl StreamWriter {
@@ -1183,7 +1282,6 @@ impl StreamWriter {
             capped: false,
             stopped: false,
             bound: None,
-            span: None,
         }
     }
     pub fn set_prefix(&mut self, p: &str) {
@@ -1210,15 +1308,14 @@ impl StreamWriter {
     pub fn stopped(&self) -> bool {
         self.stopped
     }
-    pub fn preview(&self) -> bool {
-        self.stopped
-            || self.mode.is_final_only()
-            || !self.enabled
-            || (!self.mode.is_compose() && self.span.is_none())
+    pub fn final_only(&self) -> bool {
+        !self.enabled || self.mode.is_final_only()
     }
-    /// Initial snapshot MUST be taken at keydown, never after the first partial.
-    /// Existing mode selection controls transport, never the ownership checks.
-    pub fn bind(&mut self, hwnd: isize, epoch: u64, leading: bool) -> Result<()> {
+    pub fn preview(&self) -> bool {
+        self.stopped || self.final_only()
+    }
+    /// 记录本句按下热键时的目标窗口与物理输入代数；不做任何 UIA 控件校验。
+    pub fn bind(&mut self, hwnd: isize, epoch: u64) -> Result<()> {
         anyhow::ensure!(
             self.injected.is_empty() && self.composed.is_empty() && !self.stopped,
             "上一句未收尾"
@@ -1227,16 +1324,7 @@ impl StreamWriter {
         let result = (|| {
             self.check_target()?;
             if let KeyMode::WmChar(h) | KeyMode::WmCharFinal(h) = self.mode {
-                anyhow::ensure!(hwnd == h, "上屏通道指向旧目标");
-            }
-            if !self.mode.is_compose() {
-                let span = crate::revision::Span::capture(hwnd, self.mode, epoch)?;
-                if leading {
-                    self.set_prefix(if span.wants_space() { " " } else { "" });
-                }
-                self.span = Some(span);
-            } else if leading {
-                self.set_prefix(" ");
+                anyhow::ensure!(h == 0 || hwnd == h, "上屏通道指向旧目标");
             }
             Ok(())
         })();
@@ -1254,50 +1342,16 @@ impl StreamWriter {
         }
         Ok(())
     }
-    /// Interrupting user actions are NOT an instruction to commit composition.
-    /// Drop the local transaction; don't send a fresh commit/cancel to a new focus.
     pub fn abandon(&mut self) {
         self.stopped = true;
-        self.span = None;
         self.composed.clear();
         self.composer = None;
-    }
-    pub fn undoable_len(&self) -> Option<usize> {
-        (self.span.as_ref().is_some_and(|s| s.undoable())
-            && !self.stopped
-            && (self.committed || self.capped))
-            .then(|| self.injected.chars().count())
-    }
-    pub fn take_undo(&mut self) -> Option<UndoReceipt> {
-        self.undoable_len()?;
-        Some(UndoReceipt {
-            span: self.span.take()?,
-            text: self.injected.clone(),
-        })
-    }
-    pub fn undo(&mut self, n: usize) -> Result<()> {
-        anyhow::ensure!(self.undoable_len() == Some(n), "没有核验通过的可撤回范围");
-        let result = self.span.as_mut().unwrap().undo(&self.injected);
-        self.abandon();
-        if result.is_ok() {
-            self.injected.clear();
-        }
-        result
     }
     pub fn commit_shown(&mut self) -> Result<()> {
         if self.stopped || self.committed {
             return Ok(());
         }
         if !self.mode.is_compose() {
-            if self.span.is_some() && !self.injected.is_empty() {
-                // A silent finish can follow a valid partial. Retain an undo
-                // receipt only if its exact, unchanged range still exists.
-                if let Err(e) = self.replace(self.injected.clone(), false, 0) {
-                    self.abandon();
-                    return Err(e);
-                }
-                self.committed = true;
-            }
             return Ok(());
         }
         if self.composed.is_empty() {
@@ -1307,7 +1361,7 @@ impl StreamWriter {
         self.commit_preedit(shown)
     }
     fn commit_preedit(&mut self, want: String) -> Result<()> {
-        self.committed = true; // even uncertain acknowledgement is terminal
+        self.committed = true;
         let result = self.check_target().and_then(|_| {
             self.composer
                 .as_mut()
@@ -1335,7 +1389,6 @@ impl StreamWriter {
         self.committed = false;
         self.capped = false;
         self.stopped = false;
-        self.span = None;
         self.bound = None;
         flushed
     }
@@ -1354,21 +1407,7 @@ impl StreamWriter {
         s
     }
     fn replace(&mut self, want: String, partial: bool, max_bs: usize) -> Result<()> {
-        if let Some(span) = self.span.as_mut() {
-            // A single verified selection + replacement. Even a long punctuation
-            // correction cannot freeze the sentence or send a Backspace storm.
-            span.revise(&want)?;
-            self.typed_chars = want.chars().count();
-            self.injected = want;
-            return Ok(());
-        }
-        // HWND 0 is the existing no-I/O accounting sink used by unit tests.
-        // Never let a live keyboard or message target enter this arithmetic.
-        anyhow::ensure!(
-            matches!(self.mode, KeyMode::WmChar(0) | KeyMode::WmCharFinal(0)),
-            "没有已验证的输入范围"
-        );
-        let cut = crate::revision::shared_prefix(&self.injected, &want);
+        let cut = common_prefix(&self.injected, &want);
         let changed = self.injected[cut..].chars().count();
         if partial && changed > self.max_backspace {
             let now = std::time::Instant::now();
@@ -1383,6 +1422,16 @@ impl StreamWriter {
         if !partial && changed > max_bs {
             return Ok(());
         }
+        let null_sink = matches!(self.mode, KeyMode::WmChar(0) | KeyMode::WmCharFinal(0));
+        if !null_sink {
+            let (hwnd, epoch) = self.bound.unwrap_or((0, crate::hotkey::user_epoch()));
+            if changed > 0 {
+                backspace_with(self.mode, changed, hwnd, Some(epoch))?;
+            }
+            if cut < want.len() {
+                type_text_with(self.mode, &want[cut..], hwnd, epoch)?;
+            }
+        }
         self.typed_chars += want[cut..].chars().count();
         self.backspaces += changed;
         self.injected = want;
@@ -1392,8 +1441,7 @@ impl StreamWriter {
         if self.committed
             || self.capped
             || self.stopped
-            || !self.enabled
-            || self.mode.is_final_only()
+            || self.final_only()
             || target.is_empty()
         {
             return Ok(());
@@ -1401,7 +1449,7 @@ impl StreamWriter {
         let want = self.want(target, false);
         let result = (|| {
             self.check_target()?;
-            anyhow::ensure!(crate::revision::valid(&want), "识别结果包含控制符或过长");
+            anyhow::ensure!(valid_text(&want), "识别结果包含控制符或过长");
             if self.mode.is_compose() {
                 if want != self.composed {
                     self.composer
@@ -1439,11 +1487,11 @@ impl StreamWriter {
         let want = self.want(target, true);
         let result = (|| {
             self.check_target()?;
-            anyhow::ensure!(crate::revision::valid(&want), "识别结果包含控制符或过长");
+            anyhow::ensure!(valid_text(&want), "识别结果包含控制符或过长");
             if self.mode.is_compose() {
                 return self.commit_preedit(want);
             }
-            let one_shot = !self.enabled || self.mode.is_final_only();
+            let one_shot = self.final_only();
             self.replace(want, false, max_bs)?;
             self.capped = cap;
             self.committed = !cap || one_shot;

@@ -551,6 +551,11 @@ pub fn focused_pid() -> u32 {
     target::focused_pid()
 }
 
+/// 使用已绑定的目标，不再重新定位焦点。
+pub(crate) fn target_class(hwnd: isize) -> String {
+    target::class_name(hwnd)
+}
+
 /// 焦点窗口(拿不到就 0)。给探针/日志用 —— 上屏方式就是按它决定的。
 pub fn focused_window() -> isize {
     target::focused_hwnd()
@@ -709,7 +714,9 @@ extern "system" {
 }
 
 fn is_bare_number(s: &str) -> bool {
-    !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())
+    // Keep the sidecar's _is_bare_number contract, including decimals, IPs and prices.
+    let body = s.strip_suffix('%').unwrap_or(s);
+    body.split('.').all(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()))
 }
 
 #[cfg(test)]
@@ -773,6 +780,19 @@ mod tests {
         let mut w2 = StreamWriter::new(8, true);
         w2.set_trailing_space(true);
         assert_eq!(w2.want("", true), "");
+    }
+
+    #[test]
+    fn numeric_and_already_spaced_finals_are_not_padded_again() {
+        let mut w = StreamWriter::new(8, true);
+        w.set_prefix(" ");
+        w.set_trailing_space(true);
+        for text in ["0", "37.5%", "99.99", "192.168.1.1", " 你好 ", "　你好　"] {
+            assert_eq!(w.want(text, true), text);
+        }
+        for text in [".", "3.", "1..2", "v1.2", "123个", "37.5% 完成"] {
+            assert_eq!(w.want(text, true), format!(" {text} "));
+        }
     }
 
     /// 句尾空格只在**定稿**落下去:流式阶段一个退格都不许多出来
@@ -1396,12 +1416,15 @@ impl StreamWriter {
         if target.is_empty() {
             return String::new();
         }
-        let mut s = if self.prefix.is_empty() || is_bare_number(target) {
+        let number = is_bare_number(target);
+        let mut s = if self.prefix.is_empty() || number
+            || (self.prefix == " " && target.starts_with(char::is_whitespace))
+        {
             target.to_string()
         } else {
             format!("{}{}", self.prefix, target)
         };
-        if final_tail && self.trailing_space && !s.ends_with(' ') && !is_bare_number(target) {
+        if final_tail && self.trailing_space && !s.ends_with(char::is_whitespace) && !number {
             s.push(' ');
         }
         s

@@ -1,15 +1,15 @@
 # 上屏策略、焦点保护与离线回归
 
-以下说明适用于 `v0.4.5`。请从同一版代码取得 Rust 主程序与 `tools/asr_sidecar.py`、`tools/itn.py`，不要只替换单侧。
+以下说明适用于 `v0.4.6`。请从同一版代码取得 Rust 主程序与 `tools/asr_sidecar.py`、`tools/itn.py`，不要只替换单侧。
 
-## 上屏策略（`v0.4.5`）
+## 上屏策略（`v0.4.6`）
 
 ### 默认模式：HUD 实时流式修订 → 松手一次直投（`stream = false`）
 
 - 按住热键说话时，流式识别、改口与临时标点变化全部在置顶悬浮 HUD 中实时呈现，同时背景的流光光晕（`halo`）/ 声波（`orb`）/ 白环（`ring`）动画持续运行，不向目标窗口发送任何退格或半成品文字。
 - 松手并完成尾音识别后，若焦点仍在按下热键时的原窗口且期间未检测到用户的物理按键或鼠标点击，直接通过目标窗口对应通道（`SendInput` 或 `PostMessage(WM_CHAR)`）一次性投递整句终稿。
 - **不再使用跨进程 UI Automation（UIA）核验光标或正文**：彻底避免微信、终端、浏览器、Electron 等不暴露 UIA 光标的软件被误判拒写，以及跨进程 UIA COM/ALPC 等待拖死听写线程导致快捷键无响应的问题。
-- 前导空格探测（`caretctx`）仅对标准 Edit / RichEdit 控件发送带 `30ms` 超时（`SMTO_ABORTIFHUNG`）的窗口消息，超时即跳过，不会阻塞主流程。
+- 前导空格探测（`caretctx`）仅对标准 Edit / RichEdit 控件发送带 `30ms` 超时（`SMTO_ABORTIFHUNG`）的窗口消息，单次超时即退回「未知」。左侧已有空白或行首不补；未知时尊重前置开关。按句绑定同一控件，不通过 UIA 猜测其他输入框。相邻分段按绑定句柄和物理输入代数去重，绝不把上个窗口的空格沿用到另一窗口。
 - 过滤控制字符（禁止注入回车、换行、Tab、行分隔符）及超长异常文本（上限 8192 UTF-16 码元），绝不代按发送键。
 
 ### 焦点保护、剪贴板与撤回
@@ -33,13 +33,20 @@ Windows x64，Rust 1.91+，Python 环境需安装 `sherpa-onnx`、`numpy`（离�
 
 ```powershell
 cargo build --release --offline -p ouuutput-core -p ouuutput-cli -j4
-cargo test --release --offline -p ouuutput-core -p ouuutput-cli -j4 -- --skip guard_tests --test-threads=1
+cargo test --release --offline -p ouuutput-core -p ouuutput-cli -j4 -- --test-threads=1
 python -X utf8 tools/itn.py
 python -X utf8 tools/_selftest_textfix.py
 python -X utf8 tools/test_punct_guard.py
+python -X utf8 tools/test_text_contract.py
+python -X utf8 tools/test_xasr_hints.py
+python -X utf8 tools/repair.py
 ```
 
 ## 真机验收要点
+
+- 安全回归请使用独立窗口站、独立配置目录和本地 WAV 测试样本。`--dry-run` 不应写入；要验证真实上屏需另用不含发送行为的 Edit、RichEdit、WebView2 文本控件。按开关四种组合读取实际内容，不要剪掉首尾空格后再比。
+- 正常上屏后比较原剪贴板，托盘手动复制和失败备份则比对识别稿。检查撤回、局部回改、空行、数字、用户打断和连续分段。不能用 HUD 或「已提交」日志代替控件读回。
+- 打开个人词库，保存正确术语；分别检查取消、去重、删行、非法格式以及并发编辑保护。对比同一份语音在有无提示时的识别原文和终稿，搭配自然语境下的相近词作为反例。合成样本不能代表某位使用者的实际准确率。
 
 - 常用宿主验证（微信、终端、Herdr、Chrome/Edge、VS Code、记事本）：按住热键说话时整屏流光与底部 HUD 字幕同时可见且浮于最顶层；松手后整句一次直投，无多余退格、不覆盖原剪贴板。
 - 焦点与打断验证：说话中切窗或敲键后不向新窗口写入，自动复制到剪贴板并弹出恢复提示。

@@ -9,7 +9,7 @@
 //!   * 只留**说话那几秒**(一次按下~定稿之间的采集帧),不留环境音、不留常驻循环;
 //!   * 只落在本机,不发往任何网络;
 //!   * 有条数与体积上限,超了删**最旧的**(滚动),所以不会无限涨;
-//!   * `OUUUTPUT_CORPUS=off` 一句话关掉(启动时会打一行日志告诉你它在哪、上限多少)。
+//!   * 默认关闭。仅用户显式设定 OUUUTPUT_CORPUS=on 且允许日志时启用。
 //!
 //! 一条语料 = 一个 wav + `index.jsonl` 里的一行(文本/时延/上限是否触发/帧是否丢过),
 //! 于是"跑候选模型做盲测"就是拿 index.jsonl 里的 wav 批量过一遍、再和 `text` 逐句比。
@@ -42,16 +42,16 @@ pub struct Corpus {
     armed: bool,
 }
 
+fn opted_in(value: Option<&str>) -> bool {
+    matches!(
+        value.unwrap_or_default().trim().to_ascii_lowercase().as_str(),
+        "on" | "1" | "yes" | "true" | "enable" | "enabled"
+    )
+}
+
 impl Corpus {
     pub fn new(dir: PathBuf, stamp: String) -> Corpus {
-        let enabled = !matches!(
-            std::env::var("OUUUTPUT_CORPUS")
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase()
-                .as_str(),
-            "off" | "0" | "no" | "false" | "disable" | "disabled"
-        );
+        let enabled = opted_in(std::env::var("OUUUTPUT_CORPUS").ok().as_deref());
         let max_items = env_num("OUUUTPUT_CORPUS_MAX", DEFAULT_MAX_ITEMS as u64).max(1) as usize;
         let max_mb = env_num("OUUUTPUT_CORPUS_MB", DEFAULT_MAX_MB).max(1);
         Corpus {
@@ -229,6 +229,20 @@ fn rewrite_index(dir: &Path, alive: &[(String, u64)]) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn audio_storage_requires_explicit_opt_in() {
+        for v in [None, Some(""), Some("off"), Some("0"), Some("false"), Some("typo")] {
+            assert!(!opted_in(v));
+        }
+        for v in ["on", "1", "Enabled", " YES ", "true"] {
+            assert!(opted_in(Some(v)));
+        }
+        let mut c = Corpus::off();
+        c.begin();
+        c.push(&[0; 160]);
+        assert!(c.cur.is_empty() && c.finish(serde_json::json!({})).is_none());
+    }
+
     fn tmp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("ouuutput-corpus-test-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
@@ -247,6 +261,7 @@ mod tests {
     fn written_wav_round_trips_through_the_reader() {
         let d = tmp("wav");
         let mut c = Corpus::new(d.clone(), "20260101-000000".into());
+        c.enabled = true;
         let samples: Vec<i16> = (0..1600).map(|i| (i % 100) as i16 - 50).collect();
         c.begin();
         c.push(&samples);
@@ -303,6 +318,7 @@ mod tests {
     fn frames_outside_a_sentence_are_not_recorded() {
         let d = tmp("armed");
         let mut c = Corpus::new(d.clone(), "20260101-000000".into());
+        c.enabled = true;
         c.push(&vec![7i16; 100]); // 还没 begin
         assert!(c.finish(serde_json::json!({})).is_none(), "没有句子的帧不该落盘");
         c.begin();

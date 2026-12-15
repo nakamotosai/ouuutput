@@ -9,6 +9,7 @@ pub(super) struct Delivery {
     segments: String,
     terminal: Option<String>,
     ended: bool,
+    space: bool,
 }
 impl Delivery {
     pub(super) fn start(release: bool, can_copy: bool) -> Self {
@@ -18,9 +19,13 @@ impl Delivery {
             ..Self::default()
         }
     }
+    pub(super) fn with_space_mode(mut self, space: bool) -> Self {
+        self.space = space;
+        self
+    }
     pub(super) fn preview(&self, text: &str) -> String {
         if self.release {
-            join(&self.segments, text)
+            join(&self.segments, text, self.space)
         } else {
             text.into()
         }
@@ -38,7 +43,7 @@ impl Delivery {
                 ms,
             },
             Msg::Final { text, raw, reason } if reason == "endpoint" => {
-                self.segments = join(&self.segments, &text);
+                self.segments = join(&self.segments, &text, self.space);
                 if self.release {
                     Msg::Partial {
                         text: self.segments.clone(),
@@ -51,7 +56,7 @@ impl Delivery {
             }
             Msg::Final { text, raw, reason } if reason == "finish" => {
                 self.ended = true;
-                let total = join(&self.segments, &text);
+                let total = join(&self.segments, &text, self.space);
                 if !total.is_empty() {
                     self.terminal = Some(total.clone());
                 }
@@ -73,9 +78,11 @@ impl Delivery {
     }
 }
 
-fn join(left: &str, right: &str) -> String {
-    let gap = left.ends_with(|c: char| c.is_ascii_alphanumeric())
-        && right.starts_with(|c: char| c.is_ascii_alphanumeric());
+fn join(left: &str, right: &str, space: bool) -> String {
+    // In space mode the renderer strips the separator from each segment's
+    // tail. Restore it at word boundaries, never before a question mark.
+    let word = |c: char| if space { c.is_alphanumeric() } else { c.is_ascii_alphanumeric() };
+    let gap = left.ends_with(word) && right.starts_with(word);
     format!("{left}{}{right}", if gap { " " } else { "" })
 }
 
@@ -91,6 +98,17 @@ pub(super) fn status(written: bool, uncertain: bool, copied: bool) -> &'static s
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn space_mode_preserves_a_single_vad_boundary() {
+        let mut d = Delivery::start(true, true).with_space_mode(true);
+        d.next(f("你好", "endpoint"));
+        assert_eq!(d.preview("明天"), "你好 明天");
+        d.next(f("世界", "finish"));
+        assert_eq!(d.take_terminal().as_deref(), Some("你好 世界"));
+        assert_eq!(join("你好 ", "世界", true), "你好 世界");
+        assert_eq!(join("你好", "？", true), "你好？");
+        assert_eq!(join("你好", "世界", false), "你好世界");
+    }
     fn f(text: &str, reason: &str) -> Msg {
         Msg::Final {
             text: text.into(),

@@ -24,7 +24,7 @@ impl Settings {
         let mut source = None;
         if let Ok(txt) = std::fs::read_to_string(path) {
             source = Some(path.display().to_string());
-            for line in txt.lines() {
+            for line in txt.trim_start_matches('\u{feff}').lines() {
                 let line = line.trim();
                 if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
                     continue;
@@ -83,7 +83,15 @@ impl Settings {
 /// 导致第二次调用找不到刚插进去的那行 → **每次都追加一行**，连点几次就堆一串重复键。
 /// 现在改成两遍扫描：先决定「替哪一行」，再一次性拼出来。
 pub fn save_key(path: &Path, key: &str, value: &str) -> std::io::Result<()> {
-    let orig = std::fs::read_to_string(path).unwrap_or_default();
+    // A decoding or sharing error is not an empty file. Never overwrite the
+    // other settings just because one tray switch could not read them.
+    let orig = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let bom = orig.starts_with('\u{feff}');
+    let orig = orig.trim_start_matches('\u{feff}');
     let key_lc = key.to_ascii_lowercase().replace('-', "_");
     let lines: Vec<&str> = orig.lines().collect();
 
@@ -148,13 +156,40 @@ pub fn save_key(path: &Path, key: &str, value: &str) -> std::io::Result<()> {
         out.push(new_line.clone());
     }
 
-    let mut text = out.join("\n");
+    let newline = if orig.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut text = out.join(newline);
+    if bom {
+        text.insert(0, '\u{feff}');
+    }
     if !text.ends_with('\n') {
-        text.push('\n');
+        text.push_str(newline);
     }
 
     // 原子写：先写临时文件再改名，避免写一半断电留下残缺配置
     let tmp = path.with_extension("conf.tmp");
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, path)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_switch_round_trip_keeps_bom_and_other_settings() {
+        let path = std::env::temp_dir().join(format!("ouuutput-conf-test-{}.conf", std::process::id()));
+        std::fs::write(&path, "\u{feff}leading-space = false\r\n# preserved\r\ntrailing_space = true\r\n").unwrap();
+        assert_eq!(Settings::load(&path).b("leading_space"), Some(false));
+        for state in ["true", "false", "true"] {
+            save_key(&path, "leading_space", state).unwrap();
+            let actual = Settings::load(&path);
+            assert_eq!(actual.b("leading_space"), Some(state == "true"));
+            assert_eq!(actual.b("trailing_space"), Some(true));
+        }
+        let actual = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(actual, "\u{feff}leading_space = true\r\n# preserved\r\ntrailing_space = true\r\n");
+        std::fs::write(&path, [0xff, 0xe1, 0x88]).unwrap();
+        assert!(save_key(&path, "trailing_space", "false").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), [0xff, 0xe1, 0x88]);
+        std::fs::remove_file(&path).unwrap();
+    }
 }

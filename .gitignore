@@ -15,6 +15,8 @@
 /ouuutput.conf
 /hotwords.txt
 /.ctx_hotwords.txt
+/personal-words.txt
+/personal-words.txt.tmp
 /@AutomationLog.txt
 /latency.txt
 

@@ -117,6 +117,7 @@ pub const HALO_OPACITY_CONF: [&str; 3] = ["0.52", "0.8", "0.98"];
 pub(crate) const ID_RELEASE_KEYS: usize = 19;
 pub(crate) const ID_UNDO_LAST: usize = 20;
 pub(crate) const ID_COPY_RECOVERED: usize = 23;
+pub(crate) const ID_PERSONAL_WORDS: usize = 24;
 pub(crate) const ID_RESTART: usize = 21;
 pub(crate) const ID_ONBOARD: usize = 22;
 pub(crate) const ID_HOTKEY_BASE: usize = 100;
@@ -147,6 +148,7 @@ pub enum TrayToggle {
     /// 把**上一句**从上屏过的那个窗口里收回去(T5.2)。焦点不在那儿就拒绝(见 worker)。
     UndoLast,
     CopyRecovered,
+    PersonalWords,
     /// 开机自启开关
     AutoStart,
     /// 悬浮显示方式：0=关 2=悬浮声波 4=流光光晕 5=纯白流体圆环（1=细条 与 3=边缘光 已注释停用）
@@ -819,6 +821,7 @@ fn queue_toggle(id: usize) {
         ID_AUTOSTART => Some(TrayToggle::AutoStart),
         ID_RELEASE_KEYS => Some(TrayToggle::ReleaseKeys),
         ID_UNDO_LAST => Some(TrayToggle::UndoLast),
+        ID_PERSONAL_WORDS => Some(TrayToggle::PersonalWords),
         ID_COPY_RECOVERED => Some(TrayToggle::CopyRecovered),
         ID_ORB_RESET => Some(TrayToggle::ResetOrbPos),
         ID_ONBOARD => Some(TrayToggle::OpenOnboard),

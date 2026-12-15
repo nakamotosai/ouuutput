@@ -49,12 +49,12 @@ def cjk_punct_to_space(t):
     out = []
     pending = False
     for i, ch in enumerate(chars):
-        if ch in CJK_PUNCT and not _is_ascii_alnum_sandwich(chars, i):
+        if ch in CJK_PUNCT and not (ch == '．' and _is_ascii_alnum_sandwich(chars, i)):
             pending = True
             continue
         if pending:
             # 后面本来就有空白时不重复补，免得凭空多一个空格
-            if not ch.isspace() and out:
+            if not ch.isspace() and ch not in _KEEP and out and not out[-1].isspace():
                 out.append(' ')
             pending = False
         out.append(ch)
@@ -282,18 +282,29 @@ def dotted_names(t, hold):
 
 # ---------------------------------------------------------------- 组合入口
 
-def normalize(t, punct_mode='keep', fix_case=True):
+def normalize(t, punct_mode='keep', fix_case=True, merge_terms=True):
     """按策略整形。punct_mode:
     · 'keep'  —— 原样(默认,行为与今天完全一致)
     · 'space' —— 中文标点转空格(保留问号)
-    英文术语合并始终执行(它只修 ASR 的拆字,不改语义)。
+    英文术语合并由独立开关控制，不随大小写修复或标点策略重新打开。
     fix_case=True 时顺带把常见英文词的全大写改回小写(本仓库模型吐不出小写)。
     """
     if not t:
         return t
     if punct_mode == 'space':
         t = cjk_punct_to_space(t)
-    t = merge_spaced_terms(t)
+    if merge_terms:
+        t = merge_spaced_terms(t)
+    # CT-Punc may surround a real file/domain separator with spaces.
+    # Only join a known suffix when the separator was padded on the left;
+    # a plain "word. Next" is a normal sentence boundary.
+    if '.' in t:
+        def restore_dot(m):
+            ext = m.group(1)
+            sep = '.' if ext.lower() in _TLD or ext.lower() in _FILE_EXT else '. '
+            return sep + ext
+        t = re.sub(r'(?<=[A-Za-z0-9])[ \t]+\.[ \t]*([A-Za-z0-9]{1,10})(?![A-Za-z0-9])',
+                   restore_dot, t)
     # 顺序:先合并(`M D` → `MD`),再处理「名字.后缀」,最后才动大小写 ——
     # 文件名的名字那截这时已被换成占位符,不会被「默认小写」误伤。
     hold = {}

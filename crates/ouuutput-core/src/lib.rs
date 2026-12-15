@@ -23,4 +23,5 @@ pub mod single;
 pub mod tray;
 pub mod tray_menu;
 pub mod tsf;
+pub mod vocabulary;
 pub mod wav;

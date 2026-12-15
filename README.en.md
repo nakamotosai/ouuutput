@@ -1,7 +1,7 @@
 # ouuutput — low-latency, fully local voice input for Windows
 
 `ouuutput` turns speech into text at the caret of whatever window you are typing in.
-> [Windows x64 v0.4.5](https://github.com/nakamotosai/ouuutput/releases/tag/v0.4.5): live revisions now render inside the always-on-top floating HUD alongside the ambient Halo/Orb/Ring animation, then deliver the final sentence in one shot without cross-process UIA gating. Ship the CLI and the Python sidecar together. See [delivery behavior and tests](docs/REVISION-SAFETY.md).
+> [Windows x64 v0.4.6](https://github.com/nakamotosai/ouuutput/releases/tag/v0.4.6): leading spaces and punctuation boundaries fixed; editable personal vocabulary added. Live revisions render inside the always-on-top floating HUD alongside the ambient Halo/Orb/Ring animation, then deliver the final sentence in one shot without cross-process UIA gating. Ship the CLI and the Python sidecar together. See [delivery behavior and tests](docs/REVISION-SAFETY.md).
 
 Hold a hotkey, speak, release — words appear as you talk, with automatic punctuation
 and digit normalization. Speech recognition and punctuation run entirely on your CPU;
@@ -53,8 +53,8 @@ Copy `ouuutput.conf.example` to `ouuutput.conf` (and optionally `hotwords.exampl
 
 - **Streaming Chinese/English transcription**: live revision in the floating HUD (concurrent with Halo/Orb/Ring animations) and one-shot direct delivery on release, or optional `--stream` incremental typing
 - **Automatic punctuation** (，。？！) and conservative Arabic-digit normalization
-- **Hotwords** for names/jargon (`hotwords.txt`), plus **context biasing** from the text
-  before the caret
+- **Hotwords** for names/jargon (`hotwords.txt`), plus **context biasing** from recently
+  dictated text
 - **Silence-based sentence splitting** (RMS energy timing, not semantic VAD): 5 / 10 / 15 / 30 s
   or off, default **15 s**
 - **Overlay, 4 mutually exclusive modes**: off / fluid sound-wave orb (3 sizes) / pure-white
@@ -64,6 +64,14 @@ Copy `ouuutput.conf.example` to `ouuutput.conf` (and optionally `hotwords.exampl
 - **Single instance**, autostart, per-session logs, and a `release-keys` rescue command that
   re-sends key-up for stuck modifier keys
 - Release-key tail handling so the last word is not swallowed when you let go
+
+## Vocabulary, spacing and privacy
+
+Right-click the tray icon, expand the typography section and choose **个人词库**. Enter the correct words (one per line) and save. The next utterance uses these as local hints, not hard substitutions. To undo, remove the line and save again. Keep `personal-words.txt` private. This does not train the model, inspect historical logs or observe corrections made in other apps.
+
+Leading and trailing spaces are independent. In standard Edit/RichEdit controls a known line start or existing separator suppresses the prefix; other controls honor the switch even if the caret cannot be queried. Successful delivery leaves the clipboard unchanged. Fallback and manual copies contain the transcription, without added outer spaces.
+
+Audio retention is off unless explicitly enabled with `OUUUTPUT_CORPUS=on`. Existing files are left alone. Text logs still contain partials, raw output and finals. Run `run.bat run --no-log` to disable session logs and audio retention; use `--no-ctx-bias` to disable temporary context hints as well.
 
 ## Command line
 
@@ -107,7 +115,7 @@ console residue): [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md).
 ## Privacy
 
 ASR and punctuation run offline. Logs (`logs/`) and `.ctx_hotwords.txt` contain your input
-text and stay local; both are git-ignored, as are `ouuutput.conf`, `hotwords.txt`, and `models/`.
+text and stay local; both are git-ignored, as are `personal-words.txt`, `ouuutput.conf`, `hotwords.txt`, and `models/`.
 No telemetry, no accounts.
 
 ## License

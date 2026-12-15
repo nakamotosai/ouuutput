@@ -18,7 +18,7 @@ use crate::tray::{
     ID_HALO_SPREAD_BASE, ID_HALO_TINT_BASE, ID_HOTKEY_BASE, ID_LEADING_SPACE, ID_MERGE_TERMS,
     ID_ONBOARD, ID_ORB_RESET, ID_ORB_SIZE_BASE, ID_OVERLAY_BASE, ID_PUNCT_SPACE, ID_RELEASE_KEYS,
     ID_RESTART, ID_RING_SENS_BASE, ID_RING_SIZE_BASE, ID_SHOW_CONSOLE, ID_SILENCE_BASE,
-    ID_TRAILING_SPACE, ID_UNDO_LAST, ID_COPY_RECOVERED, INDICATOR_SIZE_NAMES, RING_SENS_NAMES, SILENCE_CHOICES,
+    ID_TRAILING_SPACE, ID_UNDO_LAST, ID_COPY_RECOVERED, ID_PERSONAL_WORDS, INDICATOR_SIZE_NAMES, RING_SENS_NAMES, SILENCE_CHOICES,
     TrayFlags,
 };
 
@@ -801,7 +801,7 @@ fn build_layout(f: &TrayFlags, open: Option<Drawer>, title_ver: &str) -> Layout 
 
     // 5) 排版与断句细节（折叠抽屉）
     let typo_open = open == Some(Drawer::Typography);
-    let typo_h = if typo_open { 218.0 } else { 38.0 };
+    let typo_h = if typo_open { 250.0 } else { 38.0 };
     w.push(Widget {
         rect: RectF { l: inner_l, t: y, r: inner_r, b: y + typo_h },
         kind: WidgetKind::CardBg,
@@ -878,6 +878,11 @@ fn build_layout(f: &TrayFlags, open: Option<Drawer>, title_ver: &str) -> Layout 
                 action: Some(Action::CommandKeepOpen(ID_SILENCE_BASE + i)),
             });
         }
+        w.push(Widget {
+            rect: RectF { l: inner_l + 10.0, t: ty + 29.0, r: inner_r - 10.0, b: ty + 54.0 },
+            kind: WidgetKind::ToolBtn { text: "个人词库 · 添加或修改常用词".into() },
+            action: Some(Action::CommandClose(ID_PERSONAL_WORDS)),
+        });
     }
     y += typo_h + 8.0;
 

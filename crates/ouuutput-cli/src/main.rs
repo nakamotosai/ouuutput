@@ -423,6 +423,8 @@ struct Cfg {
     merge_terms: bool,
     /// 上下文偏置用的临时热词文件（由光标前文生成，每句可能不同；不存在就跳过）
     hotwords_extra: Option<PathBuf>,
+    /// 只有内置 run 侧车会接收个人词库路径，不把内容放进命令行。
+    personal_words: Option<PathBuf>,
     /// 上下文偏置总开关（`ctx_bias`）。
     ctx_bias: bool,
     /// 英文大小写修复(`fix_case`)。
@@ -488,6 +490,13 @@ impl Cfg {
         if let Some(extra) = &self.hotwords_extra {
             v.push("--hotwords-extra".to_string());
             v.push(extra.display().to_string());
+        }
+        if let Some(path) = &self.personal_words {
+            v.push("--personal-words".to_string());
+            v.push(path.display().to_string());
+            if !self.ctx_bias {
+                v.push("--no-ctx-bias".to_string());
+            }
         }
         v.push("--rule1".to_string());
         v.push(self.rule1.to_string());
@@ -649,6 +658,7 @@ fn cfg(a: &Args) -> Result<Cfg> {
         // 仅额外记录焦点诊断，目标核验始终启用。
         focus_guard: a.b("focus_guard", "--focus-guard", "--no-focus-guard", false),
         ctx_bias,
+        personal_words: None,
         // 上下文偏置的临时热词文件：默认放仓库根下 .ctx_hotwords.txt，由 run 主循环写。
         // 关掉偏置时给 None —— 这样 sidecar 连 per-stream 热词都不会去碰。
         hotwords_extra: if ctx_bias {
@@ -1252,7 +1262,7 @@ fn complete_delivery(
     o: &RunOpts,
     hwnd: isize,
     failed: bool,
-    recovered: &mut Option<(Instant, String)>,
+    recovered: &mut Option<(Instant, String, bool)>,
 ) {
     if ui.dry || ui.practice || onboarding::capture_mode() != ObCapture::Off {
         return;
@@ -1272,7 +1282,7 @@ fn complete_delivery(
         && (!d.release || wr.injected().trim() == text.trim());
     // 始终保留 120 秒内存恢复稿供托盘「复制识别稿」随时取回；
     // 正常已上屏时不覆盖用户系统剪贴板，仅在未上屏（切焦/手工打断/投递失败）时自动写入剪贴板兜底。
-    *recovered = Some((Instant::now(), text.clone()));
+    *recovered = Some((Instant::now(), text.clone(), true));
     let copied = if !written && d.can_copy {
         tray::copy_recovered(&text).is_ok()
     } else {
@@ -1318,6 +1328,12 @@ fn notify_writer(o: &RunOpts, text: &str) {
     }
 }
 
+fn needs_prefix(enabled: bool, left: caretctx::LeftContext, previous_gap: bool) -> bool {
+    // PostMessage may still be queued when an endpoint immediately rebinds.
+    // The separator just dispatched to that same input epoch takes precedence.
+    enabled && !previous_gap && left.wants_leading_space()
+}
+
 fn begin_writer(
     wr: &mut inject::StreamWriter,
     o: &RunOpts,
@@ -1325,19 +1341,19 @@ fn begin_writer(
     hwnd: isize,
     epoch: u64,
     practice: bool,
+    previous_gap: bool,
 ) {
     if o.dry || practice {
         return;
     }
     install_injection_mode(policy, hwnd, wr, o);
     let leading = LEADING_SPACE.load(std::sync::atomic::Ordering::Relaxed);
-    if leading {
-        let want_prefix = wr.mode().is_compose()
-            || matches!(caretctx::left_context(), caretctx::LeftContext::HasText);
-        wr.set_prefix(if want_prefix { " " } else { "" });
+    let left = if leading && !previous_gap && !wr.mode().is_compose() {
+        caretctx::left_context_for(hwnd)
     } else {
-        wr.set_prefix("");
-    }
+        caretctx::LeftContext::Unknown
+    };
+    wr.set_prefix(if needs_prefix(leading, left, previous_gap) { " " } else { "" });
     wr.set_trailing_space(TRAILING_SPACE.load(std::sync::atomic::Ordering::Relaxed));
     if let Err(e) = wr.bind(hwnd, epoch) {
         eprintln!("[inject] 绑定目标窗口失败，退回预览/剪贴板：{e}");
@@ -1767,6 +1783,7 @@ fn open_with_shell(path: &Path) {
 /// 为什么用**一次性原子位**而不是配置项:它不落盘、只生效一次;
 /// 塞进配置会变成"永久开关",而且托盘那条 `apply_toggle` 跑在**主线程**,
 /// 记账与写入器都在 worker —— 跨线程只能靠这种一次性信号。
+static WORDS_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static COPY_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static UNDO_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -2244,7 +2261,7 @@ fn worker(
     let mut turn = ouuutput_core::asr::Turn::default();
     let mut press_epoch = 0u64;
     let mut policy = String::new();
-    let mut recovered: Option<(Instant, String)> = None;
+    let mut recovered: Option<(Instant, String, bool)> = None;
     let mut last_sent: Option<(Instant, isize, inject::KeyMode, usize, u64)> = None;
     // 收尾硬上限(用户第一诉求):**松手就是说完**,最多再等模型 `final_wait_ms`,
     // 到点就用"当前最好的一版"定稿,不许无限等。
@@ -2317,6 +2334,8 @@ fn worker(
     // 焦点守卫(体检报告 §4.3):按下那一刻的前台窗口,整句以它为准。
     // `focus_lost` = 中途复核发现不一致 → 本句不再注入。
     let mut guard_hwnd: isize = 0;
+    // No text cache. Only a known trailing separator for the same target + physical input epoch.
+    let mut last_gap: Option<(isize, u64)> = None;
     let mut practice_utterance = false;
     // 【诊断】`OUUUTPUT_DIAG_UNDO_AFTER_MS=800`:每句定稿后自动点一次"收回上一句"。
     // 私有桌面上没有托盘可点,回归靠它驱动。
@@ -2370,7 +2389,7 @@ fn worker(
             focus_lost = true;
             if !o.dry && !practice_utterance {
                 if let Some((best, _)) = last_partial.take().filter(|_| delivery.can_copy) {
-                    recovered = Some((Instant::now(), delivery.preview(&best)));
+                    recovered = Some((Instant::now(), delivery.preview(&best), false));
                 }
             }
             wr.abandon();
@@ -2398,7 +2417,7 @@ fn worker(
         // 空闲时每秒白醒 125~250 次(体检报告 §5.2)。
         if recovered
             .as_ref()
-            .is_some_and(|(at, _)| at.elapsed() >= Duration::from_secs(120))
+            .is_some_and(|(at, ..)| at.elapsed() >= Duration::from_secs(120))
         {
             recovered = None;
         }
@@ -2407,11 +2426,22 @@ fn worker(
             .is_some_and(|(at, ..)| at.elapsed() >= Duration::from_secs(120))
         {
             last_sent = None;
+            last_gap = None;
+        }
+        if WORDS_REQUEST.swap(false, std::sync::atomic::Ordering::SeqCst) && !o.dry {
+            if stage == Stage::Idle && onboarding::capture_mode() == ObCapture::Off {
+                let recent = recovered.as_ref()
+                    .filter(|(_, _, complete)| *complete)
+                    .map(|(_, s, _)| s.chars().take(160).collect());
+                ouuutput_core::vocabulary::open(find_root().join(ouuutput_core::vocabulary::FILE), recent);
+            } else {
+                notify_writer(&o, "请在识别结束后再打开个人词库");
+            }
         }
         if COPY_REQUEST.swap(false, std::sync::atomic::Ordering::SeqCst) && !o.dry {
             let status = match recovered.as_ref() {
                 _ if stage != Stage::Idle => "识别尚未结束，请稍后再试",
-                Some((_, s)) if tray::copy_recovered(s).is_ok() => "已复制最近一段识别稿",
+                Some((_, s, _)) if tray::copy_recovered(s).is_ok() => "已复制最近一段识别稿",
                 Some(_) => "暂时无法复制，请重试",
                 None => "没有可复制的识别稿（只在内存保留两分钟）",
             };
@@ -2428,6 +2458,7 @@ fn worker(
                             && hotkey::key_epoch() == key_ep
                             && inject::undo_chars(mode, chars, hwnd).is_ok() =>
                     {
+                        last_gap = None;
                         "已撤回上一句"
                     }
                     _ => "当前焦点已变化或已有手工输入，未撤回；请在编辑器中手动撤回",
@@ -2465,6 +2496,15 @@ fn worker(
                     match o.cfg.spawn() {
                         Ok(s) => {
                             side = s;
+                            // 重启只能读到启动参数，重放托盘里最新的运行时选择。
+                            if o.cfg.personal_words.is_some() {
+                                use std::sync::atomic::Ordering::Relaxed;
+                                let mode = if PUNCT_SPACE.load(Relaxed) { "space" } else { "keep" };
+                                let _ = side.send_set("punct_mode", mode.into());
+                                let _ = side.send_set("fix_case", FIX_CASE.load(Relaxed).into());
+                                let _ = side.send_set("merge_terms", MERGE_TERMS.load(Relaxed).into());
+                                let _ = side.send_set("silence_sec", SILENCE_SEC.load(Relaxed).into());
+                            }
                             side_dead = false;
                             side_fails = 0;
                             let line = format!("[ouuutput] ASR sidecar 已重启: {}", side.model);
@@ -2551,11 +2591,13 @@ fn worker(
                             &mut delivery,
                         );
                         complete_delivery(&mut delivery,&wr,&old_ui,&o,guard_hwnd,wr.stopped(),&mut recovered);
+                        last_gap = (!wr.stopped() && wr.injected().ends_with(char::is_whitespace))
+                            .then_some((guard_hwnd, press_epoch));
                         if !o.dry && !practice_utterance {
                             let (text, raw, done) = result.unwrap_or_default();
                             if !text.is_empty() {
                                 if !done && delivery.can_copy {
-                                    recovered = Some((Instant::now(), text.clone()));
+                                    recovered = Some((Instant::now(), text.clone(), false));
                                 }
                                 if done {
                                     history.push(if raw.is_empty() { &text } else { &raw });
@@ -2599,8 +2641,10 @@ fn worker(
                             guard_hwnd,
                             press_epoch,
                             practice_utterance,
+                            last_gap.take() == Some((guard_hwnd, press_epoch)),
                         );
                     }
+                    let mut ctx_ready = false;
                     if !o.dry && !practice_utterance {
                         let ctx_on = CTX_BIAS.load(std::sync::atomic::Ordering::Relaxed);
                         if let Some(p) = &o.ctx_hotwords {
@@ -2609,7 +2653,10 @@ fn worker(
                                 let n = terms.len();
                                 if let Err(e) = context::write_hotwords(p, &terms) {
                                     eprintln!("[ouuutput] 上下文偏置写入失败（不影响识别）: {e}");
-                                } else if n > 0
+                                } else {
+                                    ctx_ready = true;
+                                }
+                                if ctx_ready && n > 0
                                     && VERBOSE_CTX.load(std::sync::atomic::Ordering::Relaxed)
                                 {
                                     println!(
@@ -2617,14 +2664,16 @@ fn worker(
                                         history.len()
                                     );
                                 }
-                            } else {
-                                // 关掉偏置时把文件清空，免得 sidecar 还在用上一轮的旧词
-                                let _ = context::write_hotwords(p, &[]);
                             }
                         }
                     }
+                    if o.cfg.personal_words.is_some() {
+                        // 写入失败或练习模式下，本句不要沿用上一次的偏置。
+                        let _ = side.send_set("ctx_bias", ctx_ready.into());
+                    }
                     let can_copy = !o.dry && !practice_utterance && side.sequenced;
-                    delivery = Delivery::start(wr.final_only() && !o.dry && !practice_utterance,can_copy);
+                    delivery = Delivery::start(wr.final_only() && !o.dry && !practice_utterance,can_copy)
+                        .with_space_mode(PUNCT_SPACE.load(std::sync::atomic::Ordering::Relaxed));
                     turn = match side.begin_turn(utterances as u64 + 1) {
                         Ok(turn) => turn,
                         Err(e) => {
@@ -3049,7 +3098,7 @@ fn worker(
                 ov_hide(&o.overlay);
                 if !o.dry && !practice_utterance {
                     if let Some((text, raw)) = last_partial.take().filter(|_| delivery.can_copy) {
-                        recovered = Some((Instant::now(), delivery.preview(&text)));
+                        recovered = Some((Instant::now(), delivery.preview(&text), false));
                         let _ = corpus
                             .finish(serde_json::json!({"text":text,"raw":raw,"reason":"error"}));
                     }
@@ -3063,6 +3112,8 @@ fn worker(
                     && (nonempty_final || !wr.injected().is_empty())
                 {
                     let chars = wr.injected().chars().count();
+                    last_gap = wr.injected().ends_with(char::is_whitespace)
+                        .then_some((guard_hwnd, press_epoch));
                     if chars > 0 && !wr.mode().is_compose() && guard_hwnd != 0 {
                         last_sent = Some((
                             Instant::now(),
@@ -3087,6 +3138,7 @@ fn worker(
                             guard_hwnd,
                             press_epoch,
                             practice_utterance,
+                            last_gap.take() == Some((guard_hwnd, press_epoch)),
                         );
                     }
                     cap_fired = false;
@@ -3130,7 +3182,7 @@ fn worker(
                 practice: practice_utterance,
             };
             if !o.dry && !practice_utterance && delivery.can_copy {
-                recovered = Some((Instant::now(), text.clone()));
+                recovered = Some((Instant::now(), text.clone(), false));
             }
             handle_msg(
                 Msg::Final {
@@ -3629,7 +3681,22 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
         }
     }
 
-    let c = cfg(a)?;
+    let mut c = cfg(a)?;
+    if c.script == root.join("tools").join("asr_sidecar.py")
+        && !a.b("dry_run", "--dry-run", "--no-dry-run", false)
+    {
+        let path = root.join(ouuutput_core::vocabulary::FILE);
+        let tray = a.b("tray", "--tray", "--no-tray", true);
+        if tray || path.is_file() {
+            c.personal_words = Some(path);
+        }
+        // 启动时上下文关闭也要能在托盘中热开启。关着时不读旧文件。
+        if tray && c.hotwords_extra.is_none() {
+            c.hotwords_extra = Some(a.s("ctx_hotwords", "--ctx-hotwords")
+                .map(|p| resolve_path(&root, &p))
+                .unwrap_or_else(|| root.join(".ctx_hotwords.txt")));
+        }
+    }
     // 之后托盘菜单改一次就更新一次，worker 每句读它 → 改了立刻生效。
     let verbose_ctx_init = a.b("verbose_ctx", "--verbose-ctx", "--quiet-ctx", false);
     // 前置空格:默认开(用户明确要「光标前有字就插空格」)
@@ -3903,11 +3970,7 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
         overlay,
         tail,
         feed_release,
-        ctx_hotwords: if a.b("ctx_bias", "--ctx-bias", "--no-ctx-bias", true) {
-            c.hotwords_extra.clone()
-        } else {
-            None
-        },
+        ctx_hotwords: c.hotwords_extra.clone(),
         ime_wmchar: c.ime_wmchar.clone(),
         feed_restart: a.b("feed_restart", "--feed-restart", "--no-feed-restart", false),
         dry: a.b("dry_run", "--dry-run", "--no-dry-run", false),
@@ -4009,6 +4072,7 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
     let (md_tg, pd_tg, py_tg) = (md_ov.clone(), pd_ov.clone(), py_ov.clone());
     let side_tx = side_ctl_tx;
     // 返回值里的 `human` 是归自己所有的 String（避免泄漏动态串）。
+    let settings_tray = tray.clone();
     let apply_toggle = move |t: tray::TrayToggle| {
         use std::sync::atomic::Ordering as O;
         let (key, val, human): (&'static str, &'static str, String) = match t {
@@ -4141,6 +4205,10 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
                 TRAILING_SPACE.store(v, O::Relaxed);
                 ("trailing_space", if v { "true" } else { "false" },
                  if v { "后面自动加空格:开(只补一个)" } else { "后面自动加空格:关" }.to_string())
+            }
+            tray::TrayToggle::PersonalWords => {
+                WORDS_REQUEST.store(true, std::sync::atomic::Ordering::SeqCst);
+                return;
             }
             tray::TrayToggle::CopyRecovered => {
                 COPY_REQUEST.store(true,std::sync::atomic::Ordering::SeqCst);
@@ -4450,8 +4518,10 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
         // 落盘：失败不致命（本次仍生效，只是下次启动回到文件里的值）
         if let Err(e) = config::save_key(&conf_path, key, val) {
             eprintln!("[ouuutput] 开关写回 ouuutput.conf 失败（本次仍生效）: {e}");
-        }
-        if !human.is_empty() {
+            if let Some(t) = settings_tray.as_ref() {
+                t.balloon("设置未保存", "本次已生效，但配置文件不可写或不是 UTF-8。请检查后重试。");
+            }
+        } else if !human.is_empty() {
             println!("[ouuutput] 托盘开关 → {human}（已写入 ouuutput.conf）");
         }
         // 通知 sidecar 立刻改用新策略
@@ -5090,6 +5160,37 @@ mod revision_tests {
             assert_eq!(w.injected(), "再见");
             assert_eq!((w.typed_chars, w.backspaces), (2, 0));
             assert!(w.stopped());
+        }
+    }
+
+    #[test]
+    fn spacing_switches_apply_to_the_exact_release_and_streamed_text() {
+        use caretctx::LeftContext::*;
+        assert!(!needs_prefix(true, AtStart, false));
+        assert!(!needs_prefix(true, Unknown, true));
+        assert!(!needs_prefix(true, HasText, true));
+        for stream in [false, true] {
+            for left in [Unknown, HasText] {
+                for (front, back, expected) in [
+                    (false, false, "你好"),
+                    (true, false, " 你好"),
+                    (false, true, "你好 "),
+                    (true, true, " 你好 "),
+                ] {
+                    let mut w = inject::StreamWriter::new(8, stream);
+                    w.set_mode(inject::KeyMode::WmChar(0));
+                    w.set_prefix(if needs_prefix(front, left, false) { " " } else { "" });
+                    w.set_trailing_space(back);
+                    message(&mut w, &ui(false), "你号", "partial");
+                    if stream {
+                        assert_eq!(w.injected(), if front { " 你号" } else { "你号" });
+                    } else {
+                        assert!(w.injected().is_empty());
+                    }
+                    message(&mut w, &ui(false), "你好", "finish");
+                    assert_eq!(w.injected(), expected);
+                }
+            }
         }
     }
 

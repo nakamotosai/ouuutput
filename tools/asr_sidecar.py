@@ -36,6 +36,7 @@ import itn as itn_mod
 import polish as polish_mod
 import repair as repair_mod
 import textfix as textfix_mod
+import xasr_vocab
 
 RATE = 16000
 
@@ -144,6 +145,23 @@ def content_key(t):
     return "".join(out).casefold()
 
 
+def _preserves_source(source, candidate):
+    """Allow the model to insert punctuation, not remove or move meaningful
+    source symbols. A letters-only fingerprint treats 3.14 and 31.4 alike.
+    Ignore layout spaces since the punctuation model usually adds them.
+    """
+    original = iter(ch for ch in source.casefold() if not ch.isspace())
+    expected = next(original, None)
+    for ch in candidate.casefold():
+        if ch.isspace():
+            continue
+        if ch == expected:
+            expected = next(original, None)
+        elif ch not in _TAIL_PUNCT:
+            return False
+    return expected is None
+
+
 def punctuate_guarded(punct, t):
     """跑标点模型,但**验一遍正文有没有缺**。返回 (文本, 是否吃掉了正文)。
 
@@ -161,7 +179,7 @@ def punctuate_guarded(punct, t):
     except Exception as e:
         note(f"[sidecar] 标点模型报错,本句退回未加标点的文本: {e}")
         return t, False
-    if out and content_key(out) == content_key(t):
+    if out and content_key(out) == content_key(t) and _preserves_source(t, out):
         return out, False
     return t, True
 
@@ -252,15 +270,49 @@ def render_text(t, punct=None, use_itn=True, punct_mode="keep",
             note("[sidecar] 标点模型丢了正文,本句退回未加标点的文本")
         elif not final:
             t = drop_unsettled_tail_punctuation(t, before_punct)
-    t = polish_mod.polish(t)
+    t = polish_mod.polish(t, space_mode=punct_mode == "space")
     # 排版整形放最后:标点已经落定,才轮到「标点转空格」和「英文拆字合并」。
     # 反过来做的话,标点模型会看到被抹掉标点的句子,断句会变差。
     if merge_terms or punct_mode != "keep" or fix_case:
-        t = textfix_mod.normalize(t, punct_mode, fix_case=fix_case)
+        t = textfix_mod.normalize(t, punct_mode, fix_case=fix_case, merge_terms=merge_terms)
     # 句尾空白一律砍掉:开「标点转空格」时句末的「。」会变成空格(定稿也留着),
     # 上屏就变成「12345 」—— 用户要「读验证码直接贴」,尾巴上多一个空格就贴不进去。
     # 流式阶段也一样:句尾那个空格下一帧还要重算,本来就不该显示。
     return t.rstrip()
+
+
+def stream_hints(personal_path, context_path, context_enabled):
+    """One hotword per native recognizer line. A literal space is *inside*
+    a phrase; the v1.13.4 transducer replaces "/" by a line break.
+    Never reinterpret command-like characters in a word as score syntax.
+    """
+    result = {}
+    for path, limit in [(personal_path, 64), (context_path if context_enabled else None, 24)]:
+        if not path:
+            continue
+        try:
+            with open(path, encoding="utf-8-sig") as f:
+                content = f.read(16385)
+        except FileNotFoundError:
+            continue
+        except (OSError, UnicodeError):
+            note("[sidecar] 无法读取本地词表，忽略本次偏置")
+            continue
+        if len(content) > 16384:
+            continue
+        count = 0
+        for line in content.splitlines():
+            word = line.strip()
+            if not word or word.startswith("#") or len(word) > 32:
+                continue
+            if not all("\u4e00" <= c <= "\u9fff" or c == " "
+                       or (c.isascii() and c.isalnum()) for c in word):
+                continue
+            result[" ".join(word.upper().split())] = None
+            count += 1
+            if count >= limit:
+                break
+    return "/".join(result) or None
 
 
 def main():
@@ -268,6 +320,8 @@ def main():
     ap.add_argument("--model-dir", required=True)
     ap.add_argument("--punct-dir", default=None, help="CT-Transformer 标点模型目录")
     ap.add_argument("--hotwords", default=None, help="热词文件（一行一个词）")
+    ap.add_argument("--personal-words", default=None, help="本地确认的个人词库，每句重读")
+    ap.add_argument("--no-ctx-bias", action="store_true", help="启动时关闭历史上下文，仅用主动登记的词")
     # 默认 2。**实测增加线程反而更慢**（本机 24 逻辑核）：
     #   1 线程 8.6ms/帧，2 线程 7.5ms，4 线程 10.5ms，12 线程 13.7ms。
     # 这个小模型的线程调度开销大于并行收益，2 是最优区间。
@@ -313,40 +367,39 @@ def main():
             a.beam = True    # 热词只在 modified_beam_search 下生效；空表就别白白慢下来
 
     # ---- ASR -----------------------------------------------------------
-    # 热词要能被 sherpa-onnx 编码成 token，必须配对正确的 `modeling_unit` / `bpe_vocab`：
-    #   · 有 `bpe.vocab` 的模型 → modeling_unit=bpe + bpe_vocab=<那个文件>
-    #   · 只有 `bpe.model`（没有 .vocab）的模型 → 仍然走 bpe，但 bpe_vocab 要给 **tokens.txt**
-    #     ← 这是本仓库默认模型（x-asr-160ms）的情况。2026-10-17 实测：
-    #       不给 bpe_vocab（原来的行为）会退回 cjkchar，然后 sherpa 报
-    #       `Cannot find ID for token …` 并 **skipping** —— 热词**静默失效**，不报错、不抛异常。
-    #       也就是说在修好这一处之前，`hotwords.txt` 对这个默认模型一直是**没生效的**。
-    #   · cjkchar 只适合「tokens.txt 里就是单个汉字」的老式中文模型。
-    #
-    # 抽成函数是因为**二遍模型是另一个目录**(见 --twopass):词表和 bpe 是跟着模型目录走的,
-    # 拿主模型的 tokens 去喂二遍模型 = 同一类静默失效。
-    def hotword_cfg_for(md):
-        toks = os.path.join(md, "tokens.txt")
-        bv = os.path.join(md, "bpe.vocab")
-        if os.path.exists(bv):
-            return "bpe", bv
-        if os.path.exists(os.path.join(md, "bpe.model")) and os.path.exists(toks):
-            return "bpe", toks
-        return "cjkchar", ""
-
-    hw_unit, hw_vocab = hotword_cfg_for(a.model_dir)
-
+    # X-ASR 的中文 token 每个字都有词首标记；常规英文仍按单词分词。
+    # 旧代码把 token ID 当成 BPE 的分词分数，识别器不报错却给热词打零分。
     hw = a.hotwords if (a.hotwords and n_hot) else ""
     # 上下文偏置会**按句**给 per-stream 热词，所以只要可能在运行时用热词
     # （静态热词表非空 · 或前端配了偏置文件 · 或 --beam），识别器就必须**建在
     # modified_beam_search + 正确的 BPE 分词配置上**。
     # 否则 per-stream 热词会撞上不是 BPE 的识别器 → sherpa `Cannot find ID for token` → 静默跳过。
-    want_hotwords = bool(hw) or bool(a.hotwords_extra) or bool(a.beam)
+    want_hotwords = bool(hw or a.hotwords_extra or a.personal_words or a.beam)
+
+    marked = bool(want_hotwords and xasr_vocab.marked_han(a.model_dir))
+    # Plain one-phrase-per-line X-ASR lists use the same in-memory encoder
+    # as dynamic hints. Leave advanced files with custom syntax to sherpa.
+    static_hints = None
+    if marked and hw:
+        with open(hw, encoding="utf-8-sig") as f:
+            words = [line.strip() for line in f if line.strip() and not line.lstrip().startswith("#")]
+        if all(all(ch.isalnum() or ch == " " for ch in w) for w in words):
+            static_hints = "/".join(dict.fromkeys(word.upper() for word in words))
+            hw = ""
 
     def build(hw_file, method, md=None):
-        """按某个模型目录建识别器。md 省略 = 主模型;二遍重打会传二遍目录。"""
         md = md or a.model_dir
-        unit, vocab = (hw_unit, hw_vocab) if md == a.model_dir else hotword_cfg_for(md)
+        if not want_hotwords:
+            return build_native(hw_file, method, md, "", "")
+        with xasr_vocab.vocab_for(md) as (unit, vocab):
+            return build_native(hw_file, method, md, unit, vocab)
+
+    def build_native(hw_file, method, md, unit, vocab):
+        """按某个模型目录建识别器。md 省略 = 主模型;二遍重打会传二遍目录。"""
         extra = {}
+        if marked:
+            # A larger boost can turn genuine near-homophones into the hint.
+            extra["hotwords_score"] = xasr_vocab.HINT_SCORE
         if want_hotwords:
             # 即使这次没有静态热词文件，也把 BPE 分词配置带上 —— per-stream 热词要用它。
             extra["modeling_unit"] = unit
@@ -354,7 +407,7 @@ def main():
                 extra["bpe_vocab"] = vocab
         if hw_file:
             extra["hotwords_file"] = hw_file
-            extra["hotwords_score"] = 1.5
+            extra.setdefault("hotwords_score", 1.5)
         return sherpa_onnx.OnlineRecognizer.from_transducer(
             tokens=os.path.join(md, "tokens.txt"),
             encoder=pick(md, "encoder"),
@@ -377,7 +430,7 @@ def main():
             **extra,
         )
 
-    method = "modified_beam_search" if (a.beam or hw or a.hotwords_extra) else "greedy_search"
+    method = "modified_beam_search" if want_hotwords else "greedy_search"
     try:
         rec = build(hw, method)
     except Exception as e:
@@ -389,7 +442,7 @@ def main():
         note(f"[sidecar] 热词加载失败,本次不带热词继续: {e}")
         hw = ""
         n_hot = 0
-        method = "modified_beam_search" if a.beam else "greedy_search"
+        method = "modified_beam_search" if want_hotwords else "greedy_search"
         rec = build("", method)
 
     # ---- 标点 ----------------------------------------------------------
@@ -420,12 +473,14 @@ def main():
     # (2026-10-31 实测:进程退出码 255)。整段喂给流式识别器 + input_finished,
     # 走的 chunk 序列与流式完全一致,只是不再边收边出。
     tp = None
+    tp_marked = False
     if a.twopass:
         if not os.path.isdir(a.twopass_model_dir):
             # 目录不对也**不退出**(退出 = 整个语音输入没了):安静地退回单遍。
             note(f"[sidecar] 二遍模型目录不存在,--twopass 本次失效: {a.twopass_model_dir}")
         else:
             try:
+                tp_marked = want_hotwords and xasr_vocab.marked_han(a.twopass_model_dir)
                 tp = build(hw, method, md=a.twopass_model_dir)
             except (Exception, SystemExit) as e:
                 # 二遍只是「更准」的加分项:加载不了就一路退化回流式结果,绝不因此不出字。
@@ -463,7 +518,7 @@ def main():
         x = np.concatenate(pcm["buf"]) if len(pcm["buf"]) > 1 else pcm["buf"][0]
         t0 = time.perf_counter()
         try:
-            s = tp.create_stream()
+            s = create_with_hints(tp, tp_marked, current_hints)
             s.accept_waveform(RATE, x)
             s.input_finished()
             # 整段喂完再解:这里不用限流式那个 4 帧上限 —— 本来就在等结果,
@@ -483,7 +538,7 @@ def main():
     # 运行中可改的策略（托盘开关会推过来）。用可变容器而非裸变量，
     # 这样内层函数能直接改，不必到处 nonlocal。
     live = {"punct_mode": a.punct_mode, "merge_terms": not a.no_merge_terms,
-            "ctx_bias": True, "fix_case": not a.no_fix_case,
+            "ctx_bias": not a.no_ctx_bias, "fix_case": not a.no_fix_case,
             # 静音多少秒算一句说完（托盘可改，立刻生效）。0 = 不断句，只认松手。
             "silence_sec": float(a.rule2)}
 
@@ -523,48 +578,30 @@ def main():
         "errors": _err["count"],
     })
 
-    # ---- 上下文偏置 -----------------------------------------------------
-    # 前端（ouuutput 主循环）会把「光标前最近的词」写进这个文件；每句开始时读一次，
-    # 作为**该句专属**的热词喂给识别器（sherpa-onnx 的 create_stream 支持 per-stream 热词）。
-    # 为什么用热词而不是改解码器：热词能在线生效、不需要重启 sidecar，也天然是"偏置"而不是"硬替换"。
-    # ⚠️ 这是**本地**偏置（喂热词），不是把历史文本编码上传的云端偏置。
-    def read_ctx_hotwords():
-        # 托盘里关掉上下文偏置后，这一句就不再喂热词（文件可能还在，但不再读）
-        if not live.get("ctx_bias", True):
-            return None
-        if not a.hotwords_extra:
-            return None
-        try:
-            if not os.path.exists(a.hotwords_extra):
-                return None
-            with open(a.hotwords_extra, encoding="utf-8") as f:
-                words = [ln.strip() for ln in f
-                         if ln.strip() and not ln.lstrip().startswith("#")]
-            if not words:
-                return None
-            # sherpa-onnx 的 per-stream 热词就是空格分隔的一行
-            return " ".join(words)
-        except Exception as e:
-            note(f"[sidecar] 上下文热词读取失败(不影响识别): {e}")
-            return None
-
+    # 主动保存的个人词与上下文记忆分开控制；上下文关闭时不读临时词文件。
     # 关键：流要**惰性**创建（在收到这一句的第一帧音频时才建），不能在上句 finish 后就建。
     # 因为 Rust 侧是在「按下热键开始新一句」那一刻才写偏置文件的；如果 sidecar 在上句
     # finish 时就建流，读到的还是上一轮的旧文件 —— 偏置会整整晚一句生效（静默失效）。
     _stream = [None]
-    _ctx_loaded = [0]
+    current_hints = None
 
-    def new_stream():
-        """立刻建一条流（读当前偏置文件）。"""
-        hw_str = read_ctx_hotwords()
+    def create_with_hints(model, marked_han, hints):
+        hw_str = xasr_vocab.encode(hints) if marked_han else hints
         if hw_str:
             try:
-                s = rec.create_stream(hotwords=hw_str)
-                note(f"[sidecar] 上下文偏置: 送入 {len(hw_str.split())} 个词")
-                return s
-            except Exception as e:
-                note(f"[sidecar] 上下文热词注入失败(退回普通流): {e}")
-        return rec.create_stream()
+                return model.create_stream(hotwords=hw_str)
+            except Exception:
+                note("[sidecar] 热词注入失败，退回普通流")
+        return model.create_stream()
+
+    def new_stream():
+        """Read the current terms before the first frame, never at app exit."""
+        nonlocal current_hints
+        live_hints = stream_hints(a.personal_words, a.hotwords_extra, live["ctx_bias"])
+        current_hints = "/".join(filter(None, (static_hints, live_hints))) or None
+        if current_hints:
+            current_hints = "/".join(dict.fromkeys(current_hints.split("/")))
+        return create_with_hints(rec, marked, current_hints)
 
     def ensure_stream():
         """惰性：本句还没有流就现在建（这时偏置文件已是最新）。"""

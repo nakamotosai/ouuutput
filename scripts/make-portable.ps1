@@ -12,9 +12,8 @@
 #   powershell -ExecutionPolicy Bypass -File scripts\make-portable.ps1
 #   powershell -ExecutionPolicy Bypass -File scripts\make-portable.ps1 -Overwrite
 #
-# The package is gated on `cargo test --release -p ouuutput-core` (the same command CI
-# runs, see CONTRIBUTING.md 3.1). `cargo build` never compiles test targets, so without
-# that gate a release can be tagged while its unit tests do not even compile.
+# Gate on core + delivery tests, build the requested workspace, and use
+# that build's own artifact. A stale target from another toolchain is not a release.
 #
 # Version always derives from Cargo.toml; never hardcode it here to avoid drift.
 # Keep this file pure ASCII (see build.bat header for the reason).
@@ -48,33 +47,35 @@ if ((Test-Path $CargoBin) -and ($env:PATH -notlike "*$CargoBin*")) { $env:PATH =
 # Gate the package on the unit tests. Run it HERE, before the layout block below
 # deletes or rewrites anything under dist\, so a failing gate leaves the previous
 # package (folder and zip) untouched.
-Write-Host "[pack] cargo test --release -p ouuutput-core"
-& cargo test --release -p ouuutput-core
-if ($LASTEXITCODE -ne 0) { throw "cargo test --release -p ouuutput-core failed - refusing to package" }
+Write-Host "[pack] testing core and delivery"
+& cargo test --locked --release -p ouuutput-core -p ouuutput-cli
+if ($LASTEXITCODE -ne 0) { throw "cargo test failed - refusing to package" }
+
+Write-Host "[pack] building workspace"
+$build = & cargo build --locked --release --workspace --message-format=json-render-diagnostics
+if ($LASTEXITCODE -ne 0) { throw "cargo build failed - refusing to package" }
+$bins = @($build | ForEach-Object { ConvertFrom-Json -InputObject $_ } |
+    Where-Object { $_.reason -eq "compiler-artifact" -and $_.target.name -eq "ouuutput" -and $_.executable } |
+    ForEach-Object { $_.executable })
+if ($bins.Count -ne 1 -or -not (Test-Path -LiteralPath $bins[0] -PathType Leaf)) {
+    throw "Expected exactly one ouuutput executable from cargo"
+}
+$Exe = $bins[0]
 
 # ---------------------------------------------------------------- layout -----
 $Dist = Join-Path $Root "dist\ouuutput-$Version-win64"
 $Zip  = Join-Path $Root "dist\ouuutput-$Version-win64.zip"
-if (Test-Path $Dist) {
-    if (-not $Overwrite) { throw "Dist exists: $Dist (pass -Overwrite)" }
-    Remove-Item -Recurse -Force $Dist
+if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$') { throw "Unsafe version" }
+if (-not $Overwrite -and ((Test-Path $Dist) -or (Test-Path $Zip))) {
+    throw "Dist or zip exists (pass -Overwrite)"
+}
+if (Test-Path -LiteralPath $Dist) {
+    if ((Get-Item -LiteralPath $Dist).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Unexpected link" }
+    Remove-Item -LiteralPath $Dist -Recurse -Force
 }
 New-Item -ItemType Directory -Force $Dist | Out-Null
 
 # ---------------------------------------------------------------- exe --------
-# Reuse an existing build; build fresh if none. Accepts both MSVC and GNU layouts.
-$Exe = $null
-foreach ($c in @("target\release\ouuutput.exe", "target\x86_64-pc-windows-gnu\release\ouuutput.exe")) {
-    $p = Join-Path $Root $c
-    if (Test-Path $p) { $Exe = $p; break }
-}
-if (-not $Exe) {
-    Write-Host "[pack] no existing build found, running cargo build --release"
-    & cargo build --release --workspace
-    if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
-    $Exe = Join-Path $Root "target\release\ouuutput.exe"
-    if (-not (Test-Path $Exe)) { $Exe = Join-Path $Root "target\x86_64-pc-windows-gnu\release\ouuutput.exe" }
-}
 Write-Host "[pack] binary = $Exe"
 Copy-Item $Exe (Join-Path $Dist "ouuutput.exe")
 
@@ -89,7 +90,7 @@ foreach ($f in @("LICENSE", "THIRD_PARTY_NOTICES.md", "ouuutput.conf.example")) 
 # Only the modules the sidecar imports plus the caret-context probe.
 $Tools = Join-Path $Dist "tools"
 New-Item -ItemType Directory -Force $Tools | Out-Null
-foreach ($f in @("asr_sidecar.py", "itn.py", "polish.py", "repair.py", "textfix.py", "ctx_probe.py")) {
+foreach ($f in @("asr_sidecar.py", "itn.py", "polish.py", "repair.py", "textfix.py", "xasr_vocab.py", "ctx_probe.py")) {
     $src = Join-Path $Root "tools\$f"
     if (Test-Path $src) { Copy-Item $src $Tools }
     else { Write-Warning "missing tools\$f" }
@@ -108,9 +109,13 @@ function Copy-Model([string]$Name) {
     New-Item -ItemType Directory -Force $dst | Out-Null
     Get-ChildItem $src -File | ForEach-Object {
         $keep = ($_.Extension -eq ".onnx") -or
-                ($_.Name -like "tokens.*") -or
-                ($_.Name -in @("config.yaml", "bpe.model"))
+                ($_.Name -in @("tokens.txt", "tokens.json", "config.yaml", "bpe.model", "bpe.vocab"))
         if ($keep) { Copy-Item $_.FullName $dst -Force }
+    }
+    foreach ($tokenFile in @("tokens.txt", "tokens.json")) {
+        if ((Test-Path (Join-Path $src $tokenFile)) -and -not (Test-Path (Join-Path $dst $tokenFile))) {
+            throw "Incomplete model: missing $tokenFile in $Name"
+        }
     }
     Get-ChildItem $dst -File | ForEach-Object {
         Write-Host ("[pack]   {0,-14} {1,8:N1} MB" -f $Name, "")
@@ -149,9 +154,11 @@ Write-Host "[pack] wrote $LibTag._pth -> $Site"
 
 # A wheel is a zip: unpack it into site-packages; no pip install needed.
 Add-Type -AssemblyName System.IO.Compression.FileSystem
+$unpackRoot = Join-Path $Root (".runtime-src\_unzip-" + [Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $unpackRoot | Out-Null
+try {
 foreach ($w in (Get-ChildItem $Wh -Filter "*.whl" | Sort-Object Name)) {
-    $tmp = Join-Path $Root ".runtime-src\_unzip"
-    if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
+    $tmp = Join-Path $unpackRoot $w.BaseName
     [System.IO.Compression.ZipFile]::ExtractToDirectory($w.FullName, $tmp)
     # Flatten wheel contents; .data dirs only carry packaging metadata we skip.
     Get-ChildItem $tmp | ForEach-Object {
@@ -162,7 +169,24 @@ foreach ($w in (Get-ChildItem $Wh -Filter "*.whl" | Sort-Object Name)) {
     }
     Write-Host ("[pack] wheel -> site-packages: {0}" -f $w.Name)
 }
-Remove-Item -Recurse -Force (Join-Path $Root ".runtime-src\_unzip") -ErrorAction SilentlyContinue
+} finally {
+    Remove-Item -LiteralPath $unpackRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+foreach ($a in $AsrModels) {
+    & (Join-Path $Rt "python.exe") -B (Join-Path $Tools "xasr_vocab.py") (Join-Path $Models $a)
+    if ($LASTEXITCODE -ne 0) { throw "BPE vocabulary export failed - refusing to package" }
+}
+
+Write-Host "[pack] checking the text contract with the bundled runtime"
+& (Join-Path $Rt "python.exe") -B (Join-Path $Root "tools\test_text_contract.py")
+if ($LASTEXITCODE -ne 0) { throw "text contract failed - refusing to package" }
+
+$fixture = Join-Path $Root "models\sherpa-onnx-x-asr-160ms-streaming-zipformer-transducer-zh-en-int8-2026-06-05\test_wavs\2.wav"
+if ((Test-Path $fixture) -and ($AsrModels -like "*x-asr-160ms*2026-06-05")) {
+    & (Join-Path $Rt "python.exe") -X utf8 -B (Join-Path $Root "tools\test_xasr_hints.py") --package $Dist
+    if ($LASTEXITCODE -ne 0) { throw "native hotword scores failed - refusing to package" }
+}
 
 # Nothing that only exists after a run belongs in the package.
 Get-ChildItem $Dist -Recurse -Directory -Filter "__pycache__" -ErrorAction SilentlyContinue |
@@ -246,6 +270,14 @@ ouuutput $Version - local Windows voice input (no network at runtime)
   4. Hold Right Ctrl, speak, release. Live revisions appear in the floating HUD
      alongside the halo animation, then deliver in one shot on release.
   5. Quit: right-click the tray icon -> Exit.
+
+Personal vocabulary: right-click the tray icon, expand the typography
+section and open the vocabulary editor. Add one correct term per line;
+remove a line and save to undo. These are hints, not hard replacements.
+Keep personal-words.txt private. Old sessions are not training data.
+
+Audio retention is off unless OUUUTPUT_CORPUS=on. Session text logs
+can contain raw and recognized text. Pass --no-log to disable both.
 
 Supported languages:
   Chinese and English (zh-en) only. Other languages (such as Japanese) are not

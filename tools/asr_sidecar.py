@@ -256,8 +256,28 @@ def render_text(t, punct=None, use_itn=True, punct_mode="keep",
     # 顺序有讲究:先去重复循环,再做 ITN 和标点 ——
     # 让标点模型看到的是干净文本,不然它会给打转的片段也加标点。
     t = repair_mod.repair(t)
+    # A whole explicitly configured word/file is not a sentence. Preserve the
+    # exact saved spelling (including case and punctuation) before punctuation
+    # can add a trailing full stop or alter an identifier.
+    if final:
+        exact = exact_correction(t, corrections)
+        if exact is not None:
+            return exact
     if use_itn:
         t = itn_mod.normalize(t, final=final)
+        if final:
+            exact = exact_correction(t, corrections)
+            if exact is not None:
+                return exact
+    if final and corrections:
+        # Matching-only pass for separated spoken letters (e.g. ". M D").
+        # This is not an output formatter: even with merge/case toggled off,
+        # an explicitly chosen correct word keeps its exact saved spelling.
+        normalized = textfix_mod.normalize(polish_mod.polish(t), "keep",
+                                            fix_case=False, merge_terms=True)
+        exact = exact_correction(normalized, corrections)
+        if exact is not None:
+            return exact
     # 整句就是一个数(读验证码 / 号码 / 价签):**不加标点**。
     # 标点模型会给它补一个句号(而且整句没有 CJK 时 polish 会把它排成英文句点),
     # 上屏就成了「12345.」—— 用户要的是「直接贴」,多一个句点就贴不进去。
@@ -317,7 +337,12 @@ def _valid_term(word):
     if not 2 <= len(word) <= 64 or word.startswith("#") or " # " in word or not any(map(_lexical, word)) or not all(
             _lexical(c) or c == " " or c in _TECH for c in word):
         return None
-    return " ".join(word.split())
+    return word
+
+
+def _match_key(word):
+    # Normalize only the matching side, never the saved output spelling.
+    return " ".join(word.casefold().split())
 
 
 def _native_projections(word):
@@ -351,14 +376,14 @@ def personal_preferences(path):
         if line.startswith("!"):
             phrase = _valid_term(line[1:].strip())
             if phrase:
-                protected[phrase.casefold()] = phrase
+                protected[_match_key(phrase)] = phrase
         elif "->" in line:
             if line.count("->") != 1:
                 continue
             before, after = (_valid_term(v.strip()) for v in line.split("->", 1))
             if not before or not after:
                 continue
-            key = before.casefold()
+            key = _match_key(before)
             if key in replacements and replacements[key][1] != after:
                 conflicts.add(key)
             else:
@@ -366,26 +391,21 @@ def personal_preferences(path):
         else:
             word = _valid_term(line)
             if word:
-                plains.setdefault(word.casefold(), word)
+                plains.setdefault(_match_key(word), set()).add(word)
     for key in conflicts:
         replacements.pop(key, None)
-    # The explicitly mapped spelling wins over a redundant old soft hint.
-    # If legacy aliases intentionally use different case for one target,
-    # retain their literal results; skip automatic spelling for that key.
-    exact = dict(plains)
-    variants = {}
+    # Retain all distinct legacy output spellings. A case/space conflict
+    # cannot be resolved by acoustic matching. Explicit aliases still emit
+    # their exact saved target; automatic canonicalization is suppressed.
+    variants = {key:set(forms) for key,forms in plains.items()}
     for _, target in replacements.values():
-        variants.setdefault(target.casefold(), set()).add(target)
-    for key, forms in variants.items():
-        if len(forms) == 1:
-            exact[key] = next(iter(forms))
-        else:
-            exact.pop(key, None)
+        variants.setdefault(_match_key(target), set()).add(target)
+    exact = [t for forms in variants.values() for t in sorted(forms)]
     hints = {}
-    for target in list(exact.values()) + [v[1] for v in replacements.values()]:
+    for target in exact:
         for projection in _native_projections(target):
             hints[projection] = None
-    return list(hints), list(replacements.values()), list(protected.values()), list(exact.values())
+    return list(hints), list(replacements.values()), list(protected.values()), exact
 
 
 def _term_pattern(phrase):
@@ -454,45 +474,144 @@ def _technical_forms(target):
     return sorted(f for f in expanded if f and f.casefold()!=target.casefold())
 
 
+def _component_pattern(root):
+    # Only actual separator-delimited components of a saved target may be
+    # inherited. Never substring-replace inside a product name/domain.
+    body = r"\s+".join(re.escape(s) for s in root.split())
+    return re.compile(r"(?<![^ .+#_\-])" + body + r"(?![^ .+#_\-])", re.I)
+
+
+def _inherited_forms(target, root_aliases):
+    """Bounded, one-generation combination of declared component aliases.
+
+    No recursive closure, general homophones, or persisted generated targets.
+    A filename or multi-word technical target must itself have been saved.
+    """
+    if not any(c in _TECH or c == " " for c in target):
+        return ()
+    slots = {}
+    for source, root in root_aliases:
+        if _match_key(root) == _match_key(target):
+            continue
+        for m in _component_pattern(root).finditer(target):
+            if m.span() != (0,len(target)):
+                slots.setdefault(m.span(), set()).add(source)
+    if not slots:
+        return ()
+    # Always include single-component substitutions. For repeated/distinct
+    # components also permit a small, bounded number of two-slot combinations.
+    variants = set()
+    singles = [(span,source) for span,sources in sorted(slots.items())
+               for source in sorted(sources)]
+    for (start,end),source in singles:
+        variants.add(target[:start]+source+target[end:])
+    pair_budget=32
+    for i,((a,b),first) in enumerate(singles):
+        for (c,d),second in singles[i+1:]:
+            if b>c:
+                continue
+            if pair_budget<=0:
+                break
+            variants.add(target[:a]+first+target[b:c]+second+target[d:])
+            pair_budget-=1
+        if pair_budget<=0:
+            break
+    # Source strings are still guesses, never output text. Restrict length
+    # and total derived surfaces; direct/manual mappings are never capped.
+    forms=set()
+    for variant in sorted(variants)[:128]:
+        if len(variant)>128:
+            continue
+        forms.add(variant)
+        forms.update(_technical_forms(variant))
+        # A multi-word mistaken filename stem is a valid spoken form too.
+        m=re.fullmatch(r"([A-Za-z0-9_+ -]+)\.([A-Za-z0-9]+)",variant)
+        if m and m.group(2).casefold() in _FILE_SUFFIXES:
+            forms.add(m.group(1)+" "+m.group(2))
+    return sorted(forms)[:512]
+
+
 def compile_corrections(preferences):
     _, replacements, protected, targets = preferences
-    # User-provided aliases beat generated equivalents; exceptions beat both.
-    # If generated readings overlap across different desired words, skip the
-    # ambiguous reading. Matching is one pass, never recursive.
-    reserved = {p.casefold() for p in protected}
-    explicit = {p.casefold(): (p,t) for p,t in replacements}
-    literals = {t.casefold():(t,t) for t in targets}
-    automatic = {}
-    ambiguous = set()
+    return _compile_cached(tuple(replacements),tuple(protected),tuple(targets))
+
+
+@lru_cache(maxsize=8)
+def _compile_cached(replacements, protected, targets):
+    # All destinations are the saved literal, not a projection or root case.
+    # Explicit mappings and literals beat inferred forms. Protection is a
+    # separate overlap guard, not a length-dependent tie-breaker.
+    reserved = {_match_key(p) for p in protected}
+    explicit = {_match_key(p): (p,t) for p,t in replacements}
+    forms_by_key={}
     for t in targets:
-        for form in _technical_forms(t):
-            k = form.casefold()
-            if k in reserved or k in explicit or k in literals:
+        forms_by_key.setdefault(_match_key(t),set()).add(t)
+    literals = {k:(next(iter(v)),next(iter(v))) for k,v in forms_by_key.items() if len(v)==1}
+    ambiguous = {k for k,v in forms_by_key.items() if len(v)>1}
+    conflicting_targets=set(ambiguous)
+    roots=[(p,t) for p,t in replacements if _match_key(p) not in reserved
+           and _match_key(t) in literals]
+    automatic={}
+    # A legacy case conflict must not silently select a spelling, including
+    # alternate spoken forms of that conflicting word.
+    for t in targets:
+        k=_match_key(t)
+        candidates=list(_technical_forms(t))
+        if k in literals:
+            candidates.extend(_inherited_forms(t,roots))
+        for form in candidates:
+            q=_match_key(form)
+            if q in reserved or q in explicit or q in literals:
                 continue
-            if k in automatic and automatic[k][1]!=t:
-                ambiguous.add(k)
+            if k in conflicting_targets or (q in automatic and automatic[q][1]!=t):
+                ambiguous.add(q)
             else:
-                automatic[k]=(form,t)
+                automatic[q]=(form,t)
     for k in ambiguous:
         automatic.pop(k,None)
-    entries = [(p,None,0) for p in protected]
-    entries += [(p,t,1) for k,(p,t) in explicit.items() if k not in reserved]
-    entries += [(p,t,2) for k,(p,t) in literals.items() if k not in reserved and k not in explicit]
-    entries += [(p,t,3) for p,t in automatic.values()]
+    entries = [(p,t,0) for k,(p,t) in explicit.items() if k not in reserved]
+    entries += [(p,t,1) for k,(p,t) in literals.items() if k not in reserved and k not in explicit]
+    entries += [(p,t,2) for p,t in automatic.values()]
+    # Blocking an ambiguous compound also prevents a shorter component alias
+    # from rewriting its prefix, unless the full surface has an explicit rule.
+    entries += [(k,None,3) for k in ambiguous if k not in explicit and k not in literals and k not in reserved]
     if not any(v is not None for _,v,_ in entries):
         return None
     entries.sort(key=lambda v:(-len(v[0]),v[2]))
     pattern = re.compile("|".join(f"(?P<t{i}>{_term_pattern(phrase)})"
                                  for i,(phrase,_,_) in enumerate(entries)), re.I)
-    return pattern,tuple(v for _,v,_ in entries)
+    guards = (re.compile("|".join(_term_pattern(p) for p in sorted(protected,key=len,reverse=True)),re.I)
+              if protected else None)
+    return pattern,tuple(v for _,v,_ in entries),guards
+
+
+def exact_correction(text,rules):
+    if not rules or not text:
+        return None
+    pattern,targets,guards=rules
+    text=text.strip()
+    if guards and guards.search(text):
+        return None
+    m=pattern.fullmatch(text)
+    return targets[int(m.lastgroup[1:])] if m else None
 
 
 def apply_corrections(text,rules):
     if not rules or not text:
         return text
-    pattern,targets=rules
-    return pattern.sub(lambda m:targets[int(m.lastgroup[1:])]
-                        if targets[int(m.lastgroup[1:])] is not None else m.group(),text)
+    pattern,targets,guards=rules
+    protected_spans=[m.span() for m in guards.finditer(text)] if guards else ()
+    def replace(m):
+        target=targets[int(m.lastgroup[1:])]
+        if target is None or any(a<m.end() and m.start()<b for a,b in protected_spans):
+            return m.group()
+        # The actual punctuation model can insert spaces around an email's @.
+        # Retain the original boundary guard even after that formatting.
+        if (text[:m.start()].rstrip().endswith("@")
+                or text[m.end():].lstrip().startswith("@")):
+            return m.group()
+        return target
+    return pattern.sub(replace,text)
 
 
 def stream_hints(personal_path,context_path,context_enabled,preferences=None):

@@ -149,14 +149,15 @@ impl Rule {
 }
 fn word_pos(rows: &[Rule], target: &str) -> Option<usize> {
     rows.iter()
-        .position(|r| matches!(r,Rule::Word{target:t,..} if t.eq_ignore_ascii_case(target)))
+        .position(|r| matches!(r,Rule::Word{target:t,..} if t==target))
 }
 fn merge_aliases(dst: &mut Vec<Alias>, src: Vec<Alias>) {
     for a in src {
         // A duplicate source to a different target (outside the same logical target)
         // is not silently merged. Editor.save/normalize rejects the conflict.
         if !dst.iter().any(|v| {
-            v.source.eq_ignore_ascii_case(&a.source) && v.target.eq_ignore_ascii_case(&a.target)
+            vocabulary::match_key(&v.source) == vocabulary::match_key(&a.source)
+                && v.target == a.target
         }) {
             dst.push(a);
         }
@@ -219,7 +220,10 @@ fn alias_sources(input: &str) -> Result<Vec<String>, &'static str> {
             continue;
         }
         let v = vocabulary::term(s).ok_or("错误写法 2～64 字，支持 . + # - _。")?;
-        if !out.iter().any(|a| a.eq_ignore_ascii_case(&v)) {
+        if !out
+            .iter()
+            .any(|a| vocabulary::match_key(a) == vocabulary::match_key(&v))
+        {
             out.push(v)
         }
     }
@@ -250,15 +254,26 @@ struct Model {
 impl Model {
     fn new(editor: Editor) -> Result<Self, &'static str> {
         let text = vocabulary::normalize(editor.initial.as_deref().unwrap_or(""))?;
+        let rules = parse_rows(&text);
+        let case_conflict = rules.iter().enumerate().any(|(i,r)| {
+            if let Rule::Word{target,..}=r {
+                rules[i+1..].iter().any(|other| matches!(other, Rule::Word{target:t,..} if t!=target && vocabulary::match_key(t)==vocabulary::match_key(target)))
+            } else { false }
+        });
         Ok(Self {
             editor,
-            rules: parse_rows(&text),
+            rules,
             mode: 0,
             page: 0,
             alias_page: 0,
             editing: None,
-            status: "正确词自动优先识别 · 错词可选".into(),
-            error: false,
+            status: if case_conflict {
+                "旧词库有不同写法，请编辑或删除其中一条"
+            } else {
+                "正确词原样输出 · 错词可选"
+            }
+            .into(),
+            error: case_conflict,
         })
     }
     fn indices(&self) -> Vec<usize> {
@@ -357,23 +372,19 @@ impl Model {
         if let Some(i) = edit_index {
             next.remove(i);
         }
+        // The correct field is the single source of exact spelling. A
+        // conflicting case/spacing variant needs a deliberate edit of that row.
+        if next.iter().any(|r| matches!(r, Rule::Word{target:t,..} if t!=&target && vocabulary::match_key(t)==vocabulary::match_key(&target))) {
+            return self.fail("已有不同大小写或空格写法，请编辑原词以更改。");
+        }
         if let Some(i) = word_pos(&next, &target) {
-            if let Rule::Word {
-                target: existing,
-                aliases: dst,
-            } = &mut next[i]
-            {
+            if let Rule::Word { aliases: dst, .. } = &mut next[i] {
                 if edit_index.is_none() {
-                    // Adding another alias to an existing word keeps the spelling
-                    // the user chose in the established record.
-                    for alias in &mut aliases {
-                        alias.target = existing.clone()
-                    }
                     if aliases.is_empty()
                         || aliases.iter().all(|a| {
                             dst.iter().any(|v| {
-                                v.source.eq_ignore_ascii_case(&a.source)
-                                    && v.target.eq_ignore_ascii_case(&a.target)
+                                vocabulary::match_key(&v.source) == vocabulary::match_key(&a.source)
+                                    && v.target == a.target
                             })
                         })
                     {
@@ -603,7 +614,7 @@ unsafe fn action(hwnd: isize, hit: Hit) {
                 st.model.page = 0;
                 st.model.error = false;
                 st.model.status = match mode {
-                    0 => "正确词自动优先识别 · 错词可选",
+                    0 => "正确词原样输出 · 错词可选",
                     _ => "这些短语保留原样，不参与强制纠错。",
                 }
                 .into();
@@ -875,7 +886,7 @@ unsafe fn paint(hwnd: isize, hdc: isize) {
         p.txt(
             rect(23., 113., W - 23., 137.),
             if dual {
-                "只填正确词，就会自动优先识别"
+                "正确词按填写的拼写输出"
             } else {
                 "不希望被自动改写的短语"
             },
@@ -887,7 +898,7 @@ unsafe fn paint(hwnd: isize, hdc: isize) {
         p.txt(
             rect(24., 134., 180., 149.),
             if dual {
-                "正确词语（必填）"
+                "正确词语（原样输出）"
             } else {
                 "保留短语"
             },
@@ -936,7 +947,7 @@ unsafe fn paint(hwnd: isize, hdc: isize) {
         if dual && st.model.editing.is_none() {
             p.txt(
                 rect(24., 190., W - 111., 219.),
-                "支持 . + # - _ · 错词用逗号隔开",
+                "可继承已设置错词 · 支持 . + # - _",
                 10.0,
                 false,
                 c.muted,
@@ -1527,12 +1538,11 @@ mod tests {
     fn legacy_rows_merge_without_rewriting_and_group_changes_are_atomic() {
         let path =
             std::env::temp_dir().join(format!("ouuutput-unified-{}.txt", std::process::id()));
-        let old="Claude\ncloud -> Claude\nCLAUDE\nskill\nscale -> skill\nscil -> Skill\n!cloud storage\n";
+        let old="Claude\ncloud -> Claude\nClaude\nskill\nscale -> skill\nscil -> skill\n!cloud storage\n";
         std::fs::write(&path, old).unwrap();
-        let initial = vocabulary::read(&path).unwrap();
         let mut m = Model::new(Editor {
             path: path.clone(),
-            initial,
+            initial: vocabulary::read(&path).unwrap(),
             reference: String::new(),
         })
         .unwrap();
@@ -1546,27 +1556,58 @@ mod tests {
             m.rules[1].display_fields(),
             ("skill".into(), "scale，scil".into())
         );
-        // One further mistaken spelling of the same target merges, not duplicates.
-        assert!(m.add("CLAUDE".into(), "clod，CLOUD".into()));
-        assert_eq!(m.indices().len(), 2);
+        assert!(!m.add("CLAUDE".into(), "clod".into()));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+        assert!(m.add("Claude".into(), "clod，CLOUD".into()));
         let saved = std::fs::read_to_string(&path).unwrap();
-        assert!(saved.contains("clod -> Claude") && saved.contains("scil -> Skill"));
-        assert!(!saved
-            .lines()
-            .any(|line| line == "Claude" || line == "skill" || line == "CLAUDE"));
-        assert!(!m.add("Other".into(), "cloud".into())); // globally conflicting source
+        assert!(saved.contains("clod -> Claude") && saved.contains("scil -> skill"));
+        assert!(!m.add("Other".into(), "cloud".into()));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
         m.editing = Some(0);
-        assert!(m.add("Claude".into(), "".into())); // remove all aliases, keep hint
+        assert!(m.add("CLAUDE".into(), "cloud，clod".into()));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("cloud -> CLAUDE"));
+        assert!(m.add("Claude.md".into(), "".into()));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("Claude.md"));
+        m.editing = Some(0);
+        assert!(m.add("CLAUDE".into(), "".into()));
         let plain = std::fs::read_to_string(&path).unwrap();
-        assert!(plain.lines().any(|line| line == "Claude"));
-        assert!(!plain.contains("cloud -> Claude") && !plain.contains("clod -> Claude"));
+        assert!(plain.lines().any(|line| line == "CLAUDE"));
+        assert!(!plain.contains("cloud -> CLAUDE"));
         let mut next = m.rules.clone();
         next.remove(0);
         assert!(m.save(next));
-        let deleted = std::fs::read_to_string(&path).unwrap();
-        assert!(!deleted.lines().any(|line| line == "Claude") && !deleted.contains("-> Claude"));
-        assert!(deleted.contains("scil -> Skill") && deleted.contains("!cloud storage"));
+        assert!(!std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .any(|line| line == "CLAUDE"));
+        std::fs::remove_file(&path).unwrap();
+    }
+    #[test]
+    fn legacy_conflicting_case_is_preserved_for_explicit_resolution() {
+        let path = std::env::temp_dir().join(format!("ouuutput-case-{}.txt", std::process::id()));
+        let old = "Claude\nCLAUDE\ncloud -> Claude\nclod -> CLAUDE\n";
+        std::fs::write(&path, old).unwrap();
+        let mut m = Model::new(Editor {
+            path: path.clone(),
+            initial: vocabulary::read(&path).unwrap(),
+            reference: String::new(),
+        })
+        .unwrap();
+        assert!(m.error);
+        assert_eq!(m.indices().len(), 2);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+        assert!(!m.add("Claude".into(), "newalias".into()));
+        m.editing = Some(1);
+        assert!(m.add("Claude".into(), "clod".into()));
+        assert_eq!(m.indices().len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "cloud -> Claude\r\nclod -> Claude"
+        );
         std::fs::remove_file(&path).unwrap();
     }
     #[test]
@@ -1579,7 +1620,7 @@ mod tests {
         assert!(alias_sources("bad/word").is_err());
         let rows =
             parse_rows(&vocabulary::normalize("Skill\nscale -> skill\nscil -> Skill").unwrap());
-        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.len(), 2);
         assert_eq!(encode_rows(&rows), "scale -> skill\r\nscil -> Skill");
     }
     #[test]

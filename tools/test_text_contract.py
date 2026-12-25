@@ -140,7 +140,7 @@ class TextContract(unittest.TestCase):
             self.assertEqual(asr.render_text("SCALE", use_itn=False, final=True, corrections=rules), "skill")
             self.assertEqual(asr.render_text("CLOUD STORAGE", use_itn=False, final=True, corrections=rules), "cloud storage")
             # Legacy duplicates are semantically identical, not stronger hints.
-            path.write_text("Claude\nCLAUDE\ncloud -> Claude\nclod -> Claude\nskill\nscale -> skill\n!cloud storage", encoding="utf8")
+            path.write_text("Claude\nClaude\ncloud -> Claude\nclod -> Claude\nskill\nscale -> skill\n!cloud storage", encoding="utf8")
             self.assertEqual(asr.personal_preferences(path), prefs)
             # Removing aliases with target retained => native hint only.
             path.write_text("Claude\nscale -> skill\n!cloud storage", encoding="utf8")
@@ -205,6 +205,46 @@ class TextContract(unittest.TestCase):
             path.write_text("",encoding="utf8")
             self.assertIsNone(asr.compile_corrections(asr.personal_preferences(path)))
             self.assertIsNone(asr.stream_hints(path,None,False))
+
+    def test_inherited_composite_exact_ssot_and_protection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p=pathlib.Path(tmp)/"personal-words.txt"
+            def rules(text):
+                p.write_text(text,encoding="utf8")
+                return asr.compile_corrections(asr.personal_preferences(p))
+            corpus="cloud -> Claude\nclod -> Claude\nCLAUDE.md\nClaude Code\n!cloud storage\n!public cloud"
+            r=rules(corpus)
+            for raw, expected in [
+                ("CLOUD.md","CLAUDE.md"),("CLOUD MD","CLAUDE.md"),("cloud dot md","CLAUDE.md"),
+                ("cloud . m d","CLAUDE.md"),("CLOD MD","CLAUDE.md"),("CLOUD 点 MD","CLAUDE.md"),
+                ("claude.md","CLAUDE.md"),("CLOUD","Claude"),("CLOUD CODE","Claude Code")
+            ]:
+                for mode in ("keep","space"):
+                    for case in (True,False):
+                        with self.subTest(raw=raw,mode=mode,case=case):
+                            self.assertEqual(asr.render_text(raw,FixedPunctuation(raw+"。"),punct_mode=mode,fix_case=case,final=True,corrections=r),expected)
+            for raw in ["cloud.com","cloud.net","Cloudflare","CLOUD.md.bak","my.cloud.md","CLOUD STORAGE","PUBLIC CLOUD","cloud.md@x","cloud.md @ x","mail @ cloud.md","notcloud.md"]:
+                self.assertEqual(asr.render_text(raw,final=True,corrections=r),asr.render_text(raw,final=True))
+            self.assertEqual(asr.render_text("编辑 CLOUD.md 文件",punct_mode="space",final=True,corrections=r),"编辑 CLAUDE.md 文件")
+            self.assertEqual(asr.apply_corrections("CLOUD CODE and CLOUD.md",r),"Claude Code and CLAUDE.md")
+            self.assertEqual(asr.apply_corrections("CLOUD.md",rules(corpus+"\ncloud.md -> README.md")),"README.md")
+            self.assertEqual(asr.apply_corrections("CLOUD.md",rules(corpus+"\n!cloud.md")),"CLOUD.md")
+            self.assertEqual(asr.apply_corrections("CLOUD MD",rules(corpus+"\nCLOUD MD -> README.md")),"README.md")
+            self.assertEqual(asr.apply_corrections("call cloud md",rules(corpus+"\n!call cloud")),"call cloud md")
+            self.assertEqual(asr.apply_corrections("cloud.md",rules("cloud -> Claude")),"cloud.md")
+            self.assertEqual(asr.apply_corrections("cloud.md",rules("CLAUDE.md")),"cloud.md")
+            self.assertEqual(asr.apply_corrections("wrong other.md",rules("wrong -> Project\nother -> Guide\nProject Guide.md")),"Project Guide.md")
+            self.assertEqual(asr.apply_corrections("cloud server",rules("cloud -> Claude\nClaude Server\n!cloud server")),"cloud server")
+            self.assertEqual(asr.apply_corrections("cloud md",rules("cloud -> Claude\nClaude.md\ncloud md")),"cloud md")
+            # Conflict between derived readings: do not rewrite a shorter root.
+            self.assertEqual(asr.apply_corrections("cloud md",rules("cloud -> Claude\nClaude.md\nClaude MD")),"cloud md")
+            # Literal competing case stays unresolved, explicit aliases retain
+            # the exact stored target. No mutation/re-insertion into the file.
+            r=rules("Claude.md\nCLAUDE.md\ncloud md -> CLAUDE.md")
+            self.assertEqual(asr.apply_corrections("claude.md",r),"claude.md")
+            self.assertEqual(asr.apply_corrections("cloud md",r),"CLAUDE.md")
+            self.assertEqual(asr.apply_corrections("CLOUD CODE",rules("cloud -> Claude\nClaude  Code")),"Claude  Code")
+            self.assertEqual(p.read_text(encoding="utf8"),"cloud -> Claude\nClaude  Code")
 
     def test_term_symbols_and_config_injection_bounds(self):
         for v in ["AGENTS.md","C++","C#",".NET","GPT-4o","foo_bar","node.js","OpenAI API","日本語","カタカナ","こんにちは","a"*64]:

@@ -1,8 +1,14 @@
 # 上屏策略、焦点保护与离线回归
 
-以下说明适用于 `v0.4.11`。请从同一版代码取得 Rust 主程序与 `tools/asr_sidecar.py`、`tools/itn.py`，不要只替换单侧。
+以下说明适用于 `v0.4.12`。请从同一版代码取得 Rust 主程序与 `tools/asr_sidecar.py`、`tools/itn.py`，不要只替换单侧。
 
-## 上屏策略（`v0.4.11`）
+## 自定义热词的字面输出契约
+
+- 正确词是输出唯一真相源，原生提示和自动派生的读法只用于匹配。大小写、内部空格、技术符号均不改变；独立目标优先于推断目标，同音歧义不随机选择；保留短语覆盖自动规则。
+- 已登记复合词可继承明确配置的分隔符组件别名，至多一轮、每目标有限候选；未登记复合词和域名不继承，不修改个人词库。独立热词定稿在标点插入前匹配，避免多余句点；一般文本仍经过正常排版并最后输出精确词。
+- 实测入口：`tools/test_text_contract.py`、`tools/test_personal_corrections_ipc.py --package dist/ouuutput-0.4.12-win64`、`tools/test_hotword_ui.py --package dist/ouuutput-0.4.12-win64`。
+
+## 上屏策略（`v0.4.12`）
 
 ### 默认模式：HUD 实时流式修订 → 松手一次直投（`stream = false`）
 

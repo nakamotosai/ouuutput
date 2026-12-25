@@ -99,7 +99,7 @@ def main():
         assert not words.exists(), "test needs a clean unmodified release package"
         # Deliberately preserve a complete legacy vocabulary containing both hints
         # and corrections. Opening the unified panel must not rewrite anything.
-        legacy="Claude\ncloud -> Claude\nCLAUDE\nskill\nscale -> skill\n!cloud storage\n"
+        legacy="Claude\ncloud -> Claude\nClaude\nskill\nscale -> skill\n!cloud storage\n"
         words.write_text(legacy,encoding="utf-8")
         exe = root / "ouuutput.exe"
         env = {key: val for key, val in os.environ.items() if not key.startswith("OUUUTPUT_")}
@@ -230,6 +230,9 @@ def main():
             edit(d,101,"CLAUDE")
             edit(d,102,"clod，CLOUD")
             click(d,330,204)
+            assert contents()==legacy, "case conflict cannot silently keep earlier spelling"
+            edit(d,101,"Claude")
+            click(d,330,204)
             assert contents()=="cloud -> Claude\nclod -> Claude\nscale -> skill\n!cloud storage"
             # Repeated click must raise the same dialog instead of silently ignoring it.
             g.ShowWindow(d,k.SW_HIDE)
@@ -286,7 +289,7 @@ def main():
             click(d,330,204)
             assert all(line in contents().splitlines() for line in ("agents md -> AGENTS.md","agent md -> AGENTS.md","agents dot md -> AGENTS.md"))
             # Native GUI accepts punctuation and actual spellings as well as Japanese.
-            for target in ("C++","C#",".NET","GPT-4o","foo_bar","node.js","OpenAI API","日本語","テスト"):
+            for target in ("C++","C#",".NET","GPT-4o","foo_bar","node.js","OpenAI API","日本語","テスト","CLAUDE.md"):
                 edit(d,101,target);edit(d,102,"");click(d,330,204)
                 assert target in contents().splitlines(), target
             print("PASS actual editor accepts technical/Japanese literals, three-to-one aliases, individually removes and appends aliases",flush=True)
@@ -298,12 +301,12 @@ def main():
         try:
             tray = until(lambda: get_window(pid, "OuuutputTrayWnd"), 25)
             d=popup(pid,tray)
-            assert {"cloud -> Claude","clod -> Claude","skill","语音输入","!cloud storage","!public cloud","agents md -> AGENTS.md","agent md -> AGENTS.md","agents dot md -> AGENTS.md","C++","C#",".NET","GPT-4o","foo_bar","node.js","OpenAI API","日本語","テスト"}==set(contents().splitlines())
+            assert {"cloud -> Claude","clod -> Claude","skill","语音输入","!cloud storage","!public cloud","agents md -> AGENTS.md","agent md -> AGENTS.md","agents dot md -> AGENTS.md","C++","C#",".NET","GPT-4o","foo_bar","node.js","OpenAI API","日本語","テスト","CLAUDE.md"}==set(contents().splitlines())
             click(d,305,282)
             assert read(d,101)=="Claude" and read(d,102)=="cloud，clod"
             click(d,243,204)
-            # Delete all 13 correct targets, each row takes all of its aliases.
-            for _ in range(13):
+            # Delete all 14 correct targets, each row takes all of its aliases.
+            for _ in range(14):
                 click(d,347,282)
             assert set(contents().splitlines())=={"!cloud storage","!public cloud"}
             click(d,285,80)

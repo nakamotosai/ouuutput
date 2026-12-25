@@ -25,7 +25,14 @@ pub(crate) fn term(value: &str) -> Option<String> {
     {
         return None;
     }
-    Some(word.split_ascii_whitespace().collect::<Vec<_>>().join(" "))
+    Some(word.to_owned())
+}
+pub(crate) fn match_key(value: &str) -> String {
+    value
+        .split_ascii_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
 }
 pub(crate) fn normalize(text: &str) -> Result<String, &'static str> {
     let mut words: Vec<String> = Vec::new();
@@ -44,11 +51,12 @@ pub(crate) fn normalize(text: &str) -> Result<String, &'static str> {
             let after = term(after).ok_or(invalid)?;
             if let Some((_, previous)) = aliases
                 .iter()
-                .find(|(src, _)| src.eq_ignore_ascii_case(&before))
+                .find(|(src, _)| match_key(src) == match_key(&before))
             {
                 if previous != &after {
                     return Err("同一个错词不能指向多个正确词，请保留一条。");
                 }
+                continue;
             } else {
                 aliases.push((before.clone(), after.clone()));
             }
@@ -56,7 +64,14 @@ pub(crate) fn normalize(text: &str) -> Result<String, &'static str> {
         } else {
             term(word).ok_or(invalid)?
         };
-        if !words.iter().any(|w| w.eq_ignore_ascii_case(&clean)) {
+        // Match normalization is not an instruction to change the literal
+        // output. Preserve distinctly spelled legacy words for user resolution.
+        if !words.iter().any(|w| {
+            w == &clean
+                || (w.starts_with('!')
+                    && clean.starts_with('!')
+                    && match_key(w) == match_key(&clean))
+        }) {
             words.push(clean);
         }
         if words.len() > 64 {
@@ -65,13 +80,12 @@ pub(crate) fn normalize(text: &str) -> Result<String, &'static str> {
     }
     // An explicit correction already inserts its correct target into the
     // native ASR hint graph. Drop redundant standalone hints, including legacy
-    // copies differing only in ASCII case; do not alter alias output spelling.
+    // copies with exactly the same literal spelling. Keep conflicting legacy
+    // capitalizations as separate records, rather than selecting one silently.
     words.retain(|line| {
         line.starts_with('!')
             || line.contains(" -> ")
-            || !aliases
-                .iter()
-                .any(|(_, target)| target.eq_ignore_ascii_case(line))
+            || !aliases.iter().any(|(_, target)| target == line)
     });
     Ok(words.join("\r\n"))
 }
@@ -132,7 +146,7 @@ mod tests {
     fn explicit_words_only() {
         assert_eq!(
             normalize(" \n ABC\nabc\n 语音输入  \r\n").unwrap(),
-            "ABC\r\n语音输入"
+            "ABC\r\nabc\r\n语音输入"
         );
         assert_eq!(normalize("").unwrap(), "");
         for s in ["free:3", "bad/word", "abc # extra", "一", &"文".repeat(65)] {
@@ -149,7 +163,7 @@ mod tests {
         assert!(normalize("cloud -> Claude\nCLOUD -> Other").is_err());
         assert_eq!(
             normalize("skill\nSKILL\nscale -> skill\nskil -> skill\n!scale up").unwrap(),
-            "scale -> skill\r\nskil -> skill\r\n!scale up"
+            "SKILL\r\nscale -> skill\r\nskil -> skill\r\n!scale up"
         );
         for bad in [
             "cloud -> ",

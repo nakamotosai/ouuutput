@@ -7,6 +7,13 @@
 
 ## [Unreleased]
 
+## [0.4.12] - 2026-12-25
+
+### Fixed
+
+- Correct-term literal is authoritative: a saved compound such as CLAUDE.md inherits user-defined aliases of its separator-delimited components (cloud → Claude), including bounded spoken filename readings. No recursive substitution or unrelated domain changes, explicit full aliases and protected phrases take precedence, ambiguous inferred phrases are skipped. Standalone hotwords preserve the exact spelling without punctuation model adding a sentence-ending mark.
+- Correct field now preserves interior spaces and case; conflicting spellings must be explicitly edited. Legacy competing spellings remain visible and are not silently normalized or overwritten. Generated aliases exist only in local matcher memory.
+
 ## [0.4.11] - 2026-12-25
 
 ### Fixed

@@ -35,6 +35,33 @@ with tempfile.TemporaryDirectory(prefix="ouuutput-strong-ipc-") as tmp:
             got=send(raw)
             assert got==want,(raw,got,want)
             print("PASS technical literal IPC",raw,"=>",got)
+        words.write_text("cloud -> Claude\nclod -> Claude\nCLAUDE.md\nClaude Code\n!cloud storage\n!public cloud",encoding="utf8")
+        def setting(key,value):
+            proc.stdin.write(json.dumps({"cmd":"set","key":key,"value":value})+"\n");proc.stdin.flush()
+            result=json.loads(proc.stdout.readline());assert result["type"]=="set_ack", result
+        for mode in ("space","keep"):
+            setting("punct_mode",mode)
+            for case in (True,False):
+                setting("fix_case",case)
+                for raw,want in [("CLOUD.md","CLAUDE.md"),("CLOUD MD","CLAUDE.md"),("cloud dot md","CLAUDE.md"),("CLOD MD","CLAUDE.md"),("CLOUD 点 MD","CLAUDE.md"),("CLOUD . M D","CLAUDE.md"),("claude.md","CLAUDE.md"),("CLOUD","Claude"),("CLOUD CODE","Claude Code")]:
+                    got=send(raw)
+                    assert got==want,(mode,case,raw,got,want)
+        setting("punct_mode","space");setting("fix_case",True)
+        for raw in ("cloud.com","cloud.net","Cloudflare","CLOUD.md.bak","my.cloud.md","CLOUD STORAGE","PUBLIC CLOUD","cloud.md@x","cloud.md @ x","mail@cloud.md","notcloud.md"):
+            got=send(raw)
+            assert "CLAUDE" not in got and "Claude" not in got,(raw,got)
+        mixed=send("编辑 CLOUD.md 文件")
+        assert "CLAUDE.md" in mixed and "编辑" in mixed and "文件" in mixed and "CLOUD" not in mixed,(mixed,)
+        print("PASS composite literal in Chinese sentence",repr(mixed))
+        words.write_text("cloud -> Claude\nCLAUDE.md\ncloud.md -> README.md\n!cloud storage",encoding="utf8")
+        assert send("CLOUD.md")=="README.md"
+        words.write_text("cloud -> Claude\nCLAUDE.md\n!cloud.md",encoding="utf8")
+        assert send("cloud.md")=="cloud.md"
+        words.write_text("cloud -> Claude",encoding="utf8")
+        assert send("cloud.md")=="cloud.md"
+        words.write_text("CLAUDE.md",encoding="utf8")
+        assert send("cloud.md")=="cloud.md"
+        print("PASS explicit composite inherits declared aliases; standalone literal SSOT with punctuation/English casing toggles; protected and unregistered domains unchanged; explicit override; removing either dependency removes inheritance")
         # Same correct word + many distinct explicit mistakes, with no duplicate hint.
         words.write_text("agents md -> AGENTS.md\nagent md -> AGENTS.md\nagents dot md -> AGENTS.md\n!cloud storage",encoding="utf8")
         for raw in ["AGENTS MD","AGENT MD","AGENTS DOT MD"]:
@@ -44,7 +71,8 @@ with tempfile.TemporaryDirectory(prefix="ouuutput-strong-ipc-") as tmp:
         assert send("AGENTS MD")=="AGENTS.md"
         words.write_text("",encoding="utf8")
         assert send("AGENTS MD")=="agents md"
-        print("PASS three-to-one technical aliases, individual removal, complete deletion.")        # Actual local ASR on the model's own public WAV, same production
+        print("PASS three-to-one technical aliases, individual removal, complete deletion.")
+        # Actual local ASR on the model's own public WAV, same production
         # new_stream/pump/final path. A Chinese fixture avoids inventing or
         # recording the user's pronunciation.
         fixture = next((p/"models").glob("*160ms*2026-06-05/test_wavs/2.wav"))

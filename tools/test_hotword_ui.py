@@ -97,6 +97,10 @@ def main():
             encoding="utf-8")
         words = root / "personal-words.txt"
         assert not words.exists(), "test needs a clean unmodified release package"
+        # Deliberately preserve a complete legacy vocabulary containing both hints
+        # and corrections. Opening the unified panel must not rewrite anything.
+        legacy="Claude\ncloud -> Claude\nCLAUDE\nskill\nscale -> skill\n!cloud storage\n"
+        words.write_text(legacy,encoding="utf-8")
         exe = root / "ouuutput.exe"
         env = {key: val for key, val in os.environ.items() if not key.startswith("OUUUTPUT_")}
         # The real compiled app uses a deterministic, silent test sidecar.
@@ -207,41 +211,62 @@ def main():
             tray = until(lambda: get_window(pid, "OuuutputTrayWnd"), 25)
             d = popup(pid, tray)
             assert read(d,101)=="" and read(d,102)==""
-            print("PASS hidden-start first-level button creates Fluent panel with visible style (private station)", flush=True)
+            assert contents()==legacy
+            print("PASS hidden-start unified Fluent panel visible style; legacy file untouched on open", flush=True)
+            # Both duplicate Claude entries appear as one row, with the correct
+            # word first and optional aliases second. skill is the next row.
+            click(d,305,282)
+            assert read(d,101)=="Claude" and read(d,102)=="cloud"
+            click(d,243,204)
+            click(d,305,322)
+            assert read(d,101)=="skill" and read(d,102)=="scale"
+            click(d,243,204)
+            assert contents()==legacy
+            print("PASS legacy repeated hint + correction displayed as one target row",flush=True)
             edit(d,101,"bad/word")
-            edit(d,102,"Claude")
+            edit(d,102,"")
             click(d,330,204)
-            assert not words.exists()
-            edit(d,101,"cloud")
-            edit(d,102,"Claude")
+            assert contents()==legacy
+            edit(d,101,"CLAUDE")
+            edit(d,102,"clod，CLOUD")
             click(d,330,204)
-            assert contents()=="cloud -> Claude"
+            assert contents()=="cloud -> Claude\nclod -> Claude\nscale -> skill\n!cloud storage"
             # Repeated click must raise the same dialog instead of silently ignoring it.
             g.ShowWindow(d,k.SW_HIDE)
             time.sleep(.3)
             assert not (g.GetWindowLong(d,k.GWL_STYLE)&k.WS_VISIBLE)
             assert popup(pid,tray)==d
             assert g.GetWindowLong(d,k.GWL_STYLE)&k.WS_VISIBLE
-            print("PASS hidden existing editor restored on repeated tray click", flush=True)
-            click(d,305,282)  # edit saved mapping
-            assert read(d,101)=="cloud" and read(d,102)=="Claude"
-            edit(d,102,"Claude Code")
-            click(d,330,204)
-            assert contents()=="cloud -> Claude Code"
+            print("PASS hidden existing unified editor restored on repeated tray click",flush=True)
             click(d,305,282)
-            edit(d,102,"Claude")
+            assert read(d,101)=="Claude" and read(d,102)=="cloud，clod"
+            click(d,243,204)
+            # Add additional skill aliases, not another correct-word row.
+            edit(d,101,"skill")
+            edit(d,102,"skil")
             click(d,330,204)
-            assert contents()=="cloud -> Claude"
-            click(d,188,80)   # hint tab
-            assert not (g.GetWindowLong(g.GetDlgItem(d,102),k.GWL_STYLE)&k.WS_VISIBLE)
+            assert contents()=="cloud -> Claude\nclod -> Claude\nscale -> skill\nskil -> skill\n!cloud storage"
             edit(d,101,"语音输入")
+            edit(d,102,"")
             click(d,330,204)
-            assert contents()=="cloud -> Claude\n语音输入"
-            click(d,307,80)   # protected phrase tab
-            edit(d,101,"cloud storage")
+            assert "语音输入" in contents().splitlines()
+            conflict=contents()
+            edit(d,101,"Other")
+            edit(d,102,"cloud")
             click(d,330,204)
-            assert contents()=="cloud -> Claude\n语音输入\n!cloud storage"
-            print("PASS paired English edit, Chinese hint, protected phrase, immediate persistence", flush=True)
+            assert contents()==conflict
+            print("PASS same target merged, multi-alias dedup, optional correct-only hint, conflict rejected",flush=True)
+            click(d,305,322)
+            assert read(d,101)=="skill" and read(d,102)=="scale，skil"
+            edit(d,102,"")
+            click(d,330,204)
+            assert "skill" in contents().splitlines() and "-> skill" not in contents()
+            click(d,285,80)
+            assert not (g.GetWindowLong(g.GetDlgItem(d,102),k.GWL_STYLE)&k.WS_VISIBLE)
+            edit(d,101,"public cloud")
+            click(d,330,204)
+            assert "!cloud storage" in contents().splitlines() and "!public cloud" in contents().splitlines()
+            print("PASS clearing optional aliases keeps hint; protected phrases independent",flush=True)
             click(d,368,28)
             until(lambda:not g.IsWindow(d))
         finally:
@@ -250,23 +275,25 @@ def main():
         try:
             tray = until(lambda: get_window(pid, "OuuutputTrayWnd"), 25)
             d=popup(pid,tray)
-            assert contents()=="cloud -> Claude\n语音输入\n!cloud storage"
+            assert set(contents().splitlines())=={"cloud -> Claude","clod -> Claude","skill","语音输入","!cloud storage","!public cloud"}
             click(d,305,282)
-            assert read(d,101)=="cloud" and read(d,102)=="Claude"
-            click(d,243,204)   # cancel editing
-            click(d,347,282)   # delete mapping
-            assert contents()=="语音输入\n!cloud storage"
-            click(d,188,80)
+            assert read(d,101)=="Claude" and read(d,102)=="cloud，clod"
+            click(d,243,204)
             click(d,347,282)
-            assert contents()=="!cloud storage"
-            click(d,307,80)
+            assert "Claude" not in contents()
+            click(d,347,282)  # next correct-word row: skill
+            assert "skill" not in contents().splitlines()
+            click(d,347,282)  # plain Chinese hint
+            assert set(contents().splitlines())=={"!cloud storage","!public cloud"}
+            click(d,285,80)
+            click(d,347,282)
             click(d,347,282)
             assert contents()==""
             click(d,368,28)
             until(lambda:not g.IsWindow(d))
-            print("PASS restart persistence, cancel/edit and individual delete", flush=True)
+            print("PASS restart, deleting one correct-word row removes all aliases and corresponding hint",flush=True)
             assert u.CountClipboardFormats()==0
-            print("PASS isolated clipboard untouched; no microphone", flush=True)
+            print("PASS isolated clipboard untouched; no microphone",flush=True)
         finally:
             stop(hp,pid)
 

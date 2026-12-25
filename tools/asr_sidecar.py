@@ -311,7 +311,9 @@ def _valid_term(word):
 def personal_preferences(path):
     """Plain line = native soft hint; alias -> target = explicit correction;
     !phrase = exception preserved verbatim. Never infer rules from history.
-    Only the target enters the recognizer's hotword graph.
+    Only the target enters the recognizer's hotword graph. Every alias target
+    automatically joins the native hints, once per case-folded correct word;
+    standalone hints are needed only for words without aliases.
     """
     hints, replacements, protected = {}, {}, {}
     conflicts = set()

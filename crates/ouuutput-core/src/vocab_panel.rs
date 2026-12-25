@@ -104,35 +104,125 @@ fn rect(l: f32, t: f32, r: f32, b: f32) -> RectF {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+struct Alias {
+    source: String,
+    // Exact prior target spelling is retained for legacy case variants. A
+    // deliberate edit of the correct word changes the casing for all aliases.
+    target: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Rule {
-    Correction(String, String),
-    Hint(String),
+    Word { target: String, aliases: Vec<Alias> },
     Keep(String),
 }
 impl Rule {
     fn kind(&self) -> usize {
         match self {
-            Self::Correction(..) => 0,
-            Self::Hint(..) => 1,
-            Self::Keep(..) => 2,
+            Self::Word { .. } => 0,
+            Self::Keep(_) => 1,
         }
     }
-    fn line(&self) -> String {
+    fn lines(&self) -> Vec<String> {
         match self {
-            Self::Correction(a, b) => format!("{a} -> {b}"),
-            Self::Hint(v) => v.clone(),
-            Self::Keep(v) => format!("!{v}"),
+            Self::Word { target, aliases } if aliases.is_empty() => vec![target.clone()],
+            Self::Word { aliases, .. } => aliases
+                .iter()
+                .map(|a| format!("{} -> {}", a.source, a.target))
+                .collect(),
+            Self::Keep(v) => vec![format!("!{v}")],
         }
     }
-    fn from_line(l: &str) -> Self {
-        if let Some(v) = l.strip_prefix('!') {
-            Self::Keep(v.to_owned())
-        } else if let Some((a, b)) = l.split_once(" -> ") {
-            Self::Correction(a.into(), b.into())
+    fn display_fields(&self) -> (String, String) {
+        match self {
+            Self::Word { target, aliases } => (
+                target.clone(),
+                aliases
+                    .iter()
+                    .map(|a| a.source.as_str())
+                    .collect::<Vec<_>>()
+                    .join("，"),
+            ),
+            Self::Keep(v) => (v.clone(), String::new()),
+        }
+    }
+}
+fn word_pos(rows: &[Rule], target: &str) -> Option<usize> {
+    rows.iter()
+        .position(|r| matches!(r,Rule::Word{target:t,..} if t.eq_ignore_ascii_case(target)))
+}
+fn merge_aliases(dst: &mut Vec<Alias>, src: Vec<Alias>) {
+    for a in src {
+        // A duplicate source to a different target (outside the same logical target)
+        // is not silently merged. Editor.save/normalize rejects the conflict.
+        if !dst.iter().any(|v| {
+            v.source.eq_ignore_ascii_case(&a.source) && v.target.eq_ignore_ascii_case(&a.target)
+        }) {
+            dst.push(a);
+        }
+    }
+}
+fn parse_rows(normalized: &str) -> Vec<Rule> {
+    let mut rows = Vec::new();
+    for line in normalized.lines() {
+        if let Some(v) = line.strip_prefix('!') {
+            rows.push(Rule::Keep(v.into()));
+            continue;
+        }
+        let (target, alias) = if let Some((source, target)) = line.split_once(" -> ") {
+            (
+                target,
+                Some(Alias {
+                    source: source.into(),
+                    target: target.into(),
+                }),
+            )
         } else {
-            Self::Hint(l.into())
+            (line, None)
+        };
+        if let Some(i) = word_pos(&rows, target) {
+            if let Rule::Word {
+                target: canonical,
+                aliases,
+            } = &mut rows[i]
+            {
+                if let Some(alias) = alias {
+                    if aliases.is_empty() {
+                        *canonical = target.into()
+                    }
+                    merge_aliases(aliases, vec![alias]);
+                }
+            }
+        } else {
+            rows.push(Rule::Word {
+                target: target.into(),
+                aliases: alias.into_iter().collect(),
+            });
         }
     }
+    rows
+}
+fn encode_rows(rules: &[Rule]) -> String {
+    rules
+        .iter()
+        .flat_map(Rule::lines)
+        .collect::<Vec<_>>()
+        .join("\r\n")
+}
+fn alias_sources(input: &str) -> Result<Vec<String>, &'static str> {
+    let mut out: Vec<String> = Vec::new();
+    if input.trim().is_empty() {
+        return Ok(out);
+    }
+    for s in input.split([',', '，', ';', '；']) {
+        if s.trim().is_empty() {
+            continue;
+        }
+        let v = vocabulary::term(s).ok_or("错误写法需 2～32 个汉字、字母、数字或空格。")?;
+        if !out.iter().any(|a| a.eq_ignore_ascii_case(&v)) {
+            out.push(v)
+        }
+    }
+    Ok(out)
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hit {
@@ -159,11 +249,11 @@ impl Model {
         let text = vocabulary::normalize(editor.initial.as_deref().unwrap_or(""))?;
         Ok(Self {
             editor,
-            rules: text.lines().map(Rule::from_line).collect(),
+            rules: parse_rows(&text),
             mode: 0,
             page: 0,
             editing: None,
-            status: "添加后立即保存，下次说话生效。".into(),
+            status: "正确词自动优先识别 · 错词可选".into(),
             error: false,
         })
     }
@@ -180,78 +270,144 @@ impl Model {
     fn clamp(&mut self) {
         self.page = self.page.min(self.pages() - 1)
     }
+    fn fail(&mut self, msg: &str) -> bool {
+        self.error = true;
+        self.status = msg.into();
+        false
+    }
     fn save(&mut self, candidate: Vec<Rule>) -> bool {
-        let text = candidate
-            .iter()
-            .map(Rule::line)
-            .collect::<Vec<_>>()
-            .join("\r\n");
-        match self.editor.save(&text) {
-            Ok(()) => {
-                // Read back the exact atomic committed representation (including dedup).
-                match vocabulary::read(&self.editor.path) {
-                    Ok(initial) => {
-                        self.rules = initial
-                            .as_deref()
-                            .unwrap_or("")
-                            .lines()
-                            .map(Rule::from_line)
-                            .collect();
-                        self.editor.initial = initial;
-                        self.editing = None;
-                        self.clamp();
-                        self.error = false;
-                        self.status = "已保存 · 下一句话生效".into();
-                        true
-                    }
-                    Err(_) => {
-                        self.error = true;
-                        self.status = "已写入，但无法核验。请重新打开。".into();
-                        false
-                    }
+        match self.editor.save(&encode_rows(&candidate)) {
+            Ok(()) => match vocabulary::read(&self.editor.path) {
+                Ok(initial) => {
+                    // The file is not rewritten on open: a legacy vocabulary is
+                    // only canonically serialized after an explicit Save/Delete.
+                    self.rules = parse_rows(initial.as_deref().unwrap_or(""));
+                    self.editor.initial = initial;
+                    self.editing = None;
+                    self.clamp();
+                    self.error = false;
+                    self.status = "已保存 · 下一句话生效".into();
+                    true
                 }
-            }
-            Err(e) => {
-                self.error = true;
-                self.status = if e.starts_with("每行") {
-                    "请填写 2～32 个字母、数字、汉字或空格。".into()
-                } else {
-                    e.into()
-                };
-                false
-            }
+                Err(_) => self.fail("已写入，但无法核验。请重新打开。"),
+            },
+            Err(e) => self.fail(if e.starts_with("每行") {
+                "请填写 2～32 个字母、数字、汉字或空格。"
+            } else {
+                e
+            }),
         }
     }
     fn add(&mut self, a: String, b: String) -> bool {
-        if a.trim().is_empty() || (self.mode == 0 && b.trim().is_empty()) {
-            self.error = true;
-            self.status = if self.mode == 0 {
-                "请同时填写错误词和正确词。"
+        let Some(target) = vocabulary::term(&a) else {
+            return self.fail(if self.mode == 0 {
+                "正确词需 2～32 个汉字、字母、数字或空格。"
             } else {
-                "请填写一个词或短语。"
-            }
-            .into();
-            return false;
-        }
-        let row = match self.mode {
-            0 => Rule::Correction(a, b),
-            1 => Rule::Hint(a),
-            _ => Rule::Keep(a),
+                "保留短语需 2～32 个汉字、字母、数字或空格。"
+            });
         };
         let mut next = self.rules.clone();
-        if let Some(i) = self.editing {
-            next[i] = row
-        } else {
-            next.push(row)
+        if self.mode == 1 {
+            if let Some(i) = self.editing {
+                next[i] = Rule::Keep(target)
+            } else {
+                next.push(Rule::Keep(target))
+            }
+            if self.save(next) {
+                self.page = self.pages() - 1;
+                return true;
+            } else {
+                return false;
+            }
         }
-        self.save(next)
+        let sources = match alias_sources(&b) {
+            Ok(v) => v,
+            Err(e) => return self.fail(e),
+        };
+        // Existing entry edits replace its aliases, with an empty optional
+        // field turning it into a plain hotword. New additions to the same
+        // correct word MERGE aliases rather than requiring a duplicate row.
+        let prior = self.editing.and_then(|i| match &self.rules[i] {
+            Rule::Word { target, aliases } => Some((target.clone(), aliases.clone())),
+            _ => None,
+        });
+        let mut aliases = Vec::new();
+        for source in sources {
+            let exact = prior.as_ref().and_then(|(old, original)| {
+                (old == &target)
+                    .then(|| {
+                        original
+                            .iter()
+                            .find(|a| a.source.eq_ignore_ascii_case(&source))
+                    })
+                    .flatten()
+            });
+            aliases.push(Alias {
+                source,
+                target: exact
+                    .map(|a| a.target.clone())
+                    .unwrap_or_else(|| target.clone()),
+            });
+        }
+        let edit_index = self.editing;
+        if let Some(i) = edit_index {
+            next.remove(i);
+        }
+        if let Some(i) = word_pos(&next, &target) {
+            if let Rule::Word {
+                target: existing,
+                aliases: dst,
+            } = &mut next[i]
+            {
+                if edit_index.is_none() {
+                    // Adding another alias to an existing word keeps the spelling
+                    // the user chose in the established record.
+                    for alias in &mut aliases {
+                        alias.target = existing.clone()
+                    }
+                    if aliases.is_empty()
+                        || aliases.iter().all(|a| {
+                            dst.iter().any(|v| {
+                                v.source.eq_ignore_ascii_case(&a.source)
+                                    && v.target.eq_ignore_ascii_case(&a.target)
+                            })
+                        })
+                    {
+                        self.error = false;
+                        self.status = "该热词已存在，无需重复输入。".into();
+                        self.page =
+                            self.indices().iter().position(|v| *v == i).unwrap_or(0) / PER_PAGE;
+                        return true;
+                    }
+                }
+                // When merging an explicitly renamed record, the exact spelling
+                // on each previously saved alias remains intact.
+                merge_aliases(dst, aliases);
+            }
+        } else {
+            let i = edit_index.unwrap_or(next.len()).min(next.len());
+            next.insert(
+                i,
+                Rule::Word {
+                    target: target.clone(),
+                    aliases,
+                },
+            );
+        }
+        if self.save(next) {
+            if let Some(i) = word_pos(&self.rules, &target) {
+                self.page = self.indices().iter().position(|v| *v == i).unwrap_or(0) / PER_PAGE;
+            }
+            return true;
+        }
+        false
     }
 }
 fn hit_regions(m: &Model) -> Vec<(RectF, Hit)> {
     let mut out = vec![(rect(W - 43., 15., W - 14., 43.), Hit::Close)];
-    for i in 0..3 {
-        let x = 15. + (W - 30.) / 3. * i as f32;
-        out.push((rect(x, 64., x + (W - 30.) / 3. - 4., 95.), Hit::Mode(i)));
+    for i in 0..2 {
+        let x = 15. + (W - 30.) / 2. * i as f32;
+        out.push((rect(x, 64., x + (W - 30.) / 2. - 4., 95.), Hit::Mode(i)));
     }
     if m.editing.is_some() {
         out.push((rect(W - 173., 190., W - 111., 219.), Hit::Cancel));
@@ -357,6 +513,16 @@ unsafe fn move_inputs(st: &mut State) {
                 0x14,
             );
             ShowWindow(h, if idx == 0 || dual { SW_SHOW } else { SW_HIDE });
+            let cue = wide(if idx == 0 {
+                if dual {
+                    "例如 Claude"
+                } else {
+                    "例如 cloud storage"
+                }
+            } else {
+                "例如 cloud、clod"
+            });
+            SendMessageW(h, 0x1501, 0, cue.as_ptr() as isize);
         }
     }
     let new = CreateFontW(
@@ -394,7 +560,7 @@ unsafe fn clear(st: &mut State) {
     st.model.editing = None;
 }
 unsafe fn edit_text(h: isize) -> String {
-    let mut b = [0u16; 80];
+    let mut b = vec![0u16; 2112];
     let n = GetWindowTextW(h, b.as_mut_ptr(), b.len() as i32).max(0) as usize;
     String::from_utf16_lossy(&b[..n])
 }
@@ -409,8 +575,7 @@ unsafe fn action(hwnd: isize, hit: Hit) {
                 st.model.page = 0;
                 st.model.error = false;
                 st.model.status = match mode {
-                    0 => "添加后立即保存，下次说话生效。",
-                    1 => "提高专有名词的识别倾向，不强制改字。",
+                    0 => "正确词自动优先识别 · 错词可选",
                     _ => "这些短语保留原样，不参与强制纠错。",
                 }
                 .into();
@@ -420,7 +585,6 @@ unsafe fn action(hwnd: isize, hit: Hit) {
             Hit::Save => {
                 if st.model.add(edit_text(st.edit[0]), edit_text(st.edit[1])) {
                     clear(st);
-                    st.model.page = st.model.pages() - 1;
                 }
             }
             Hit::Cancel => {
@@ -431,10 +595,7 @@ unsafe fn action(hwnd: isize, hit: Hit) {
             Hit::Edit(i) => {
                 if let Some(r) = st.model.rules.get(i).cloned() {
                     st.model.editing = Some(i);
-                    let (a, b) = match r {
-                        Rule::Correction(a, b) => (a, b),
-                        Rule::Hint(a) | Rule::Keep(a) => (a, String::new()),
-                    };
+                    let (a, b) = r.display_fields();
                     SetWindowTextW(st.edit[0], wide(&a).as_ptr());
                     SetWindowTextW(st.edit[1], wide(&b).as_ptr());
                     SetFocus(st.edit[0]);
@@ -631,9 +792,9 @@ unsafe fn paint(hwnd: isize, hdc: isize) {
             false,
             false,
         );
-        for (i, label) in ["纠正错词", "优先识别", "保留原词"].into_iter().enumerate() {
-            let x = 15. + (W - 30.) / 3. * i as f32;
-            let r = rect(x, 64., x + (W - 30.) / 3. - 4., 95.);
+        for (i, label) in ["自定义热词", "保留原词"].into_iter().enumerate() {
+            let x = 15. + (W - 30.) / 2. * i as f32;
+            let r = rect(x, 64., x + (W - 30.) / 2. - 4., 95.);
             p.button(
                 &mut hits,
                 r,
@@ -654,9 +815,7 @@ unsafe fn paint(hwnd: isize, hdc: isize) {
         p.txt(
             rect(23., 113., W - 23., 137.),
             if dual {
-                "把识别错的词配成正确词"
-            } else if st.model.mode == 1 {
-                "常用的人名、品牌或术语"
+                "只填正确词，就会自动优先识别"
             } else {
                 "不希望被自动改写的短语"
             },
@@ -668,9 +827,7 @@ unsafe fn paint(hwnd: isize, hdc: isize) {
         p.txt(
             rect(24., 134., 180., 149.),
             if dual {
-                "识别错误"
-            } else if st.model.mode == 1 {
-                "优先识别词"
+                "正确词语（必填）"
             } else {
                 "保留短语"
             },
@@ -682,7 +839,7 @@ unsafe fn paint(hwnd: isize, hdc: isize) {
         if dual {
             p.txt(
                 rect(200., 134., W - 23., 149.),
-                "正确词语",
+                "识别错误（可选）",
                 11.,
                 false,
                 c.muted,
@@ -703,7 +860,7 @@ unsafe fn paint(hwnd: isize, hdc: isize) {
         if dual {
             p.txt(
                 rect(179., 147., 196., 181.),
-                "→",
+                "＋",
                 15.,
                 true,
                 c.accent,
@@ -714,6 +871,16 @@ unsafe fn paint(hwnd: isize, hdc: isize) {
                 6.,
                 input,
                 Some(c.card_border),
+            );
+        }
+        if dual && st.model.editing.is_none() {
+            p.txt(
+                rect(24., 190., W - 111., 219.),
+                "多个错词用逗号分开",
+                10.5,
+                false,
+                c.muted,
+                Align::Left,
             );
         }
         if st.model.editing.is_some() {
@@ -775,33 +942,35 @@ unsafe fn paint(hwnd: isize, hdc: isize) {
                 Some(c.card_border),
             );
             match &st.model.rules[i] {
-                Rule::Correction(a, b) => {
+                Rule::Word { target, aliases } => {
                     p.txt(
-                        rect(24., y + 1., 139., y + 35.),
-                        &short(a, 13),
-                        12.,
-                        false,
-                        c.muted,
-                        Align::Left,
-                    );
-                    p.txt(
-                        rect(139., y + 1., 160., y + 35.),
-                        "→",
-                        12.,
-                        true,
-                        c.accent,
-                        Align::Center,
-                    );
-                    p.txt(
-                        rect(164., y + 1., W - 104., y + 35.),
-                        &short(b, 14),
-                        12.,
+                        rect(24., y + 1., W - 104., y + 20.),
+                        &short(target, 26),
+                        12.3,
                         true,
                         c.ink,
                         Align::Left,
                     );
+                    let detail = if aliases.is_empty() {
+                        "仅优先识别".into()
+                    } else {
+                        let list = aliases
+                            .iter()
+                            .map(|a| a.source.as_str())
+                            .collect::<Vec<_>>()
+                            .join("、");
+                        format!("{} 个纠错 · {}", aliases.len(), list)
+                    };
+                    p.txt(
+                        rect(24., y + 19., W - 104., y + 35.),
+                        &short(&detail, 29),
+                        10.5,
+                        false,
+                        c.muted,
+                        Align::Left,
+                    );
                 }
-                Rule::Hint(a) | Rule::Keep(a) => p.txt(
+                Rule::Keep(a) => p.txt(
                     rect(24., y + 1., W - 103., y + 35.),
                     &short(a, 28),
                     12.,
@@ -1141,12 +1310,12 @@ fn run(path: PathBuf) -> Result<(), String> {
                 return Err("cannot create edit controls".into());
             }
             st.edit[i] = e;
-            SendMessageW(e, 0xc5, 32, 0);
+            SendMessageW(e, 0xc5, if i == 0 { 32 } else { 2111 }, 0);
             SendMessageW(e, 0xd3, 3, 0);
             let cue = wide(if i == 0 {
-                "例如 cloud"
-            } else {
                 "例如 Claude"
+            } else {
+                "例如 cloud、clod"
             });
             SendMessageW(e, 0x1501, 0, cue.as_ptr() as isize);
         }
@@ -1189,9 +1358,68 @@ fn run(path: PathBuf) -> Result<(), String> {
 mod tests {
     use super::*;
     #[test]
+    fn legacy_rows_merge_without_rewriting_and_group_changes_are_atomic() {
+        let path =
+            std::env::temp_dir().join(format!("ouuutput-unified-{}.txt", std::process::id()));
+        let old="Claude\ncloud -> Claude\nCLAUDE\nskill\nscale -> skill\nscil -> Skill\n!cloud storage\n";
+        std::fs::write(&path, old).unwrap();
+        let initial = vocabulary::read(&path).unwrap();
+        let mut m = Model::new(Editor {
+            path: path.clone(),
+            initial,
+            reference: String::new(),
+        })
+        .unwrap();
+        assert_eq!(m.indices().len(), 2);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+        assert_eq!(
+            m.rules[0].display_fields(),
+            ("Claude".into(), "cloud".into())
+        );
+        assert_eq!(
+            m.rules[1].display_fields(),
+            ("skill".into(), "scale，scil".into())
+        );
+        // One further mistaken spelling of the same target merges, not duplicates.
+        assert!(m.add("CLAUDE".into(), "clod，CLOUD".into()));
+        assert_eq!(m.indices().len(), 2);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("clod -> Claude") && saved.contains("scil -> Skill"));
+        assert!(!saved
+            .lines()
+            .any(|line| line == "Claude" || line == "skill" || line == "CLAUDE"));
+        assert!(!m.add("Other".into(), "cloud".into())); // globally conflicting source
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+        m.editing = Some(0);
+        assert!(m.add("Claude".into(), "".into())); // remove all aliases, keep hint
+        let plain = std::fs::read_to_string(&path).unwrap();
+        assert!(plain.lines().any(|line| line == "Claude"));
+        assert!(!plain.contains("cloud -> Claude") && !plain.contains("clod -> Claude"));
+        let mut next = m.rules.clone();
+        next.remove(0);
+        assert!(m.save(next));
+        let deleted = std::fs::read_to_string(&path).unwrap();
+        assert!(!deleted.lines().any(|line| line == "Claude") && !deleted.contains("-> Claude"));
+        assert!(deleted.contains("scil -> Skill") && deleted.contains("!cloud storage"));
+        std::fs::remove_file(&path).unwrap();
+    }
+    #[test]
+    fn optional_alias_validation_and_dedup() {
+        assert_eq!(alias_sources("").unwrap(), Vec::<String>::new());
+        assert_eq!(
+            alias_sources("cloud，CLOUD; clod, ").unwrap(),
+            vec!["cloud", "clod"]
+        );
+        assert!(alias_sources("bad/word").is_err());
+        let rows =
+            parse_rows(&vocabulary::normalize("Skill\nscale -> skill\nscil -> Skill").unwrap());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(encode_rows(&rows), "scale -> skill\r\nscil -> Skill");
+    }
+    #[test]
     fn rule_roundtrip_and_scaling() {
         for v in ["cloud -> Claude", "Claude", "!cloud storage"] {
-            assert_eq!(Rule::from_line(v).line(), v);
+            assert_eq!(encode_rows(&parse_rows(v)), v);
         }
         for (dpi, w, h) in [
             (96, 1024, 768),

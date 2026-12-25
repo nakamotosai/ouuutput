@@ -126,6 +126,34 @@ class TextContract(unittest.TestCase):
             path.write_text("cloud -> Claude\nCLOUD -> Other", encoding="utf8")
             self.assertIsNone(asr.compile_corrections(asr.personal_preferences(path)))
 
+    def test_unified_target_hints_aliases_and_deletion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "personal-words.txt"
+            # User entered correct word once in the UI; file only needs aliases.
+            path.write_text("cloud -> Claude\nclod -> Claude\nscale -> skill\n!cloud storage", encoding="utf8")
+            prefs = asr.personal_preferences(path)
+            self.assertEqual(prefs[0], ["CLAUDE", "SKILL"])
+            self.assertEqual(asr.stream_hints(path, None, False), "CLAUDE/SKILL")
+            self.assertEqual(xasr_vocab.encode(asr.stream_hints(path, None, False)), "CLAUDE/SKILL")
+            rules = asr.compile_corrections(prefs)
+            self.assertEqual(asr.render_text("CLOD", use_itn=False, final=True, corrections=rules), "Claude")
+            self.assertEqual(asr.render_text("SCALE", use_itn=False, final=True, corrections=rules), "skill")
+            self.assertEqual(asr.render_text("CLOUD STORAGE", use_itn=False, final=True, corrections=rules), "cloud storage")
+            # Legacy duplicates are semantically identical, not stronger hints.
+            path.write_text("Claude\nCLAUDE\ncloud -> Claude\nclod -> Claude\nskill\nscale -> skill\n!cloud storage", encoding="utf8")
+            self.assertEqual(asr.personal_preferences(path), prefs)
+            # Removing aliases with target retained => native hint only.
+            path.write_text("Claude\nscale -> skill\n!cloud storage", encoding="utf8")
+            self.assertEqual(asr.stream_hints(path, None, False), "CLAUDE/SKILL")
+            self.assertEqual(asr.apply_corrections("cloud", asr.compile_corrections(asr.personal_preferences(path))), "cloud")
+            # Deleting whole correct-word entry => neither hint nor aliases.
+            path.write_text("scale -> skill\n!cloud storage", encoding="utf8")
+            self.assertEqual(asr.stream_hints(path, None, False), "SKILL")
+            self.assertEqual(asr.apply_corrections("clod", asr.compile_corrections(asr.personal_preferences(path))), "clod")
+            path.write_text("", encoding="utf8")
+            self.assertIsNone(asr.stream_hints(path, None, False))
+            self.assertIsNone(asr.compile_corrections(asr.personal_preferences(path)))
+
     def test_runtime_vocabulary_is_per_phrase_and_removable(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = pathlib.Path(tmp) / "personal-words.txt"

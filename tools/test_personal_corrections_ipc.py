@@ -8,7 +8,7 @@ model=next((root/"models").glob("*160ms*2026-06-05"))
 punct=next((root/"models").glob("*ct-transformer*2024-04-12*"))
 with tempfile.TemporaryDirectory(prefix="ouuutput-strong-ipc-") as tmp:
     words=Path(tmp)/"personal-words.txt"
-    words.write_text("Claude\ncloud -> Claude\n!cloud storage\n!cloud computing\n!public cloud\n",encoding="utf8")
+    words.write_text("cloud -> Claude\nclod -> Claude\n!cloud storage\n!cloud computing\n!public cloud\n",encoding="utf8")
     proc=subprocess.Popen([str(root/"runtime/python.exe"), "-u","-B","-X","utf8",str(root/"tools/asr_sidecar.py"), "--model-dir",str(model),"--punct-dir",str(punct),"--personal-words",str(words),"--threads","1","--punct-mode","space","--no-ctx-bias"], stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,encoding="utf8",env=dict(os.environ,PYTHONIOENCODING="utf-8"))
     try:
         ready=json.loads(proc.stdout.readline());assert ready["type"]=="ready",ready
@@ -18,7 +18,7 @@ with tempfile.TemporaryDirectory(prefix="ouuutput-strong-ipc-") as tmp:
             result=json.loads(proc.stdout.readline());assert result["type"]=="rendered",result
             return result["text"]
         # Exact word from the observed ASR raw trace, no user speech replay.
-        for raw, want in [("CLOUD","Claude"),("我让 CLOUD 写代码","Claude"),("CLOUD STORAGE","cloud storage"),("CLOUD COMPUTING","cloud computing"),("PUBLIC CLOUD","public cloud"),("CLOUDFLARE","Cloudflare"),("cloud.com","cloud.com")]:
+        for raw, want in [("CLOUD","Claude"),("CLOD","Claude"),("我让 CLOUD 写代码","Claude"),("CLOUD STORAGE","cloud storage"),("CLOUD COMPUTING","cloud computing"),("PUBLIC CLOUD","public cloud"),("CLOUDFLARE","Cloudflare"),("cloud.com","cloud.com")]:
             got=send(raw);assert want in got,(raw,got,want)
             if raw in ("CLOUD STORAGE","CLOUD COMPUTING","PUBLIC CLOUD","CLOUDFLARE","cloud.com"): assert "Claude" not in got,(raw,got)
             print("PASS real IPC",raw,"=>",got)

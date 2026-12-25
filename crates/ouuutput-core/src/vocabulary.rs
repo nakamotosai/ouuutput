@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 pub const FILE: &str = "personal-words.txt";
-fn term(value: &str) -> Option<String> {
+pub(crate) fn term(value: &str) -> Option<String> {
     let word = value.trim();
     if !(2..=32).contains(&word.chars().count())
         || !word.chars().all(|c| {
@@ -52,6 +52,16 @@ pub(crate) fn normalize(text: &str) -> Result<String, &'static str> {
             return Err("最多可保存 64 条。请删去不常用的词再保存。");
         }
     }
+    // An explicit correction already inserts its correct target into the
+    // native ASR hint graph. Drop redundant standalone hints, including legacy
+    // copies differing only in ASCII case; do not alter alias output spelling.
+    words.retain(|line| {
+        line.starts_with('!')
+            || line.contains(" -> ")
+            || !aliases
+                .iter()
+                .any(|(_, target)| target.eq_ignore_ascii_case(line))
+    });
     Ok(words.join("\r\n"))
 }
 
@@ -123,9 +133,13 @@ mod tests {
     fn explicit_corrections_and_exceptions() {
         assert_eq!(
             normalize("Claude\n cloud->Claude\n!cloud storage\n云 测试 -> 云端").unwrap(),
-            "Claude\r\ncloud -> Claude\r\n!cloud storage\r\n云 测试 -> 云端"
+            "cloud -> Claude\r\n!cloud storage\r\n云 测试 -> 云端"
         );
         assert!(normalize("cloud -> Claude\nCLOUD -> Other").is_err());
+        assert_eq!(
+            normalize("skill\nSKILL\nscale -> skill\nskil -> skill\n!scale up").unwrap(),
+            "scale -> skill\r\nskil -> skill\r\n!scale up"
+        );
         for bad in [
             "cloud -> ",
             "a -> Claude",

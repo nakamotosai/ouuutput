@@ -1,7 +1,7 @@
 # ouuutput — low-latency, fully local voice input for Windows
 
 `ouuutput` turns speech into text at the caret of whatever window you are typing in.
-> [Windows x64 v0.4.9](https://github.com/nakamotosai/ouuutput/releases/tag/v0.4.9): a redesigned native Fluent editor pairs each mistaken word with the intended correction; soft hints and protected phrases are separate tabs. Live revisions render inside the always-on-top floating HUD alongside the ambient Halo/Orb/Ring animation, then deliver the final sentence in one shot without cross-process UIA gating. Ship the CLI and the Python sidecar together. See [delivery behavior and tests](docs/REVISION-SAFETY.md).
+> [Windows x64 v0.4.10](https://github.com/nakamotosai/ouuutput/releases/tag/v0.4.10): one unified hotword per correct term; optional mistaken spellings add corrections automatically, while protected phrases remain separate. Live revisions render inside the always-on-top floating HUD alongside the ambient Halo/Orb/Ring animation, then deliver the final sentence in one shot without cross-process UIA gating. Ship the CLI and the Python sidecar together. See [delivery behavior and tests](docs/REVISION-SAFETY.md).
 
 Hold a hotkey, speak, release — words appear as you talk, with automatic punctuation
 and digit normalization. Speech recognition and punctuation run entirely on your CPU;
@@ -67,7 +67,7 @@ Copy `ouuutput.conf.example` to `ouuutput.conf` (and optionally `hotwords.exampl
 
 ## Vocabulary, spacing and privacy
 
-Right-click the tray icon and choose **自定义热词** (Custom hotwords) directly in the main panel. Add terms such as Claude, names or technical vocabulary. Use the correction tab to enter a mistaken word (cloud) and the intended word (Claude) in the two separate fields, then click Add. Edit or delete any saved row. Use the soft-hint tab for names and the protected-phrase tab for literal phrases such as cloud storage. Each change saves immediately for the next utterance. Only configured aliases are corrected, as whole words/phrases. Keep `personal-words.txt` private. This does not train the model, inspect historical logs or observe corrections made in other apps.
+Right-click the tray icon and choose **自定义热词** (Custom hotwords) directly in the main panel. Add terms such as Claude, names or technical vocabulary. Enter the desired term (Claude) once to bias native recognition. Optionally enter mistaken spellings (cloud, clod) in the second field, separated by commas, to correct exact aliases. Existing duplicate hints and corrections are grouped by the desired term. Clearing the optional aliases keeps the hint; deleting the entire row removes both. Use the protected-phrase tab for literal phrases such as cloud storage. Each change saves immediately for the next utterance. Keep `personal-words.txt` private. This does not train the model, inspect historical logs or observe corrections made in other apps.
 
 Leading and trailing spaces are independent. In standard Edit/RichEdit controls a known line start or existing separator suppresses the prefix; other controls honor the switch even if the caret cannot be queried. Successful delivery leaves the clipboard unchanged. Fallback and manual copies contain the transcription, without added outer spaces.
 

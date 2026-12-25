@@ -137,8 +137,8 @@ def main():
         assert conf_value(conf, "halo_opacity") == "0.98", f"halo_opacity={conf_value(conf, 'halo_opacity')}"
         print("[PASS] 流光调参胶囊（范围/流速/浓淡）全部实时生效并落盘")
 
-        # 6. 点击「排版与断句细节」折叠抽屉（y=371dp），确认面板内展开
-        click_dp(menu_hwnd, scale, 170.0, 381.0)
+        # 6. 点击「排版与断句细节」折叠抽屉（常用卡片新增热词按钮后，y=415dp），确认面板内展开
+        click_dp(menu_hwnd, scale, 170.0, 415.0)
         time.sleep(0.2)
         _, h_exp = win_rect(menu_hwnd)
         assert h_exp > h_halo + 120 * scale, f"期望抽屉展开: h_exp={h_exp}, h_halo={h_halo}"

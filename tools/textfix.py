@@ -140,6 +140,12 @@ KEEP_UPPER = {
     # 只收「全大写才是规范写法、且不会跟普通英文词撞车」的 —— US 故意不收:
     # 它有代词 us 的歧义,模型吐 `LET US GO` 时会被保成 `let US go`。
     "NASA", "USA", "EU", "ISO", "VS", "ML", "CI", "CD", "JS", "TS",
+    # Public technical units/abbreviations; lowercasing these changes
+    # conventional notation (GB bytes vs gb, RGB display color model).
+    "KB", "MB", "GB", "TB", "PB", "FPS", "DPI", "PPI", "RGB", "HDR", "SDR",
+    "HDMI", "RTX", "GTX", "RX", "EP", "OLED", "LCD", "LED", "BGM", "UHD",
+    "HD", "FHD", "QHD", "VR", "AR", "XR", "HEVC", "AVC", "AAC", "FLAC",
+    "SRT", "VTT", "MIDI", "WAV", "PNG", "JPEG", "GIF", "AVIF", "APNG",
 }
 
 # 专有名词 / 品牌 / 工具:全大写出现时还原成规范写法(键一律小写)
@@ -252,7 +258,7 @@ _FILE_EXT = {
     "whl", "mp3", "mp4", "wav", "ttf", "otf", "woff", "pem", "key", "bak",
 }
 # 「名字.后缀」整体:`AGENTS.MD` / `SAAAI.COM`。只在后缀在两张表里时才处理。
-_DOTTED = re.compile(r'(?<![A-Za-z0-9])([A-Za-z][A-Za-z0-9]*)\.([A-Za-z]{2,10})(?![A-Za-z0-9])')
+_DOTTED = re.compile(r'(?<![A-Za-z0-9])([A-Za-z0-9][A-Za-z0-9]*)\.([A-Za-z]{2,10})(?![A-Za-z0-9])')
 
 
 def dotted_names(t, hold):

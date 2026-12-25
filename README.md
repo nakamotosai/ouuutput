@@ -1,8 +1,8 @@
 # ouuutput 输入法 —— 低延迟、全本地的语音输入法
 
-**Windows 10/11 x64** · **MIT License** · **Rust 主体 + Python ASR 子进程** · 版本 `0.4.12`
+**Windows 10/11 x64** · **MIT License** · **Rust 主体 + Python ASR 子进程** · 版本 `0.4.13`
 
-> **0.4.12：正确词就是你填写的原样拼写。已经设置的错词可被明确登记的复合热词自动继承，不必重复填写；不同大小写冲突须明确编辑，不会静默改写。下一句生效，完全离线。**
+> **0.4.13：数字和技术字母组合按标准格式输出，例如「三D打印机」→「3D打印机」、「一零八零P」→「1080p」、「三点五GB」→「3.5GB」、「MP四文件」→「MP4文件」。保留普通中文、域名与用户正确词的精确写法。**
 > 说话中在悬浮 HUD 实时展示并修订识别文字，同时保留全屏流光/声波/白环动画并始终置顶在终端及应用窗口之上；松手定稿后直接一次性写入原窗口（目标窗口 0 退格），正常上屏不覆盖系统剪贴板，仅在切窗、手工打断或投递失败时自动复制到剪贴板兜底。[行为说明及离线回归](docs/REVISION-SAFETY.md)
 
 按住热键说话，松开定稿上屏；自带自动标点、阿拉伯数字归一化和热词。
@@ -25,8 +25,8 @@
 
 | 项 | 值 |
 |---|---|
-| 版本 | `0.4.12` |
-| 发布 | [GitHub Release v0.4.12](https://github.com/nakamotosai/ouuutput/releases/tag/v0.4.12)（Windows x64 便携包与 SHA-256） |
+| 版本 | `0.4.13` |
+| 发布 | [GitHub Release v0.4.13](https://github.com/nakamotosai/ouuutput/releases/tag/v0.4.13)（Windows x64 便携包与 SHA-256） |
 | 官网 | [https://input.ouuut.com/](https://input.ouuut.com/)（下载链接如仍为旧版，请以本次 GitHub Release 为准） |
 | 说明 | [上屏行为与离线回归](docs/REVISION-SAFETY.md) · [更新记录](CHANGELOG.md) |
 

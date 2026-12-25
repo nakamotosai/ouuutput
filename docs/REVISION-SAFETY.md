@@ -1,14 +1,20 @@
 # 上屏策略、焦点保护与离线回归
 
-以下说明适用于 `v0.4.12`。请从同一版代码取得 Rust 主程序与 `tools/asr_sidecar.py`、`tools/itn.py`，不要只替换单侧。
+以下说明适用于 `v0.4.13`。请从同一版代码取得 Rust 主程序与 `tools/asr_sidecar.py`、`tools/itn.py`，不要只替换单侧。
 
 ## 自定义热词的字面输出契约
 
 - 正确词是输出唯一真相源，原生提示和自动派生的读法只用于匹配。大小写、内部空格、技术符号均不改变；独立目标优先于推断目标，同音歧义不随机选择；保留短语覆盖自动规则。
 - 已登记复合词可继承明确配置的分隔符组件别名，至多一轮、每目标有限候选；未登记复合词和域名不继承，不修改个人词库。独立热词定稿在标点插入前匹配，避免多余句点；一般文本仍经过正常排版并最后输出精确词。
-- 实测入口：`tools/test_text_contract.py`、`tools/test_personal_corrections_ipc.py --package dist/ouuutput-0.4.12-win64`、`tools/test_hotword_ui.py --package dist/ouuutput-0.4.12-win64`。
+- 实测入口：`tools/test_text_contract.py`、`tools/test_personal_corrections_ipc.py --package dist/ouuutput-0.4.13-win64`、`tools/test_hotword_ui.py --package dist/ouuutput-0.4.13-win64`。
 
-## 上屏策略（`v0.4.12`）
+## 技术数字正文契约
+
+- tools/itn.py 只转换有明确技术意义的数字/字母组合（标准分辨率、型号、版本、技术单位或有语境的编号）。新规则仅限明确白名单及边界，不改变普通中文数词和地址；不猜测含义不清的型号或任意同音词。
+- 用户显式热词和保护词跨度在 ITN 内暂时屏蔽、在标点前恢复；终稿在格式化后保持用户手填目标字面。通用技术归一用于匹配和排版，不向个人词库写入推断。纯技术标识按字面输出，不额外补句点。
+- 测试包括合成公开格式、正负控、真实标点和 ASR IPC；本地日志中的原始语句不得提交 Git 或外发，避免把转写文字当成语音真值。
+
+## 上屏策略（`v0.4.13`）
 
 ### 默认模式：HUD 实时流式修订 → 松手一次直投（`stream = false`）
 

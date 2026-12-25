@@ -11,14 +11,16 @@
 
 import re
 import sys
+import unicodedata
 
 # 「常见英文词」白名单借 textfix 那一份(别抄两遍,两份迟早会漂)。
 # 它用来区分「型号/版本」(MP / V / GPT)和「普通英文词」(hello / world):
 # 只有前者才跟后面的汉字数字并成阿拉伯数字。
 try:
-    from textfix import COMMON_WORDS as _COMMON_WORDS
+    from textfix import COMMON_WORDS as _COMMON_WORDS, _TLD, _FILE_EXT
 except Exception:                       # 拿不到就整条规则不动(宁可少改,不可改错)
     _COMMON_WORDS = set()
+    _TLD = _FILE_EXT = set()
 
 _CN_MAP = {
     '零': 0, '〇': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4,
@@ -234,7 +236,7 @@ def _unit(g):
 # 顺序讲究:长词排在短词前面(身份证号 先于 身份证、订单号 先于 单号)。
 _CUES = ('验证码|校验码|识别码|取件码|激活码|提货码|付款码|密码|口令|'
          '身份证号|身份证|订单号|流水号|单号|编号|号码|工号|学号|卡号|'
-         '手机号|电话|座机|车牌号|车牌|房间号|座位号|门牌号|邮编')
+         '手机号|电话|座机|车牌号|车牌|房间号|座位号|门牌号|版本号|邮编')
 
 
 def _after_cue(g):
@@ -287,6 +289,235 @@ def _model_num(g):
     run = _ndigits(digits)
     return None if run is None else '%s%s' % (word, run)
 
+
+
+# --- Explicit technical number/letter grammar ---------------------------------
+# The native ASR emits Han numerals and spaced Latin spellings (e.g. 三 D,
+# 一零八零 P, MP 四). Normalize clearly technical structures in BOTH directions,
+# not arbitrary Chinese numbers adjacent to an English word.
+_TECH_DIGITS = _NU + '幺0123456789０１２３４５６７８９'
+_TECH_DIGIT_TAIL = _ND + '0123456789０１２３４５６７８９'
+_TECH_INTEGER = r'[' + _TECH_DIGITS + r']{1,12}'
+_TECH_NUMBER = (_TECH_INTEGER + r'(?:[ \t]*[点.．][ \t]*['
+                + _TECH_DIGIT_TAIL + r']{1,8})?')
+_TECH_LEFT = r'(?<![A-Za-zＡ-Ｚａ-ｚ0-9０-９_@+#.\-' + _NU + r'幺])'
+_TECH_RIGHT = r'(?![A-Za-zＡ-Ｚａ-ｚ0-9０-９_@+#\-' + _NU + r'幺]|[.．][A-Za-zＡ-Ｚａ-ｚ0-9０-９])'
+# For a Latin-first token, the number may be followed by normal Han prose.
+# Guard the numeral as well, so the engine cannot backtrack into its middle.
+_LABEL_CONTEXT = re.compile(r'(?:方案|候选|编号|型号|代码|标签|出口|档位|按键|纸张|版本|任务|镜头|图|第|组|类型|目录)\s*$')
+_LABEL_TAIL = re.compile(r'\s*(?:版本|型号|方案|编号|号|档|组|类|项|纸|型|规格|出口|按键|文件|目录|镜头|图|任务|路线)')
+_GRAMMAR_TAIL = re.compile(r'[ \t]*(?:个|张|位|名|台|件|份|本|条|次|遍|段|页|年|月|日|天|岁|小时|分钟|秒|分|元|块钱|点|起|样|下|会儿|直|定|线|行|部|所|人|种|本身|定要|一模一样)')
+_RESOLUTIONS = {144, 240, 288, 360, 480, 540, 576, 600, 704, 720, 736, 768, 864, 900, 960, 1024,
+                1080, 1200, 1280, 1440, 1536, 1600, 1920, 2048, 2160, 2560,
+                2880, 3200, 3840, 4320, 5120, 7680}
+# Case is part of the format of conventional technical units, not a guess
+# about the content. A bare P is only a supported-resolution abbreviation.
+_SUFFIXES = {
+    "D":"D", "P":"p", "K":"K", "G":"G", "M":"M", "T":"T",
+    "B":"B", "S":"s", "C":"C", "A":"A", "X":"x",
+    "KB":"KB", "MB":"MB", "GB":"GB", "TB":"TB", "PB":"PB",
+    "KIB":"KiB", "MIB":"MiB", "GIB":"GiB", "TIB":"TiB",
+    "HZ":"Hz", "KHZ":"kHz", "MHZ":"MHz", "GHZ":"GHz",
+    "FPS":"FPS", "BPS":"bps", "KBPS":"kbps", "MBPS":"Mbps", "GBPS":"Gbps",
+    "MM":"mm", "CM":"cm", "KM":"km", "KG":"kg",
+    "W":"W", "V":"V", "MAH":"mAh", "WH":"Wh", "KWH":"kWh",
+    "MS":"ms", "NS":"ns", "PX":"px", "DPI":"DPI", "PPI":"PPI",
+    "TI":"Ti",
+}
+_PREFIXES = {
+    "GPT":"GPT", "MP":"MP", "H":"H", "USB":"USB", "HDMI":"HDMI",
+    "RTX":"RTX", "GTX":"GTX", "RX":"RX", "IPV":"IPv", "ISO":"ISO",
+    "EP":"EP", "V":"V", "I":"i",
+}
+_LABELS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+
+
+def _spell_options(words):
+    """Recognize contiguous, separated, ASCII or fullwidth Latin letters."""
+    def one(w):
+        return r'[ \t]*'.join('['+c+chr(ord(c)+0xfee0)+']' for c in w)
+    return '(?:'+'|'.join(one(w) for w in sorted(words,key=lambda w:(-len(w),w)))+')'
+
+
+def _ascii_word(word):
+    return ''.join(unicodedata.normalize('NFKC',word).split()).upper()
+
+
+def _technical_integer(text):
+    text=unicodedata.normalize('NFKC',text)
+    if text.isascii() and text.isdecimal():
+        return text
+    if all(c in _ND_MAP for c in text):
+        return _ndigits(text)
+    if not all(c in _CN_MAP or c in _SMALL or c in _BIG for c in text):
+        return None
+    # Do not guess elided tens in colloquial "一百五", or malformed unit
+    # sequences. Numeric code speech normally uses full units or digit reads.
+    if re.search(r'[百千万亿][一二两三四五六七八九]$',text):
+        return None
+    if any(text.count(c)>1 for c in '十百千万亿') or re.search(r'[十百千万亿][十百千万亿]',text):
+        return None
+    v=cn2num(text)
+    return str(v) if v is not None and 0 <= v <= 10**12 else None
+
+
+def _technical_number(text):
+    text=unicodedata.normalize('NFKC',text).replace(' ','').replace('\t','')
+    parts=re.split('[点.]',text)
+    if len(parts)>2:return None
+    head=_technical_integer(parts[0])
+    if head is None:return None
+    if len(parts)==1:return head
+    tail=parts[1]
+    if not tail or not all(c in _ND_MAP or c.isascii() and c.isdecimal() for c in tail):
+        return None
+    return head+'.'+''.join(str(_ND_MAP[c]) if c in _ND_MAP else c for c in tail)
+
+
+_TECH_SUFFIX_RE = re.compile(
+    _TECH_LEFT + r'(?P<number>'+_TECH_NUMBER+r')[ \t]*(?P<unit>'+
+    _spell_options(_SUFFIXES)+r')'+_TECH_RIGHT,re.I)
+_TECH_PREFIX_RE = re.compile(
+    _TECH_LEFT + r'(?P<prefix>'+_spell_options(set(_PREFIXES)|_LABELS)+r')[ \t]*'
+    + r'(?P<number>'+_TECH_NUMBER+r')'
+    + r'(?:[ \t]*(?P<o>[oOｏＯ]))?'
+    + _TECH_RIGHT,re.I)
+
+
+def _suffix_value(m):
+    number=_technical_number(m['number'])
+    unit=_ascii_word(m['unit'])
+    if number is None:return None
+    integer=number.isdecimal()
+    # Standard dimension words and progressive-video resolutions, not an
+    # arbitrary letter after a Chinese word or a component of a domain.
+    if unit=='D' and not (integer and 1 <= int(number) <= 99):return None
+    if unit=='P' and not (integer and int(number) in _RESOLUTIONS):return None
+    if unit=='TI' and not (integer and 100 <= int(number) <= 9999):return None
+    if unit=='TI':return number+' Ti'
+    # Single-letter symbols with normal non-technical interpretations
+    # require context, unlike unequivocal multi-letter units.
+    before=m.string[:m.start()];after=m.string[m.end():]
+    near=before[-12:] + after[:12]
+    whole=not before.strip() and not after.strip(_WHOLE_EDGE)
+    if unit=='C' and not (number=='3' and (whole or re.search(r'认证|标志|标准|证书|数码|电子|配件|产品',near))):
+        return None
+    if unit=='B' and not (whole or re.search(r'模型|参数|内存|字节|容量|体积|大小',near)):
+        return None
+    if unit=='S' and not (whole or re.search(r'时长|持续|延迟|播放|视频|动画|片段|帧|秒',near)):
+        return None
+    if unit=='A' and not (whole or re.search(r'电流|电源|充电|输出|景区|级|电压',near)):
+        return None
+    if unit=='X' and not (whole or re.search(r'倍率|变焦|放大|缩放|倍速',near)):
+        return None
+    return number+_SUFFIXES[unit]
+
+
+def _prefix_value(m,text):
+    prefix=_ascii_word(m['prefix'])
+    number=_technical_number(m['number'])
+    if number is None:return None
+    before,after=text[:m.start()],text[m.end():]
+    integer=number.isdecimal()
+    whole=not before.strip(' \t') and not after.strip(_WHOLE_EDGE)
+    # Words after the number like 三个/三张/三年 and 一起/一下/一样 are
+    # ordinary Chinese prose, not version labels. Do not override them.
+    if _GRAMMAR_TAIL.match(after):return None
+    if m['o']:
+        if prefix!='GPT' or not integer or int(number)!=4:return None
+        return 'GPT-4o'
+    if prefix=='GPT':
+        if integer and not (1 <= int(number) <= 99):return None
+    elif prefix=='MP':
+        if not integer or int(number) not in (2,3,4):return None
+    elif prefix=='H':
+        if not integer or int(number) not in (1,2,3,4,264,265,266):return None
+    elif prefix=='IPV':
+        if number not in ('4','6'):return None
+    elif prefix=='I':
+        if number not in ('3','5','7','9') or not (whole or _LABEL_CONTEXT.search(before) or re.match(r'\s*(?:处理器|CPU|芯片|电脑|主机)',after,re.I)):
+            return None
+    elif prefix=='ISO':
+        if not integer or not (100 <= int(number) <= 99999):return None
+    elif prefix in ('RTX','GTX','RX'):
+        if not integer or not (100 <= int(number) <= 99999):return None
+    elif prefix in ('USB','HDMI','EP','V'):
+        # Keep old cautious treatment of bare "V 一" and other tiny
+        # incomplete snippets; explicit version/episode context is enough.
+        if number=='1' and prefix=='V' and not _LABEL_TAIL.match(after):return None
+        if prefix in ('USB','HDMI') and (len(number)>6 or float(number)>20):return None
+    elif prefix in _LABELS:
+        # A3 paper size or a clearly labelled numbered option/identifier.
+        paper=prefix in ('A','B') and integer and 0 <= int(number) <= 10 and re.match(r'\s*(?:纸|尺寸|规格|张)',after)
+        function=prefix=='F' and integer and 1 <= int(number) <= 24 and re.match(r'\s*(?:键|按键)',after)
+        if not integer or len(number)>5 or not (whole or paper or function or _LABEL_CONTEXT.search(before) or _LABEL_TAIL.match(after)):
+            return None
+        if number=='1' and not (paper or function or _LABEL_TAIL.match(after)):
+            return None
+    return _PREFIXES.get(prefix,prefix)+number
+
+
+_GPU_RE=re.compile(
+    _TECH_LEFT + r'(?P<family>'+_spell_options(('RTX','GTX','RX'))+r')[ \t]*'
+    + r'(?P<number>'+_TECH_INTEGER+r')[ \t]*(?P<variant>'
+    + _spell_options(('TI','SUPER','XT','XTX'))+r')'+_TECH_RIGHT,re.I)
+
+
+def _gpu_value(m):
+    n=_technical_number(m['number']);family=_ascii_word(m['family'])
+    v=_ascii_word(m['variant'])
+    if not n or not n.isdecimal() or not 100<=int(n)<=99999:return None
+    if family=='RX' and v not in ('XT','XTX'):return None
+    if family!='RX' and v not in ('TI','SUPER'):return None
+    return family+n+' '+('Ti' if v=='TI' else v)
+
+
+def _address_context(text,start,end):
+    left,right=text[:start],text[end:]
+    if left.rstrip().endswith('@') or right.lstrip().startswith('@'):
+        return True
+    # CT punctuation/ASR can pad a domain or filename dot (including the
+    # spoken "点"). Do not convert a numeric stem into a dimension/unit.
+    dot=re.match(r'[ \t]*(?:[.．点]|DOT[ \t]+)[ \t]*([A-Za-z][A-Za-z0-9]{1,9})(?![A-Za-z0-9])',right,re.I)
+    if dot and dot.group(1).lower() in _TLD|_FILE_EXT:
+        return True
+    return bool(re.search(r'[A-Za-z0-9][ \t]+[.．][ \t]*$',left))
+
+
+def normalize_technical(text, skip=None):
+    """Normalize bounded conventional number/Latin tokens. Skip caller-owned
+    spans (explicit personal vocabulary) and non-address-safe matches."""
+    if not text:return text
+    spans=() if skip is None else tuple(skip)
+    # Single left-to-right pass across both directions, so offsets used by
+    # the caller's protection spans always refer to the original text.
+    matches=[]
+    for rx,builder in ((_GPU_RE,_gpu_value),
+                        (_TECH_SUFFIX_RE,_suffix_value),
+                        (_TECH_PREFIX_RE,lambda m:_prefix_value(m,text))):
+        for m in rx.finditer(text):
+            v=builder(m)
+            if v is None or any(a<m.end() and m.start()<b for a,b in spans):
+                continue
+            if _address_context(text,m.start(),m.end()):continue
+            matches.append((m.start(),m.end(),v))
+    out=[];pos=0
+    for a,b,v in sorted(matches,key=lambda x:(x[0],-(x[1]-x[0]))):
+        if a<pos:continue
+        out.extend((text[pos:a],v));pos=b
+    return ''.join(out)+text[pos:]
+
+
+def is_technical_token(text):
+    """A registered grammar form by itself is an identifier, not prose."""
+    if not text:return False
+    for rx,builder in ((_GPU_RE,_gpu_value),
+                        (_TECH_SUFFIX_RE,_suffix_value),
+                        (_TECH_PREFIX_RE,lambda m:_prefix_value(m,text))):
+        m=rx.fullmatch(text)
+        if m and builder(m) is not None:return True
+    if re.fullmatch(r'GPT-4o',text,re.I):return True
+    return False
 
 def _dot(g):
     return '%s.%s' % (g[0], g[1])
@@ -367,11 +598,26 @@ _PENDING_PERCENT = re.compile(r'百分之[' + _NU + r']{1,6}点?$')
 _PENDING_POINT = re.compile(r'(?<!百分之)(?<![' + _NU + r'])([' + _NU + r']{1,3}点一)$')
 
 
-def normalize(text, *, final=True):
+def normalize(text, *, final=True, technical_skip=None):
     """汉字数字 -> 阿拉伯数字。改不动就原样返回。"""
     if not text:
         return text
-    t, hold = _protect(text)
+    # Personal vocabulary spans are authoritative. Mask only for ITN, then
+    # restore before the punctuation model (never send placeholders to it).
+    owned={}
+    if technical_skip:
+        chunks=[];pos=0
+        for a,b in sorted(technical_skip):
+            a=max(pos,a)
+            if b<=a:continue
+            chunks.append(text[pos:a])
+            key='\x01u%d\x02'%len(owned)
+            owned[key]=text[a:b]
+            chunks.append(key);pos=b
+        text=''.join(chunks)+text[pos:]
+    # Before generic Han numeral expansion, recognize bounded numeric/Latin
+    # technical tokens. Ordinary prose and unknown names retain old behavior.
+    t, hold = _protect(normalize_technical(text))
 
     def preserve(m):
         key = '\x01w%d\x02' % len(hold)
@@ -390,7 +636,7 @@ def normalize(text, *, final=True):
         return whole
     for rx, f in _RULES:
         t = rx.sub(f, t)
-    return _restore(t, hold)
+    return _restore(_restore(t, hold),owned)
 
 
 # ------------------------------------------------------------------ selftest

@@ -264,7 +264,8 @@ def render_text(t, punct=None, use_itn=True, punct_mode="keep",
         if exact is not None:
             return exact
     if use_itn:
-        t = itn_mod.normalize(t, final=final)
+        t = itn_mod.normalize(t, final=final,
+                              technical_skip=correction_spans(t, corrections))
         if final:
             exact = exact_correction(t, corrections)
             if exact is not None:
@@ -283,7 +284,7 @@ def render_text(t, punct=None, use_itn=True, punct_mode="keep",
     # 上屏就成了「12345.」—— 用户要的是「直接贴」,多一个句点就贴不进去。
     # 读数字本来也不是句子,断句信息没有任何价值。
     # 2026-11-10 扩到**小数与百分数**:`99.99` / `37.5%` 是同一回事,判据见 `_is_bare_number`。
-    bare_number = _is_bare_number(t)
+    bare_number = _is_bare_number(t) or (use_itn and itn_mod.is_technical_token(t))
     if punct is not None and not bare_number:
         before_punct = t          # 尾巴守卫要按「加标点之前」的原文位置判距离
         t, dropped = punctuate_guarded(punct, t)
@@ -299,6 +300,11 @@ def render_text(t, punct=None, use_itn=True, punct_mode="keep",
     # 句尾空白一律砍掉:开「标点转空格」时句末的「。」会变成空格(定稿也留着),
     # 上屏就变成「12345 」—— 用户要「读验证码直接贴」,尾巴上多一个空格就贴不进去。
     # 流式阶段也一样:句尾那个空格下一帧还要重算,本来就不该显示。
+    if use_itn:
+        # The punctuation/case stages can reinsert spaces or lower unit case.
+        # Reapply only the same idempotent technical grammar; keep personal
+        # matches protected and apply their literal outputs the very last.
+        t = itn_mod.normalize_technical(t, correction_spans(t, corrections))
     return apply_corrections(t.rstrip(), corrections)
 
 
@@ -412,7 +418,14 @@ def _term_pattern(phrase):
     # Match exact lexical boundaries, including surrounding technical symbols.
     # A suffix of a longer identifier/filename/domain/email is not our word.
     chunks = []
-    for c in phrase:
+    numeric_tech = itn_mod.is_technical_token(phrase) or itn_mod.normalize_technical(phrase)!=phrase
+    for i,c in enumerate(phrase):
+        if numeric_tech and i:
+            prev=phrase[i-1]
+            nums=itn_mod._TECH_DIGITS
+            if ((c in nums and prev.isascii() and prev.isalpha())
+                    or (prev in nums and c.isascii() and c.isalpha())):
+                chunks.append(r"\s*")
         if c == " ":
             if not chunks or chunks[-1] != r"\s+":
                 chunks.append(r"\s+")
@@ -441,9 +454,14 @@ def _technical_forms(target):
     """Finite spoken/typographic readings of an explicitly saved technical term.
     Do not infer arbitrary homophones; only these symbol readings.
     """
-    if not any(c in _TECH for c in target):
-        return []
+    # Numeric technical spellings are matching candidates only: a user who
+    # deliberately entered e.g. 三D or 3d still gets precisely that spelling.
+    numeric_form=itn_mod.normalize_technical(target)
     forms = set()
+    if numeric_form != target:
+        forms.add(numeric_form)
+    if not any(c in _TECH for c in target):
+        return sorted(forms)
     # An exact filename-like extension is a distinct, bounded spoken phrase.
     m = re.fullmatch(r"([A-Za-z0-9_+-]+)\.([A-Za-z0-9]+)", target)
     if m and m.group(2).casefold() in _FILE_SUFFIXES and all(c.isalnum() for c in m.group(1)):
@@ -541,6 +559,9 @@ def _compile_cached(replacements, protected, targets):
     # All destinations are the saved literal, not a projection or root case.
     # Explicit mappings and literals beat inferred forms. Protection is a
     # separate overlap guard, not a length-dependent tie-breaker.
+    protected = tuple(dict.fromkeys(list(protected)+[
+        itn_mod.normalize_technical(p) for p in protected
+        if itn_mod.normalize_technical(p)!=p]))
     reserved = {_match_key(p) for p in protected}
     explicit = {_match_key(p): (p,t) for p,t in replacements}
     forms_by_key={}
@@ -567,6 +588,15 @@ def _compile_cached(replacements, protected, targets):
                 ambiguous.add(q)
             else:
                 automatic[q]=(form,t)
+    for source,t in replacements:
+        form=itn_mod.normalize_technical(source)
+        q=_match_key(form)
+        if form==source or q in reserved or q in explicit or q in literals:
+            continue
+        if q in automatic and automatic[q][1]!=t:
+            ambiguous.add(q)
+        else:
+            automatic[q]=(form,t)
     for k in ambiguous:
         automatic.pop(k,None)
     entries = [(p,t,0) for k,(p,t) in explicit.items() if k not in reserved]
@@ -575,14 +605,25 @@ def _compile_cached(replacements, protected, targets):
     # Blocking an ambiguous compound also prevents a shorter component alias
     # from rewriting its prefix, unless the full surface has an explicit rule.
     entries += [(k,None,3) for k in ambiguous if k not in explicit and k not in literals and k not in reserved]
-    if not any(v is not None for _,v,_ in entries):
+    # A protection-only vocabulary still matters to the numeric formatter.
+    if not entries and not protected:
         return None
     entries.sort(key=lambda v:(-len(v[0]),v[2]))
     pattern = re.compile("|".join(f"(?P<t{i}>{_term_pattern(phrase)})"
-                                 for i,(phrase,_,_) in enumerate(entries)), re.I)
+                                 for i,(phrase,_,_) in enumerate(entries)) or r"(?!)", re.I)
     guards = (re.compile("|".join(_term_pattern(p) for p in sorted(protected,key=len,reverse=True)),re.I)
               if protected else None)
     return pattern,tuple(v for _,v,_ in entries),guards
+
+
+def correction_spans(text,rules):
+    """Protect explicit literals/aliases/exceptions during numeric formatting.
+    Return offsets only; no utterances or generated rules are persisted."""
+    if not rules or not text:return ()
+    pattern,_,guards=rules
+    spans=[m.span() for m in pattern.finditer(text)]
+    if guards:spans.extend(m.span() for m in guards.finditer(text))
+    return spans
 
 
 def exact_correction(text,rules):

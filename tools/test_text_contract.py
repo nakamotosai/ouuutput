@@ -246,6 +246,72 @@ class TextContract(unittest.TestCase):
             self.assertEqual(asr.apply_corrections("CLOUD CODE",rules("cloud -> Claude\nClaude  Code")),"Claude  Code")
             self.assertEqual(p.read_text(encoding="utf8"),"cloud -> Claude\nClaude  Code")
 
+    def test_technical_number_letter_grammar(self):
+        # Generic public technical forms. These are synthetic short examples,
+        # not copied sentences from anyone's dictation logs.
+        positive=[
+            ("三D打印机","3D打印机"),("三 D 打印机","3D 打印机"),
+            ("二 D 图","2D 图"),("四K视频","4K视频"),("五 G网","5G网"),
+            ("一零八零 P","1080p"),("七二零P","720p"),("三六零P","360p"),
+            ("三百六十P","360p"),("七零四P","704p"),
+            ("一百五十K","150K"),("三百K","300K"),("四点五K","4.5K"),
+            ("三点五 GB","3.5GB"),("十 GB","10GB"),("十六M B","16MB"),
+            ("四 GHz","4GHz"),("六十FPS","60FPS"),("三点二CM","3.2cm"),
+            ("二十 DPI","20DPI"),("三C认证","3C认证"),("七B参数","7B参数"),
+            ("H 三视频","H3视频"),("MP 四文件","MP4文件"),("MP 三","MP3"),
+            ("GPT 三模型","GPT3模型"),("GPT 六点三","GPT6.3"),("GPT 四 O","GPT-4o"),
+            ("USB 三点二","USB3.2"),("HDMI 二点一","HDMI2.1"),("IPV 六","IPv6"),
+            ("V 二版本","V2版本"),("A 三纸","A3纸"),("D 十二号","D12号"),
+            ("F 十二键","F12键"),("RTX 二零八零 T I","RTX2080 Ti"),
+            ("四零九零 T I","4090 Ti"),("４Ｋ","4K"),("３Ｄ","3D"),
+            ("R G B","RGB"),("3.5 GB","3.5GB"),("版本号是零五零一","版本号是0501"),
+        ]
+        for raw,expected in positive:
+            with self.subTest(raw=raw):
+                self.assertEqual(asr.render_text(raw,punct_mode="space",final=True),expected)
+        # The standalone technical token is a literal, not a prose sentence.
+        for raw,want in [("三 D","3D"),("一零八零 P","1080p"),("三点五 GB","3.5GB"),("GPT 四 O","GPT-4o")]:
+            for mode in ("keep","space"):
+                with self.subTest(raw=raw,mode=mode):
+                    self.assertEqual(asr.render_text(raw,FixedPunctuation(raw+"。"),punct_mode=mode,final=True),want)
+        negatives=[
+            ("三个AI","三个AI"),("第三个A","第三个A"),("我有一个想法","我有一个想法"),
+            ("OMP 一样","OMP 一样"),("OMP 一下就好","OMP 一下就好"),
+            ("GPT 三个模型","GPT 三个模型"),("H 三张图","H 三张图"),
+            ("方案 A 一","方案 A 一"),("C 一 班","C 一班"),
+            ("ISO 一","ISO 一"),("MP 一下","MP 一下"),
+            ("hello world 一二三","hello world 一二三"),("3 words","3 words"),
+            ("一百五K","一百五K"),("三点一起去","三点一起去"),
+            ("一元二次方程","一元二次方程"),("一五一十地说","一五一十地说"),
+            ("3d.com","3d.com"),("4k.com","4k.com"),("abc@3d.com","abc@3d.com"),
+            ("3D . COM","3d.com"),("4K . COM","4k.com"),("3D . PNG","3D.png"),
+            ("文件名3D.png","文件名3D.png"),("三D.com","三d.com"),
+            ("三AB","三ab"),("一二三四五六七八九十","一二三四五六七八九十"),
+        ]
+        for raw,expected in negatives:
+            with self.subTest(raw=raw):self.assertEqual(asr.render_text(raw,punct_mode="space",final=True),expected)
+        self.assertEqual(asr.render_text("三D打印机和三张图",punct_mode="space",final=True),"3D打印机和三张图")
+        self.assertEqual(asr.render_text("三D打印机",punct_mode="space",use_itn=False,final=True),"三D打印机")
+
+    def test_technical_normalization_does_not_override_user_literal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p=pathlib.Path(tmp)/"words.txt"
+            for corpus,raw,expected in [
+                ("三D","我用三 D 打印机","我用三D 打印机"),
+                ("3d","我用三 D 打印机","我用3d 打印机"),
+                ("三 D -> 立体","我用三 D 打印机","我用立体 打印机"),
+                ("三D -> 立体","我用三D打印机","我用立体打印机"),
+                ("!三D","三D打印机","三D打印机"),
+                ("MP四","播放MP 四文件","播放MP四文件"),
+                ("1080P","一零八零 P 视频","1080P 视频"),
+                ("cloud -> Claude\nCLAUDE.md","CLOUD.md","CLAUDE.md"),
+            ]:
+                p.write_text(corpus,encoding="utf8")
+                r=asr.compile_corrections(asr.personal_preferences(p))
+                with self.subTest(corpus=corpus,raw=raw):
+                    self.assertEqual(asr.render_text(raw,punct_mode="space",final=True,corrections=r),expected)
+                    self.assertEqual(p.read_text(encoding="utf8"),corpus)
+
     def test_term_symbols_and_config_injection_bounds(self):
         for v in ["AGENTS.md","C++","C#",".NET","GPT-4o","foo_bar","node.js","OpenAI API","日本語","カタカナ","こんにちは","a"*64]:
             self.assertEqual(asr._valid_term(v),v)

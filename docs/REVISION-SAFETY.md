@@ -1,8 +1,8 @@
 # 上屏策略、焦点保护与离线回归
 
-以下说明适用于 `v0.4.8`。请从同一版代码取得 Rust 主程序与 `tools/asr_sidecar.py`、`tools/itn.py`，不要只替换单侧。
+以下说明适用于 `v0.4.9`。请从同一版代码取得 Rust 主程序与 `tools/asr_sidecar.py`、`tools/itn.py`，不要只替换单侧。
 
-## 上屏策略（`v0.4.8`）
+## 上屏策略（`v0.4.9`）
 
 ### 默认模式：HUD 实时流式修订 → 松手一次直投（`stream = false`）
 

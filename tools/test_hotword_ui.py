@@ -63,6 +63,8 @@ def main():
     import win32con as k
     import win32process as wp
     import win32event as we
+    import win32file as wf
+    import win32security as ws
     get_text = api("SendMessageW", c.c_ssize_t, w.HWND, w.UINT, w.WPARAM, c.c_void_p)
 
     def until(fn, seconds=4):
@@ -113,9 +115,16 @@ def main():
             si = wp.STARTUPINFO()
             si.lpDesktop = name + "\\Ouuutput"
             si.dwFlags = k.STARTF_USESHOWWINDOW
-            si.wShowWindow = k.SW_SHOWNORMAL
+            si.wShowWindow = k.SW_HIDE  # real hidden-console startup
+            sa=ws.SECURITY_ATTRIBUTES()
+            sa.bInheritHandle=True
+            log=wf.CreateFile(str(root/"qa-process.log"),k.GENERIC_WRITE,k.FILE_SHARE_READ|k.FILE_SHARE_WRITE,sa,k.CREATE_ALWAYS,k.FILE_ATTRIBUTE_NORMAL,None)
+            nul=wf.CreateFile("NUL",k.GENERIC_READ,k.FILE_SHARE_READ|k.FILE_SHARE_WRITE,sa,k.OPEN_EXISTING,k.FILE_ATTRIBUTE_NORMAL,None)
+            si.dwFlags |= k.STARTF_USESTDHANDLES
+            si.hStdOutput=log;si.hStdError=log;si.hStdInput=nul
             hp, ht, pid, _ = wp.CreateProcess(str(exe), subprocess.list2cmdline(list(map(str, args))),
-                                             None, None, False, wp.CREATE_NO_WINDOW, env, str(root), si)
+                                             None, None, True, wp.CREATE_NO_WINDOW, env, str(root), si)
+            log.Close();nul.Close()
             ht.Close()
             return hp, pid
 
@@ -143,16 +152,37 @@ def main():
             lp = (int((255+16)*scale)<<16) | int((160+16)*scale)
             g.SendMessage(menu, k.WM_LBUTTONUP, 0, lp)
             def ready_dialog():
-                d = get_window(pid, "#32770")
+                d = get_window(pid, "OuuutputVocabularyWnd")
                 if d:
                     try:
-                        return d if g.GetDlgItem(d, 102) else None
+                        return d if g.GetDlgItem(d, 101) and g.GetDlgItem(d, 102) else None
                     except Exception:
-                        pass  # DialogBox has not populated all child controls yet.
+                        pass
                 return None
-            d = until(ready_dialog)
-            time.sleep(.08)
+            try:
+                d = until(ready_dialog)
+            except AssertionError:
+                rows=[]
+                def dbg(h,_):
+                    if wp.GetWindowThreadProcessId(h)[1]==pid:
+                        rows.append((g.GetClassName(h),g.IsWindowVisible(h),g.GetWindowRect(h)))
+                    return True
+                g.EnumWindows(dbg,None)
+                print("Private test windows:",rows,"menu rect",g.GetWindowRect(menu),"click",lp,flush=True)
+                candidate=get_window(pid,"OuuutputVocabularyWnd")
+                if candidate:
+                    print("raw style",hex(g.GetWindowLong(candidate,k.GWL_STYLE)&0xffffffff),"child",g.GetDlgItem(candidate,101),flush=True)
+                    try:
+                        print("WM_NULL",g.SendMessageTimeout(candidate,0,0,0,k.SMTO_ABORTIFHUNG,500),flush=True)
+                    except Exception as e:print("WM_NULL failed",repr(e),flush=True)
+                    g.ShowWindow(candidate,k.SW_SHOW)
+                    time.sleep(.15)
+                    print("after external show",g.IsWindowVisible(candidate),hex(g.GetWindowLong(candidate,k.GWL_STYLE)&0xffffffff),flush=True)
+                print((root/"qa-process.log").read_text(encoding="utf-8",errors="replace")[-3000:],flush=True)
+                raise
+            time.sleep(.12)
             assert g.GetWindowText(d) == "自定义热词 · ouuutput"
+            assert g.GetWindowLong(d,k.GWL_STYLE)&k.WS_VISIBLE, "editor requested visibility even on private noninteractive station"
             return d
 
         def read(d, id):
@@ -160,52 +190,81 @@ def main():
             get_text(g.GetDlgItem(d, id), k.WM_GETTEXT, 4096, c.addressof(b))
             return b.value
 
-        def edit(d, text):
-            g.SendMessage(g.GetDlgItem(d, 102), k.WM_SETTEXT, 0, text)
+        def edit(d, id, text):
+            g.SendMessage(g.GetDlgItem(d, id), k.WM_SETTEXT, 0, text)
 
-        def click(d, id, closes=True):
-            g.SendMessage(g.GetDlgItem(d,id), k.BM_CLICK, 0, 0)
-            if closes:
-                until(lambda: not g.IsWindow(d))
-            else:
-                time.sleep(.15)
-                assert g.IsWindow(d)
+        def click(d, x, y):
+            r = g.GetWindowRect(d)
+            scale = (r[2] - r[0]) / 384.0
+            g.SendMessage(d, k.WM_LBUTTONUP, 0, (round(y*scale)<<16)|round(x*scale))
+            time.sleep(.18)
+
+        def contents():
+            return words.read_text(encoding="utf-8") if words.exists() else ""
 
         hp, pid = start()
         try:
             tray = until(lambda: get_window(pid, "OuuutputTrayWnd"), 25)
             d = popup(pid, tray)
-            assert read(d,102) == ""
-            print("PASS first-level tray button opens editor without expanding any drawer", flush=True)
-            edit(d,"bad/word")
-            click(d,1,False)
-            assert "每行" in read(d,103) and not words.exists()
-            edit(d,"Claude\r\nCLAUDE\r\n语音输入\r\ncloud->Claude\r\n!cloud storage")
-            click(d,1)
-            assert words.read_text(encoding="utf-8") == "Claude\n语音输入\ncloud -> Claude\n!cloud storage"
-            print("PASS input guard, English/Chinese save, duplicate case handling", flush=True)
+            assert read(d,101)=="" and read(d,102)==""
+            print("PASS hidden-start first-level button creates Fluent panel with visible style (private station)", flush=True)
+            edit(d,101,"bad/word")
+            edit(d,102,"Claude")
+            click(d,330,204)
+            assert not words.exists()
+            edit(d,101,"cloud")
+            edit(d,102,"Claude")
+            click(d,330,204)
+            assert contents()=="cloud -> Claude"
+            # Repeated click must raise the same dialog instead of silently ignoring it.
+            g.ShowWindow(d,k.SW_HIDE)
             time.sleep(.3)
-            d=popup(pid,tray)
-            assert read(d,102) == "Claude\r\n语音输入\r\ncloud -> Claude\r\n!cloud storage"
-            edit(d,"Other")
-            click(d,2)
-            assert words.read_text(encoding="utf-8") == "Claude\n语音输入\ncloud -> Claude\n!cloud storage"
-            print("PASS reopen/cancel preserves user terms", flush=True)
+            assert not (g.GetWindowLong(d,k.GWL_STYLE)&k.WS_VISIBLE)
+            assert popup(pid,tray)==d
+            assert g.GetWindowLong(d,k.GWL_STYLE)&k.WS_VISIBLE
+            print("PASS hidden existing editor restored on repeated tray click", flush=True)
+            click(d,305,282)  # edit saved mapping
+            assert read(d,101)=="cloud" and read(d,102)=="Claude"
+            edit(d,102,"Claude Code")
+            click(d,330,204)
+            assert contents()=="cloud -> Claude Code"
+            click(d,305,282)
+            edit(d,102,"Claude")
+            click(d,330,204)
+            assert contents()=="cloud -> Claude"
+            click(d,188,80)   # hint tab
+            assert not (g.GetWindowLong(g.GetDlgItem(d,102),k.GWL_STYLE)&k.WS_VISIBLE)
+            edit(d,101,"语音输入")
+            click(d,330,204)
+            assert contents()=="cloud -> Claude\n语音输入"
+            click(d,307,80)   # protected phrase tab
+            edit(d,101,"cloud storage")
+            click(d,330,204)
+            assert contents()=="cloud -> Claude\n语音输入\n!cloud storage"
+            print("PASS paired English edit, Chinese hint, protected phrase, immediate persistence", flush=True)
+            click(d,368,28)
+            until(lambda:not g.IsWindow(d))
         finally:
             stop(hp,pid)
         hp,pid=start()
         try:
             tray = until(lambda: get_window(pid, "OuuutputTrayWnd"), 25)
             d=popup(pid,tray)
-            assert read(d,102)=="Claude\r\n语音输入\r\ncloud -> Claude\r\n!cloud storage"
-            edit(d,"")
-            click(d,1)
-            assert words.read_text(encoding="utf-8")==""
-            time.sleep(.3)
-            d=popup(pid,tray)
-            assert read(d,102)==""
-            click(d,2)
-            print("PASS real restart persistence and clear-to-disable", flush=True)
+            assert contents()=="cloud -> Claude\n语音输入\n!cloud storage"
+            click(d,305,282)
+            assert read(d,101)=="cloud" and read(d,102)=="Claude"
+            click(d,243,204)   # cancel editing
+            click(d,347,282)   # delete mapping
+            assert contents()=="语音输入\n!cloud storage"
+            click(d,188,80)
+            click(d,347,282)
+            assert contents()=="!cloud storage"
+            click(d,307,80)
+            click(d,347,282)
+            assert contents()==""
+            click(d,368,28)
+            until(lambda:not g.IsWindow(d))
+            print("PASS restart persistence, cancel/edit and individual delete", flush=True)
             assert u.CountClipboardFormats()==0
             print("PASS isolated clipboard untouched; no microphone", flush=True)
         finally:

@@ -22,6 +22,9 @@ use crate::tray::{
     TrayFlags,
 };
 
+#[path = "vocab_panel.rs"]
+pub(crate) mod vocab_panel;
+
 pub const MENU_CLASS: &str = "OuuutputTrayMenuWnd";
 
 const WM_DESTROY: u32 = 0x0002;

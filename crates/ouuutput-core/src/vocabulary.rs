@@ -15,22 +15,43 @@ const REFERENCE: i32 = 101;
 const WORDS: i32 = 102;
 const STATUS: i32 = 103;
 
+fn term(value: &str) -> Option<String> {
+    let word = value.trim();
+    if !(2..=32).contains(&word.chars().count())
+        || !word.chars().all(|c| {
+            c.is_ascii_alphanumeric() || ('\u{4e00}'..='\u{9fff}').contains(&c) || c == ' '
+        })
+    {
+        return None;
+    }
+    Some(word.split_ascii_whitespace().collect::<Vec<_>>().join(" "))
+}
+
 fn normalize(text: &str) -> Result<String, &'static str> {
-    let mut words = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut aliases: Vec<(String, String)> = Vec::new();
+    let invalid = "每行可填 2–32 字的热词、错词 -> 正确词、或 !保留短语。仅汉字、字母、数字和空格。";
     for line in text.trim_start_matches('\u{feff}').lines() {
         let word = line.trim();
-        if word.is_empty() {
-            continue;
-        }
-        if !(2..=32).contains(&word.chars().count())
-            || !word.chars().all(|c| {
-                c.is_ascii_alphanumeric() || ('\u{4e00}'..='\u{9fff}').contains(&c) || c == ' '
-            })
-        {
-            return Err("每行 2 至 32 个字符，只能使用汉字、英文字母、数字和空格。");
-        }
-        if !words.iter().any(|w: &&str| w.eq_ignore_ascii_case(word)) {
-            words.push(word);
+        if word.is_empty() { continue; }
+        let clean = if let Some(phrase) = word.strip_prefix('!') {
+            format!("!{}", term(phrase).ok_or(invalid)?)
+        } else if let Some((before, after)) = word.split_once("->") {
+            let before = term(before).ok_or(invalid)?;
+            let after = term(after).ok_or(invalid)?;
+            if let Some((_, previous)) = aliases.iter().find(|(src, _)| src.eq_ignore_ascii_case(&before)) {
+                if previous != &after {
+                    return Err("同一个错词不能指向多个正确词，请保留一条。");
+                }
+            } else {
+                aliases.push((before.clone(), after.clone()));
+            }
+            format!("{before} -> {after}")
+        } else {
+            term(word).ok_or(invalid)?
+        };
+        if !words.iter().any(|w| w.eq_ignore_ascii_case(&clean)) {
+            words.push(clean);
         }
         if words.len() > 64 {
             return Err("最多可保存 64 条。请删去不常用的词再保存。");
@@ -98,8 +119,8 @@ fn template() -> Vec<u32> {
         7,
         0,
         0,
-        296,
-        232,
+        330,
+        259,
         0,
         0,
     ];
@@ -125,45 +146,45 @@ fn template() -> Vec<u32> {
         LABEL,
         -1,
         0,
-        [10, 8, 276, 11],
+        [10, 8, 310, 11],
         "最近两分钟的识别终稿（仅供对照，不会自动加入词库）",
     );
     add(
         EDIT,
         REFERENCE,
         edit | ES_READONLY as u32,
-        [10, 21, 276, 31],
+        [10, 21, 310, 31],
         "",
     );
     add(
         LABEL,
         -1,
         0,
-        [10, 59, 276, 13],
-        "输入正确写法（如 Claude、人名、术语），一行一个。下句生效。",
+        [10, 59, 310, 34],
+        "普通热词：Claude（识别倾向）\r\n强纠错：cloud -> Claude（明确按你的写法）\r\n例外：!cloud storage（该短语不纠错）",
     );
     add(
         EDIT,
         WORDS,
         edit | WS_TABSTOP.0 | ES_WANTRETURN as u32,
-        [10, 74, 276, 97],
+        [10, 96, 310, 101],
         "",
     );
     add(
         LABEL,
         STATUS,
         0,
-        [10, 177, 276, 22],
-        "仅本机识别提示，不强制替换；最多 64 条。删行或清空后保存即可撤回。",
+        [10, 203, 310, 26],
+        "强纠错将改变匹配的同音词。普通热词仍只作提示。\r\n仅本机，保存后下一句生效；删行或清空后保存可撤回。",
     );
     add(
         BUTTON,
         IDOK.0,
         WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32,
-        [159, 203, 64, 19],
+        [193, 232, 64, 19],
         "保存热词",
     );
-    add(BUTTON, IDCANCEL.0, WS_TABSTOP.0, [229, 203, 57, 19], "取消");
+    add(BUTTON, IDCANCEL.0, WS_TABSTOP.0, [263, 232, 57, 19], "取消");
     if v.len() % 2 != 0 {
         v.push(0);
     }
@@ -276,6 +297,15 @@ mod tests {
             assert!(normalize(s).is_err());
         }
         assert!(normalize(&(0..65).map(|i| format!("tt{i}\n")).collect::<String>()).is_err());
+    }
+    #[test]
+    fn explicit_corrections_and_exceptions() {
+        assert_eq!(normalize("Claude\n cloud->Claude\n!cloud storage\n云 测试 -> 云端").unwrap(),
+                   "Claude\r\ncloud -> Claude\r\n!cloud storage\r\n云 测试 -> 云端");
+        assert!(normalize("cloud -> Claude\nCLOUD -> Other").is_err());
+        for bad in ["cloud -> ", "a -> Claude", "cloud -> Claude -> Other", "!bad/format", "cloud -> bad:2"] {
+            assert!(normalize(bad).is_err(), "{bad}");
+        }
     }
     #[test]
     fn edits_never_persist_the_reference_or_clobber_a_newer_copy() {

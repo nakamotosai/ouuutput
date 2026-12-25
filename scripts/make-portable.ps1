@@ -273,7 +273,9 @@ ouuutput $Version - local Windows voice input (no network at runtime)
 
 Custom hotwords: right-click the tray icon and select the visible hotword
 button in the main panel. Add one correct term per line (e.g. Claude);
-remove a line and save to undo. These are hints, not hard replacements.
+remove a line and save to undo. Plain words are soft hints. Explicit local
+correction: cloud -> Claude. Exception: !cloud storage. No blanket replacement
+unless the user explicitly enters a correction rule.
 Keep personal-words.txt private. Old sessions are not training data.
 
 Audio retention is off unless OUUUTPUT_CORPUS=on. Session text logs

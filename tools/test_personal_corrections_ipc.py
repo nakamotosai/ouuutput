@@ -1,0 +1,59 @@
+"""Real production sidecar text IPC; no audio or microphone."""
+from pathlib import Path
+import subprocess, json, tempfile, sys, os, argparse, wave, base64
+p=Path(__file__).resolve().parent.parent
+parser=argparse.ArgumentParser();parser.add_argument("--package", type=Path,required=True)
+args=parser.parse_args();root=args.package.resolve()
+model=next((root/"models").glob("*160ms*2026-06-05"))
+punct=next((root/"models").glob("*ct-transformer*2024-04-12*"))
+with tempfile.TemporaryDirectory(prefix="ouuutput-strong-ipc-") as tmp:
+    words=Path(tmp)/"personal-words.txt"
+    words.write_text("Claude\ncloud -> Claude\n!cloud storage\n!cloud computing\n!public cloud\n",encoding="utf8")
+    proc=subprocess.Popen([str(root/"runtime/python.exe"), "-u","-B","-X","utf8",str(root/"tools/asr_sidecar.py"), "--model-dir",str(model),"--punct-dir",str(punct),"--personal-words",str(words),"--threads","1","--punct-mode","space","--no-ctx-bias"], stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,encoding="utf8",env=dict(os.environ,PYTHONIOENCODING="utf-8"))
+    try:
+        ready=json.loads(proc.stdout.readline());assert ready["type"]=="ready",ready
+        assert ready["decoding"]=="modified_beam_search"
+        def send(text):
+            proc.stdin.write(json.dumps({"cmd":"render","text":text},ensure_ascii=False)+"\n");proc.stdin.flush()
+            result=json.loads(proc.stdout.readline());assert result["type"]=="rendered",result
+            return result["text"]
+        # Exact word from the observed ASR raw trace, no user speech replay.
+        for raw, want in [("CLOUD","Claude"),("我让 CLOUD 写代码","Claude"),("CLOUD STORAGE","cloud storage"),("CLOUD COMPUTING","cloud computing"),("PUBLIC CLOUD","public cloud"),("CLOUDFLARE","Cloudflare"),("cloud.com","cloud.com")]:
+            got=send(raw);assert want in got,(raw,got,want)
+            if raw in ("CLOUD STORAGE","CLOUD COMPUTING","PUBLIC CLOUD","CLOUDFLARE","cloud.com"): assert "Claude" not in got,(raw,got)
+            print("PASS real IPC",raw,"=>",got)
+        words.write_text("Claude\n",encoding="utf8")
+        assert send("CLOUD")=="cloud","rule deletion did not take effect"
+        print("PASS next-call deletion, raw CLOUD returns cloud")
+        # Actual local ASR on the model's own public WAV, same production
+        # new_stream/pump/final path. A Chinese fixture avoids inventing or
+        # recording the user's pronunciation.
+        fixture = next((p/"models").glob("*160ms*2026-06-05/test_wavs/2.wav"))
+        with wave.open(str(fixture), "rb") as wav:
+            assert (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) == (16000,1,2)
+            payload = base64.b64encode(wav.readframes(wav.getnframes()) + b"\0"*32000).decode("ascii")
+        def decode():
+            proc.stdin.write(json.dumps({"cmd":"audio","pcm":payload})+"\n")
+            proc.stdin.write(json.dumps({"cmd":"finish"})+"\n")
+            proc.stdin.flush()
+            while True:
+                row=json.loads(proc.stdout.readline())
+                if row["type"]=="final" and row.get("reason")=="finish":
+                    return row
+                if row["type"]=="error":
+                    raise AssertionError(row)
+        words.write_text("不认识 -> 识别验证\n",encoding="utf8")
+        row=decode()
+        assert "不认识" in row["raw"] and "识别验证" in row["text"], row
+        words.write_text("",encoding="utf8")
+        row=decode()
+        assert "不认识" in row["raw"] and "不认识" in row["text"] and "识别验证" not in row["text"],row
+        print("PASS public WAV actual ASR stream correction and removal; raw retained")
+
+    finally:
+        if proc.poll() is None:
+            proc.stdin.write('{"cmd":"quit"}\n');proc.stdin.flush()
+        try:proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:proc.terminate();proc.wait(timeout=5)
+        err=proc.stderr.read()
+        assert not ("Cannot find ID" in err or "Encode hotwords failed" in err),err

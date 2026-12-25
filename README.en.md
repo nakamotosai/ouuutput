@@ -1,7 +1,7 @@
 # ouuutput — low-latency, fully local voice input for Windows
 
 `ouuutput` turns speech into text at the caret of whatever window you are typing in.
-> [Windows x64 v0.4.7](https://github.com/nakamotosai/ouuutput/releases/tag/v0.4.7): the editable custom hotword list is now visible directly in the tray panel. Live revisions render inside the always-on-top floating HUD alongside the ambient Halo/Orb/Ring animation, then deliver the final sentence in one shot without cross-process UIA gating. Ship the CLI and the Python sidecar together. See [delivery behavior and tests](docs/REVISION-SAFETY.md).
+> [Windows x64 v0.4.8](https://github.com/nakamotosai/ouuutput/releases/tag/v0.4.8): explicit local correction rules now complement soft custom hotwords. Live revisions render inside the always-on-top floating HUD alongside the ambient Halo/Orb/Ring animation, then deliver the final sentence in one shot without cross-process UIA gating. Ship the CLI and the Python sidecar together. See [delivery behavior and tests](docs/REVISION-SAFETY.md).
 
 Hold a hotkey, speak, release — words appear as you talk, with automatic punctuation
 and digit normalization. Speech recognition and punctuation run entirely on your CPU;
@@ -67,7 +67,7 @@ Copy `ouuutput.conf.example` to `ouuutput.conf` (and optionally `hotwords.exampl
 
 ## Vocabulary, spacing and privacy
 
-Right-click the tray icon and choose **自定义热词** (Custom hotwords) directly in the main panel. Add terms such as Claude, names or technical vocabulary. Enter the correct words (one per line) and save. The next utterance uses these as local hints, not hard substitutions. To undo, remove the line and save again. Keep `personal-words.txt` private. This does not train the model, inspect historical logs or observe corrections made in other apps.
+Right-click the tray icon and choose **自定义热词** (Custom hotwords) directly in the main panel. Add terms such as Claude, names or technical vocabulary. Enter the correct words (one per line) and save. The next utterance uses plain terms as local soft hints. To explicitly correct repeated near-homophone errors, add `cloud -> Claude`; add `!cloud storage` to preserve that literal phrase. Only configured aliases are corrected, as whole words/phrases. To undo, remove the line and save again. Keep `personal-words.txt` private. This does not train the model, inspect historical logs or observe corrections made in other apps.
 
 Leading and trailing spaces are independent. In standard Edit/RichEdit controls a known line start or existing separator suppresses the prefix; other controls honor the switch even if the caret cannot be queried. Successful delivery leaves the clipboard unchanged. Fallback and manual copies contain the transcription, without added outer spaces.
 

@@ -24,7 +24,7 @@
                             [--threads N] [--beam] [--no-itn] [--throttle-ms N]
                             [--twopass --twopass-model-dir <dir>]
 """
-import sys, os, glob, json, base64, argparse, time, traceback, unicodedata
+import sys, os, glob, json, base64, argparse, time, traceback, unicodedata, re
 
 sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
 
@@ -244,7 +244,7 @@ def _is_bare_number(t):
 
 
 def render_text(t, punct=None, use_itn=True, punct_mode="keep",
-                merge_terms=True, fix_case=True, final=False):
+                merge_terms=True, fix_case=True, final=False, corrections=None):
     """ITN -> 标点 -> 排版整形。render() 的纯函数版本(不碰 live 状态,好测)。
 
     `final=True` 表示这是**定稿**(整句已说完):标点整句一次算准,不做尾巴守卫。
@@ -278,40 +278,111 @@ def render_text(t, punct=None, use_itn=True, punct_mode="keep",
     # 句尾空白一律砍掉:开「标点转空格」时句末的「。」会变成空格(定稿也留着),
     # 上屏就变成「12345 」—— 用户要「读验证码直接贴」,尾巴上多一个空格就贴不进去。
     # 流式阶段也一样:句尾那个空格下一帧还要重算,本来就不该显示。
-    return t.rstrip()
+    return apply_corrections(t.rstrip(), corrections)
 
 
-def stream_hints(personal_path, context_path, context_enabled):
-    """One hotword per native recognizer line. A literal space is *inside*
-    a phrase; the v1.13.4 transducer replaces "/" by a line break.
-    Never reinterpret command-like characters in a word as score syntax.
+def _word_lines(path, limit):
+    """Read bounded UTF-8 config, not history or transcripts."""
+    if not path:
+        return []
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            content = f.read(16385)
+    except FileNotFoundError:
+        return []
+    except (OSError, UnicodeError):
+        note("[sidecar] 无法读取本地词表，忽略本次偏置")
+        return []
+    if len(content) > 16384:
+        return []
+    return [line.strip() for line in content.splitlines()
+            if line.strip() and not line.lstrip().startswith("#")][:limit]
+
+
+def _valid_term(word):
+    word = " ".join(word.split(" "))  # preserve permitted ASCII spacing only
+    if not 2 <= len(word) <= 32 or not all(
+            "\u4e00" <= c <= "\u9fff" or c == " " or
+            (c.isascii() and c.isalnum()) for c in word):
+        return None
+    return " ".join(word.split())
+
+
+def personal_preferences(path):
+    """Plain line = native soft hint; alias -> target = explicit correction;
+    !phrase = exception preserved verbatim. Never infer rules from history.
+    Only the target enters the recognizer's hotword graph.
     """
-    result = {}
-    for path, limit in [(personal_path, 64), (context_path if context_enabled else None, 24)]:
-        if not path:
-            continue
-        try:
-            with open(path, encoding="utf-8-sig") as f:
-                content = f.read(16385)
-        except FileNotFoundError:
-            continue
-        except (OSError, UnicodeError):
-            note("[sidecar] 无法读取本地词表，忽略本次偏置")
-            continue
-        if len(content) > 16384:
-            continue
-        count = 0
-        for line in content.splitlines():
-            word = line.strip()
-            if not word or word.startswith("#") or len(word) > 32:
+    hints, replacements, protected = {}, {}, {}
+    conflicts = set()
+    for line in _word_lines(path, 64):
+        if line.startswith("!"):
+            phrase = _valid_term(line[1:].strip())
+            if phrase:
+                protected[phrase.casefold()] = phrase
+        elif "->" in line:
+            if line.count("->") != 1:
                 continue
-            if not all("\u4e00" <= c <= "\u9fff" or c == " "
-                       or (c.isascii() and c.isalnum()) for c in word):
+            before, after = (_valid_term(v.strip()) for v in line.split("->", 1))
+            if not before or not after:
                 continue
-            result[" ".join(word.upper().split())] = None
-            count += 1
-            if count >= limit:
-                break
+            key = before.casefold()
+            if key in replacements and replacements[key][1] != after:
+                conflicts.add(key)
+            else:
+                replacements[key] = (before, after)
+        else:
+            word = _valid_term(line)
+            if word:
+                hints[word.upper()] = None
+    for key in conflicts:
+        replacements.pop(key, None)
+    for _, target in replacements.values():
+        hints[target.upper()] = None
+    return list(hints), list(replacements.values()), list(protected.values())
+
+
+def _term_pattern(phrase):
+    # ASCII lexical boundaries are intentional: adjacent Han characters are
+    # valid mixed-language dictation, but cloudflare/cloud_2 are not "cloud".
+    body = r"\s+".join(re.escape(word) for word in phrase.split())
+    if phrase[0].isascii() and phrase[0].isalnum():
+        body = r"(?<![A-Za-z0-9_@])(?<![A-Za-z0-9]\.)" + body
+    if phrase[-1].isascii() and phrase[-1].isalnum():
+        body += r"(?![A-Za-z0-9_@]|\.[A-Za-z0-9])"
+    return body
+
+
+def compile_corrections(preferences):
+    _, replacements, protected = preferences
+    if not replacements:
+        return None
+    # One non-recursive pass. Longer matching protected phrases take precedence;
+    # exception phrases that begin earlier also consume their whole span.
+    entries = [(p, None) for p in protected] + replacements
+    entries.sort(key=lambda item: (-len(item[0]), item[1] is not None))
+    pattern = re.compile("|".join(
+        f"(?P<t{i}>{_term_pattern(phrase)})" for i, (phrase, _) in enumerate(entries)), re.I)
+    return pattern, tuple(value for _, value in entries)
+
+
+def apply_corrections(text, rules):
+    if not rules or not text:
+        return text
+    pattern, targets = rules
+    return pattern.sub(lambda m: targets[int(m.lastgroup[1:])]
+                       if targets[int(m.lastgroup[1:])] is not None else m.group(), text)
+
+
+def stream_hints(personal_path, context_path, context_enabled, preferences=None):
+    """Use only validated native hotword phrases; correction syntax is local."""
+    if preferences is None:
+        preferences = personal_preferences(personal_path)
+    result = dict.fromkeys(preferences[0])
+    for line in _word_lines(context_path if context_enabled else None, 24):
+        word = _valid_term(line)
+        if word:
+            result[word.upper()] = None
     return "/".join(result) or None
 
 
@@ -563,7 +634,7 @@ def main():
         t0 = time.perf_counter()
         out = render_text(t, punct, use_itn,
                           live["punct_mode"], live["merge_terms"], live["fix_case"],
-                          final=final)
+                          final=final, corrections=current_corrections)
         return out, (time.perf_counter() - t0) * 1000.0
 
     emit({
@@ -584,6 +655,7 @@ def main():
     # finish 时就建流，读到的还是上一轮的旧文件 —— 偏置会整整晚一句生效（静默失效）。
     _stream = [None]
     current_hints = None
+    current_corrections = None
 
     def create_with_hints(model, marked_han, hints):
         hw_str = xasr_vocab.encode(hints) if marked_han else hints
@@ -596,8 +668,10 @@ def main():
 
     def new_stream():
         """Read the current terms before the first frame, never at app exit."""
-        nonlocal current_hints
-        live_hints = stream_hints(a.personal_words, a.hotwords_extra, live["ctx_bias"])
+        nonlocal current_hints, current_corrections
+        preferences = personal_preferences(a.personal_words)
+        current_corrections = compile_corrections(preferences)
+        live_hints = stream_hints(a.personal_words, a.hotwords_extra, live["ctx_bias"], preferences)
         current_hints = "/".join(filter(None, (static_hints, live_hints))) or None
         if current_hints:
             current_hints = "/".join(dict.fromkeys(current_hints.split("/")))
@@ -688,7 +762,8 @@ def main():
         return raw
 
     def reset_stream():
-        nonlocal stream, last_raw, last_out, last_tick
+        nonlocal stream, last_raw, last_out, last_tick, current_corrections
+        current_corrections = None
         # **不要**在这里建流 —— 见 new_stream 上方注释:此刻偏置文件还是上一轮的,
         # 真建了就整整晚一句生效。这里只标记"本句无流",等第一帧音频到了再惰性建。
         _stream[0] = None
@@ -786,8 +861,13 @@ def main():
                 reset_stream()
             elif cmd == "render":
                 # 自检用的纯渲染:要精度,不受流式标点节拍限制。
-                out, ms = render(msg.get("text") or "", final=True)
-                emit({"type": "rendered", "text": out, "ms": round(ms, 2)})
+                # Explicit render is microphone-free; use the same production
+                # text pipeline and a fresh personal rule snapshot for this call.
+                t0 = time.perf_counter()
+                out = render_text(msg.get("text") or "", punct, use_itn,
+                                  live["punct_mode"], live["merge_terms"], live["fix_case"],
+                                  final=True, corrections=compile_corrections(personal_preferences(a.personal_words)))
+                emit({"type": "rendered", "text": out, "ms": round((time.perf_counter()-t0)*1000.0, 2)})
             elif cmd == "set":
                 # 托盘开关推送：立刻改策略，不用重开 sidecar。
                 # key 用的是 conf 里的键名（punct_mode / merge_terms / ctx_bias），

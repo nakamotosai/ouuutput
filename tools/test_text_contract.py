@@ -100,6 +100,32 @@ class TextContract(unittest.TestCase):
             path.write_text("", encoding="utf-8")
             self.assertIsNone(asr.stream_hints(path, None, False))
 
+    def test_explicit_aliases_with_protected_phrases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "personal-words.txt"
+            path.write_text("Claude\ncloud -> Claude\n!cloud storage\n!public cloud\n蜂群 -> 蜂群模式", encoding="utf8")
+            prefs = asr.personal_preferences(path)
+            self.assertEqual(prefs[0], ["CLAUDE", "蜂群模式"])
+            self.assertEqual(asr.stream_hints(path, None, False), "CLAUDE/蜂群模式")
+            corrections = asr.compile_corrections(prefs)
+            for raw, wanted in [
+                ("CLOUD", "Claude"), ("让 CLOUD 写代码", "让 Claude 写代码"),
+                ("CLOUD CODE", "Claude code"), ("CLOUD STORAGE", "cloud storage"),
+                ("PUBLIC CLOUD", "public cloud"), ("CLOUDFLARE", "Cloudflare"),
+                ("CLOUD2", "cloud2"), ("cloud.com", "cloud.com"),
+                ("甲蜂群乙", "甲蜂群模式乙"), ("cloud storage and CLOUD", "cloud storage and Claude"),
+            ]:
+                with self.subTest(raw=raw):
+                    self.assertEqual(asr.render_text(raw, use_itn=False, final=True,
+                                                     corrections=corrections), wanted)
+            # No mappings unless explicitly declared; clearing is next-call reversible.
+            path.write_text("Claude", encoding="utf8")
+            self.assertIsNone(asr.compile_corrections(asr.personal_preferences(path)))
+            self.assertEqual(asr.render_text("CLOUD", use_itn=False, final=True,
+                                             corrections=asr.compile_corrections(asr.personal_preferences(path))), "cloud")
+            path.write_text("cloud -> Claude\nCLOUD -> Other", encoding="utf8")
+            self.assertIsNone(asr.compile_corrections(asr.personal_preferences(path)))
+
     def test_runtime_vocabulary_is_per_phrase_and_removable(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = pathlib.Path(tmp) / "personal-words.txt"

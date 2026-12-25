@@ -142,7 +142,16 @@ def main():
             # No-overlay closed layout: card top 194dp, hotword button 239..271dp.
             lp = (int((255+16)*scale)<<16) | int((160+16)*scale)
             g.SendMessage(menu, k.WM_LBUTTONUP, 0, lp)
-            d = until(lambda: get_window(pid, "#32770"))
+            def ready_dialog():
+                d = get_window(pid, "#32770")
+                if d:
+                    try:
+                        return d if g.GetDlgItem(d, 102) else None
+                    except Exception:
+                        pass  # DialogBox has not populated all child controls yet.
+                return None
+            d = until(ready_dialog)
+            time.sleep(.08)
             assert g.GetWindowText(d) == "自定义热词 · ouuutput"
             return d
 
@@ -171,16 +180,16 @@ def main():
             edit(d,"bad/word")
             click(d,1,False)
             assert "每行" in read(d,103) and not words.exists()
-            edit(d,"Claude\r\nCLAUDE\r\n语音输入")
+            edit(d,"Claude\r\nCLAUDE\r\n语音输入\r\ncloud->Claude\r\n!cloud storage")
             click(d,1)
-            assert words.read_text(encoding="utf-8") == "Claude\n语音输入"
+            assert words.read_text(encoding="utf-8") == "Claude\n语音输入\ncloud -> Claude\n!cloud storage"
             print("PASS input guard, English/Chinese save, duplicate case handling", flush=True)
             time.sleep(.3)
             d=popup(pid,tray)
-            assert read(d,102) == "Claude\r\n语音输入"
+            assert read(d,102) == "Claude\r\n语音输入\r\ncloud -> Claude\r\n!cloud storage"
             edit(d,"Other")
             click(d,2)
-            assert words.read_text(encoding="utf-8") == "Claude\n语音输入"
+            assert words.read_text(encoding="utf-8") == "Claude\n语音输入\ncloud -> Claude\n!cloud storage"
             print("PASS reopen/cancel preserves user terms", flush=True)
         finally:
             stop(hp,pid)
@@ -188,7 +197,7 @@ def main():
         try:
             tray = until(lambda: get_window(pid, "OuuutputTrayWnd"), 25)
             d=popup(pid,tray)
-            assert read(d,102)=="Claude\r\n语音输入"
+            assert read(d,102)=="Claude\r\n语音输入\r\ncloud -> Claude\r\n!cloud storage"
             edit(d,"")
             click(d,1)
             assert words.read_text(encoding="utf-8")==""

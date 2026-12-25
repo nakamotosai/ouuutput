@@ -25,7 +25,26 @@ with tempfile.TemporaryDirectory(prefix="ouuutput-strong-ipc-") as tmp:
         words.write_text("Claude\n",encoding="utf8")
         assert send("CLOUD")=="cloud","rule deletion did not take effect"
         print("PASS next-call deletion, raw CLOUD returns cloud")
-        # Actual local ASR on the model's own public WAV, same production
+        words.write_text("AGENTS.md\nC++\nC#\n.NET\nGPT-4o\nfoo_bar\nnode.js\nOpenAI API\n测试 -> テスト\n!cloud storage\ncloud -> Claude",encoding="utf8")
+        for raw,want in [
+            ("AGENTS MD","AGENTS.md"),("AGENTS DOT MD","AGENTS.md"),("agents.md","AGENTS.md"),
+            ("C PLUS PLUS","C++"),("C SHARP","C#"),("DOT NET",".NET"),
+            ("GPT FOUR O","GPT-4o"),("FOO UNDERSCORE BAR","foo_bar"),("NODE JS","node.js"),
+            ("OPENAI API","OpenAI API"),("测试","テスト"),("CLOUD STORAGE","cloud storage")
+        ]:
+            got=send(raw)
+            assert got==want,(raw,got,want)
+            print("PASS technical literal IPC",raw,"=>",got)
+        # Same correct word + many distinct explicit mistakes, with no duplicate hint.
+        words.write_text("agents md -> AGENTS.md\nagent md -> AGENTS.md\nagents dot md -> AGENTS.md\n!cloud storage",encoding="utf8")
+        for raw in ["AGENTS MD","AGENT MD","AGENTS DOT MD"]:
+            assert send(raw)=="AGENTS.md",(raw,send(raw))
+        words.write_text("agents md -> AGENTS.md\nagents dot md -> AGENTS.md\n!cloud storage",encoding="utf8")
+        assert send("AGENT MD")=="agent md",send("AGENT MD")
+        assert send("AGENTS MD")=="AGENTS.md"
+        words.write_text("",encoding="utf8")
+        assert send("AGENTS MD")=="agents md"
+        print("PASS three-to-one technical aliases, individual removal, complete deletion.")        # Actual local ASR on the model's own public WAV, same production
         # new_stream/pump/final path. A Chinese fixture avoids inventing or
         # recording the user's pronunciation.
         fixture = next((p/"models").glob("*160ms*2026-06-05/test_wavs/2.wav"))

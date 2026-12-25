@@ -267,6 +267,29 @@ def main():
             click(d,330,204)
             assert "!cloud storage" in contents().splitlines() and "!public cloud" in contents().splitlines()
             print("PASS clearing optional aliases keeps hint; protected phrases independent",flush=True)
+            click(d,100,80)
+            edit(d,101,"AGENTS.md")
+            edit(d,102,"agents md，agent md，agents dot md")
+            click(d,330,204)
+            for line in ("agents md -> AGENTS.md","agent md -> AGENTS.md","agents dot md -> AGENTS.md"):
+                assert line in contents().splitlines()
+            click(d,305,402) # fourth target row (Claude, skill, 语音输入, AGENTS.md)
+            assert read(d,101)=="AGENTS.md" and read(d,102)=="agents md，agent md，agents dot md"
+            click(d,347,322) # editing draft: remove only the second alias
+            assert read(d,102)=="agents md，agents dot md"
+            assert "agent md -> AGENTS.md" in contents().splitlines(),"must not change disk until saving"
+            click(d,330,204)
+            assert "agent md -> AGENTS.md" not in contents().splitlines()
+            assert "agents md -> AGENTS.md" in contents().splitlines()
+            edit(d,101,"AGENTS.md")
+            edit(d,102,"agent md")
+            click(d,330,204)
+            assert all(line in contents().splitlines() for line in ("agents md -> AGENTS.md","agent md -> AGENTS.md","agents dot md -> AGENTS.md"))
+            # Native GUI accepts punctuation and actual spellings as well as Japanese.
+            for target in ("C++","C#",".NET","GPT-4o","foo_bar","node.js","OpenAI API","日本語","テスト"):
+                edit(d,101,target);edit(d,102,"");click(d,330,204)
+                assert target in contents().splitlines(), target
+            print("PASS actual editor accepts technical/Japanese literals, three-to-one aliases, individually removes and appends aliases",flush=True)
             click(d,368,28)
             until(lambda:not g.IsWindow(d))
         finally:
@@ -275,15 +298,13 @@ def main():
         try:
             tray = until(lambda: get_window(pid, "OuuutputTrayWnd"), 25)
             d=popup(pid,tray)
-            assert set(contents().splitlines())=={"cloud -> Claude","clod -> Claude","skill","语音输入","!cloud storage","!public cloud"}
+            assert {"cloud -> Claude","clod -> Claude","skill","语音输入","!cloud storage","!public cloud","agents md -> AGENTS.md","agent md -> AGENTS.md","agents dot md -> AGENTS.md","C++","C#",".NET","GPT-4o","foo_bar","node.js","OpenAI API","日本語","テスト"}==set(contents().splitlines())
             click(d,305,282)
             assert read(d,101)=="Claude" and read(d,102)=="cloud，clod"
             click(d,243,204)
-            click(d,347,282)
-            assert "Claude" not in contents()
-            click(d,347,282)  # next correct-word row: skill
-            assert "skill" not in contents().splitlines()
-            click(d,347,282)  # plain Chinese hint
+            # Delete all 13 correct targets, each row takes all of its aliases.
+            for _ in range(13):
+                click(d,347,282)
             assert set(contents().splitlines())=={"!cloud storage","!public cloud"}
             click(d,285,80)
             click(d,347,282)

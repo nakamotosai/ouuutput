@@ -78,6 +78,38 @@ def encode(phrases):
     return "/".join(words) or None
 
 
+def phrase_filter(model_dir):
+    """Keep only phrases whose actual BPE pieces can cover every token.
+    Reject an unsupported phrase independently instead of poisoning the entire
+    native hotword list. No guessed token IDs, no model writes.
+    """
+    from functools import lru_cache
+    try:
+        pieces = {line.split()[0] for line in (Path(model_dir)/"tokens.txt").read_text(encoding="utf8").splitlines() if line.strip()}
+    except (OSError,UnicodeError):
+        return lambda _hints:None
+    @lru_cache(maxsize=8192)
+    def covered(word):
+        word="▁"+word
+        reachable=[False]*(len(word)+1)
+        reachable[0]=True
+        for i in range(len(word)):
+            if reachable[i]:
+                for j in range(i+1,len(word)+1):
+                    if word[i:j] in pieces:
+                        reachable[j]=True
+        return reachable[-1]
+    def filter_phrases(hints):
+        if not hints:
+            return None
+        result=[]
+        for phrase in hints.split("/"):
+            encoded=encode(phrase)
+            if encoded and all(covered(word) for word in encoded.split()):
+                result.append(phrase)
+        return "/".join(dict.fromkeys(result)) or None
+    return filter_phrases
+
 @contextmanager
 def vocab_for(model_dir):
     """The native recognizer only needs the score table during construction."""

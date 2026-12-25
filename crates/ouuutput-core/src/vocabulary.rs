@@ -4,23 +4,34 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 pub const FILE: &str = "personal-words.txt";
+fn lexical(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || ('\u{4e00}'..='\u{9fff}').contains(&c)
+        || ('\u{3041}'..='\u{3096}').contains(&c)
+        || ('\u{30a1}'..='\u{30fa}').contains(&c)
+        || matches!(c, '々' | 'ー')
+}
 pub(crate) fn term(value: &str) -> Option<String> {
     let word = value.trim();
-    if !(2..=32).contains(&word.chars().count())
-        || !word.chars().all(|c| {
-            c.is_ascii_alphanumeric() || ('\u{4e00}'..='\u{9fff}').contains(&c) || c == ' '
-        })
+    // These literal technical symbols are not grammar delimiters. Reject
+    // controls, quotes, slash, colon, commas, arrows, and comment prefixes.
+    if !(2..=64).contains(&word.chars().count())
+        || word.starts_with('#')
+        || word.contains(" # ")
+        || !word.chars().any(lexical)
+        || !word
+            .chars()
+            .all(|c| lexical(c) || matches!(c, ' ' | '.' | '+' | '#' | '-' | '_'))
     {
         return None;
     }
     Some(word.split_ascii_whitespace().collect::<Vec<_>>().join(" "))
 }
-
 pub(crate) fn normalize(text: &str) -> Result<String, &'static str> {
     let mut words: Vec<String> = Vec::new();
     let mut aliases: Vec<(String, String)> = Vec::new();
     let invalid =
-        "每行可填 2–32 字的热词、错词 -> 正确词、或 !保留短语。仅汉字、字母、数字和空格。";
+        "每行可填 2–64 字的热词、错词 -> 正确词、或 !保留短语。支持汉字、日语假名、字母、数字及 . + # - _。";
     for line in text.trim_start_matches('\u{feff}').lines() {
         let word = line.trim();
         if word.is_empty() {
@@ -69,7 +80,7 @@ pub(crate) fn read(path: &Path) -> io::Result<Option<String>> {
     match fs::metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
-        Ok(m) if m.len() > 16_384 => Err(io::Error::other("vocabulary too large")),
+        Ok(m) if m.len() > 32_768 => Err(io::Error::other("vocabulary too large")),
         Ok(_) => fs::read_to_string(path).map(Some),
     }
 }
@@ -124,8 +135,8 @@ mod tests {
             "ABC\r\n语音输入"
         );
         assert_eq!(normalize("").unwrap(), "");
-        for s in ["free:3", "bad/word", "abc # extra", "一", &"文".repeat(33)] {
-            assert!(normalize(s).is_err());
+        for s in ["free:3", "bad/word", "abc # extra", "一", &"文".repeat(65)] {
+            assert!(normalize(s).is_err(), "{s}");
         }
         assert!(normalize(&(0..65).map(|i| format!("tt{i}\n")).collect::<String>()).is_err());
     }
@@ -149,6 +160,49 @@ mod tests {
         ] {
             assert!(normalize(bad).is_err(), "{bad}");
         }
+    }
+    #[test]
+    fn technical_words_and_japanese_are_safe_literal_terms() {
+        for value in [
+            "AGENTS.md",
+            "C++",
+            "C#",
+            ".NET",
+            "GPT-4o",
+            "foo_bar",
+            "node.js",
+            "OpenAI API",
+            "日本語",
+            "こんにちは",
+            "カタカナ",
+            "東京テスト",
+            "语音输入",
+        ] {
+            assert_eq!(term(value).as_deref(), Some(value));
+            assert_eq!(normalize(value).as_deref(), Ok(value));
+        }
+        assert_eq!(
+            normalize("AGENTS.md\nagents md -> AGENTS.md\nagents dot md -> AGENTS.md").unwrap(),
+            "agents md -> AGENTS.md\r\nagents dot md -> AGENTS.md"
+        );
+        for bad in [
+            "++",
+            "#AI",
+            "a/b",
+            "a:b",
+            "a,b",
+            "a; b",
+            "\"AGENTS.md\"",
+            "a->b",
+            "a\t b",
+            "a\nb",
+            "a\\b",
+            "a|b",
+        ] {
+            assert!(term(bad).is_none(), "{bad}");
+        }
+        assert!(term(&"a".repeat(64)).is_some());
+        assert!(term(&"a".repeat(65)).is_none());
     }
     #[test]
     fn edits_never_persist_the_reference_or_clobber_a_newer_copy() {

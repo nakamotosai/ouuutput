@@ -25,6 +25,7 @@
                             [--twopass --twopass-model-dir <dir>]
 """
 import sys, os, glob, json, base64, argparse, time, traceback, unicodedata, re
+from functools import lru_cache
 
 sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
 
@@ -282,40 +283,69 @@ def render_text(t, punct=None, use_itn=True, punct_mode="keep",
 
 
 def _word_lines(path, limit):
-    """Read bounded UTF-8 config, not history or transcripts."""
+    """Bounded config only; whitespace/comments compatible with older lists."""
     if not path:
         return []
     try:
-        with open(path, encoding="utf-8-sig") as f:
-            content = f.read(16385)
+        with open(path, "rb") as f:
+            raw = f.read(32769)
+        if len(raw) > 32768:
+            return []
+        content = raw.decode("utf-8-sig")
     except FileNotFoundError:
         return []
     except (OSError, UnicodeError):
         note("[sidecar] 无法读取本地词表，忽略本次偏置")
         return []
-    if len(content) > 16384:
-        return []
     return [line.strip() for line in content.splitlines()
             if line.strip() and not line.lstrip().startswith("#")][:limit]
 
 
+def _lexical(c):
+    return ((c.isascii() and c.isalnum()) or "\u4e00" <= c <= "\u9fff"
+            or "\u3041" <= c <= "\u3096" or "\u30a1" <= c <= "\u30fa"
+            or c in "々ー")
+
+
+_TECH = frozenset(".+#-_")
+_DIGIT_EN = ("ZERO","ONE","TWO","THREE","FOUR","FIVE","SIX","SEVEN","EIGHT","NINE")
+_DIGIT_ZH = "零一二三四五六七八九"
+
+
 def _valid_term(word):
-    word = " ".join(word.split(" "))  # preserve permitted ASCII spacing only
-    if not 2 <= len(word) <= 32 or not all(
-            "\u4e00" <= c <= "\u9fff" or c == " " or
-            (c.isascii() and c.isalnum()) for c in word):
+    word = word.strip()
+    if not 2 <= len(word) <= 64 or word.startswith("#") or " # " in word or not any(map(_lexical, word)) or not all(
+            _lexical(c) or c == " " or c in _TECH for c in word):
         return None
     return " ".join(word.split())
 
 
-def personal_preferences(path):
-    """Plain line = native soft hint; alias -> target = explicit correction;
-    !phrase = exception preserved verbatim. Never infer rules from history.
-    Only the target enters the recognizer's hotword graph. Every alias target
-    automatically joins the native hints, once per case-folded correct word;
-    standalone hints are needed only for words without aliases.
+def _native_projections(word):
+    """Project only pronounceable text into the bundled zh/en graph.
+    The literal spelling lives separately, never send symbol syntax or kana.
+    Digits are not pieces in the shipped model; use spoken en/zh forms.
     """
-    hints, replacements, protected = {}, {}, {}
+    if any("\u3041" <= c <= "\u30fa" or c in "々ー" for c in word):
+        return []
+    s = word.upper()
+    s = re.sub(r"^\.", "DOT ", s)
+    s = s.replace("+", " PLUS ").replace("#", " SHARP ")
+    s = re.sub(r"[._-]", " ", s)
+    variants = []
+    for names in (_DIGIT_EN, _DIGIT_ZH) if re.search(r"[0-9]", s) else (_DIGIT_EN,):
+        spoken = re.sub(r"[0-9]", lambda m: " " + names[int(m.group())] + " ", s)
+        phrase = " ".join(spoken.split())
+        if phrase and phrase not in variants:
+            variants.append(phrase)
+    return variants
+
+
+def personal_preferences(path):
+    """(native hints, explicit alias pairs, protected, exact desired words).
+    All entries are user-declared. The native recognizer is not a spelling
+    engine, so retain the exact user-specified spelling separately.
+    """
+    plains, replacements, protected = {}, {}, {}
     conflicts = set()
     for line in _word_lines(path, 64):
         if line.startswith("!"):
@@ -336,57 +366,146 @@ def personal_preferences(path):
         else:
             word = _valid_term(line)
             if word:
-                hints[word.upper()] = None
+                plains.setdefault(word.casefold(), word)
     for key in conflicts:
         replacements.pop(key, None)
+    # The explicitly mapped spelling wins over a redundant old soft hint.
+    # If legacy aliases intentionally use different case for one target,
+    # retain their literal results; skip automatic spelling for that key.
+    exact = dict(plains)
+    variants = {}
     for _, target in replacements.values():
-        hints[target.upper()] = None
-    return list(hints), list(replacements.values()), list(protected.values())
+        variants.setdefault(target.casefold(), set()).add(target)
+    for key, forms in variants.items():
+        if len(forms) == 1:
+            exact[key] = next(iter(forms))
+        else:
+            exact.pop(key, None)
+    hints = {}
+    for target in list(exact.values()) + [v[1] for v in replacements.values()]:
+        for projection in _native_projections(target):
+            hints[projection] = None
+    return list(hints), list(replacements.values()), list(protected.values()), list(exact.values())
 
 
 def _term_pattern(phrase):
-    # ASCII lexical boundaries are intentional: adjacent Han characters are
-    # valid mixed-language dictation, but cloudflare/cloud_2 are not "cloud".
-    body = r"\s+".join(re.escape(word) for word in phrase.split())
-    if phrase[0].isascii() and phrase[0].isalnum():
-        body = r"(?<![A-Za-z0-9_@])(?<![A-Za-z0-9]\.)" + body
-    if phrase[-1].isascii() and phrase[-1].isalnum():
-        body += r"(?![A-Za-z0-9_@]|\.[A-Za-z0-9])"
+    # Match exact lexical boundaries, including surrounding technical symbols.
+    # A suffix of a longer identifier/filename/domain/email is not our word.
+    chunks = []
+    for c in phrase:
+        if c == " ":
+            if not chunks or chunks[-1] != r"\s+":
+                chunks.append(r"\s+")
+        elif c in _TECH:
+            chunks.append(r"\s*" + re.escape(c) + r"\s*")
+        else:
+            chunks.append(re.escape(c))
+    body = "".join(chunks)
+    # Do not consume outer whitespace for leading/trailing punctuation.
+    if phrase[0] in _TECH:
+        body = body.removeprefix(r"\s*")
+    if phrase[-1] in _TECH:
+        body = body.removesuffix(r"\s*")
+    if phrase[0].isascii() and (phrase[0].isalnum() or phrase[0] in _TECH):
+        body = r"(?<![A-Za-z0-9_@+#.-])" + body
+    if phrase[-1].isascii() and (phrase[-1].isalnum() or phrase[-1] in _TECH):
+        body += r"(?![A-Za-z0-9_@+#-]|\.[A-Za-z0-9])"
     return body
 
 
+_FILE_SUFFIXES = frozenset(("md","js","ts","jsx","tsx","py","json","yaml","yml","toml","txt","html","css","rs","xml","csv","ini","exe","zip","sh","ps1"))
+
+
+@lru_cache(maxsize=256)
+def _technical_forms(target):
+    """Finite spoken/typographic readings of an explicitly saved technical term.
+    Do not infer arbitrary homophones; only these symbol readings.
+    """
+    if not any(c in _TECH for c in target):
+        return []
+    forms = set()
+    # An exact filename-like extension is a distinct, bounded spoken phrase.
+    m = re.fullmatch(r"([A-Za-z0-9_+-]+)\.([A-Za-z0-9]+)", target)
+    if m and m.group(2).casefold() in _FILE_SUFFIXES and all(c.isalnum() for c in m.group(1)):
+        forms.add(m.group(1) + " " + m.group(2))
+    symbols = {".":" DOT ", "+":" PLUS ", "#":" SHARP ", "-":" DASH ", "_":" UNDERSCORE "}
+    spoken = " ".join("".join(symbols.get(c, c) for c in target).split())
+    forms.add(spoken)
+    # Common Mandarin symbol readings, never a bare letter for C++/C#/.NET.
+    zh_symbols = {".":" 点 ", "+":" 加 ", "#":" 井号 ", "-":" 横杠 ", "_":" 下划线 "}
+    forms.add(" ".join("".join(zh_symbols.get(c, c) for c in target).split()))
+    # Bounded equivalent format for identifiers with a separator. Only allow a
+    # bare spaces form for a version number or a known filename extension,
+    # not arbitrary ordinary words such as "foo bar".
+    if re.fullmatch(r"[A-Za-z]+-[0-9][A-Za-z0-9]*",target):
+        forms.add(target.replace("-"," "))
+        forms.add(target.replace("-",""))
+        forms.add(re.sub(r"([0-9])([A-Za-z])",r"\1 \2",target.replace("-"," ")))
+        forms.add(re.sub(r"([0-9])([A-Za-z])",r"\1 \2",target.replace("-","")))
+        for names in (_DIGIT_EN, _DIGIT_ZH):
+            forms.add(" ".join(re.sub(r"[0-9]",lambda m:" "+names[int(m.group())]+" ",target.replace("-"," ")).split()))
+    # The existing repair/polish/ITN pipeline may collapse adjacent Han or
+    # punctuation spaces. Generate those exact rendered equivalents, with no
+    # correction rules applied, instead of inventing fuzzy matches.
+    expanded=set(forms)
+    for form in forms:
+        for itn in (False, True):
+            expanded.add(render_text(form,use_itn=itn,punct_mode="space",final=True))
+    return sorted(f for f in expanded if f and f.casefold()!=target.casefold())
+
+
 def compile_corrections(preferences):
-    _, replacements, protected = preferences
-    if not replacements:
+    _, replacements, protected, targets = preferences
+    # User-provided aliases beat generated equivalents; exceptions beat both.
+    # If generated readings overlap across different desired words, skip the
+    # ambiguous reading. Matching is one pass, never recursive.
+    reserved = {p.casefold() for p in protected}
+    explicit = {p.casefold(): (p,t) for p,t in replacements}
+    literals = {t.casefold():(t,t) for t in targets}
+    automatic = {}
+    ambiguous = set()
+    for t in targets:
+        for form in _technical_forms(t):
+            k = form.casefold()
+            if k in reserved or k in explicit or k in literals:
+                continue
+            if k in automatic and automatic[k][1]!=t:
+                ambiguous.add(k)
+            else:
+                automatic[k]=(form,t)
+    for k in ambiguous:
+        automatic.pop(k,None)
+    entries = [(p,None,0) for p in protected]
+    entries += [(p,t,1) for k,(p,t) in explicit.items() if k not in reserved]
+    entries += [(p,t,2) for k,(p,t) in literals.items() if k not in reserved and k not in explicit]
+    entries += [(p,t,3) for p,t in automatic.values()]
+    if not any(v is not None for _,v,_ in entries):
         return None
-    # One non-recursive pass. Longer matching protected phrases take precedence;
-    # exception phrases that begin earlier also consume their whole span.
-    entries = [(p, None) for p in protected] + replacements
-    entries.sort(key=lambda item: (-len(item[0]), item[1] is not None))
-    pattern = re.compile("|".join(
-        f"(?P<t{i}>{_term_pattern(phrase)})" for i, (phrase, _) in enumerate(entries)), re.I)
-    return pattern, tuple(value for _, value in entries)
+    entries.sort(key=lambda v:(-len(v[0]),v[2]))
+    pattern = re.compile("|".join(f"(?P<t{i}>{_term_pattern(phrase)})"
+                                 for i,(phrase,_,_) in enumerate(entries)), re.I)
+    return pattern,tuple(v for _,v,_ in entries)
 
 
-def apply_corrections(text, rules):
+def apply_corrections(text,rules):
     if not rules or not text:
         return text
-    pattern, targets = rules
-    return pattern.sub(lambda m: targets[int(m.lastgroup[1:])]
-                       if targets[int(m.lastgroup[1:])] is not None else m.group(), text)
+    pattern,targets=rules
+    return pattern.sub(lambda m:targets[int(m.lastgroup[1:])]
+                        if targets[int(m.lastgroup[1:])] is not None else m.group(),text)
 
 
-def stream_hints(personal_path, context_path, context_enabled, preferences=None):
-    """Use only validated native hotword phrases; correction syntax is local."""
+def stream_hints(personal_path,context_path,context_enabled,preferences=None):
+    """Only pronounceable phrase projections go to the native recognizer."""
     if preferences is None:
-        preferences = personal_preferences(personal_path)
-    result = dict.fromkeys(preferences[0])
-    for line in _word_lines(context_path if context_enabled else None, 24):
-        word = _valid_term(line)
+        preferences=personal_preferences(personal_path)
+    result=dict.fromkeys(preferences[0])
+    for line in _word_lines(context_path if context_enabled else None,24):
+        word=_valid_term(line)
         if word:
-            result[word.upper()] = None
+            for projection in _native_projections(word):
+                result[projection]=None
     return "/".join(result) or None
-
 
 def main():
     ap = argparse.ArgumentParser()
@@ -658,8 +777,13 @@ def main():
     _stream = [None]
     current_hints = None
     current_corrections = None
+    primary_filter = xasr_vocab.phrase_filter(a.model_dir) if marked else None
+    tp_filter = xasr_vocab.phrase_filter(a.twopass_model_dir) if tp is not None and tp_marked else None
 
     def create_with_hints(model, marked_han, hints):
+        if marked_han:
+            filt = tp_filter if model is tp else primary_filter
+            hints = filt(hints) if filt else None
         hw_str = xasr_vocab.encode(hints) if marked_han else hints
         if hw_str:
             try:

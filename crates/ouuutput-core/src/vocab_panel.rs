@@ -15,6 +15,7 @@ const PER_PAGE: usize = 5;
 const RAISE: u32 = 0x8000 + 31;
 const WM_CLOSE: u32 = 0x10;
 const WM_CTLCOLOREDIT: u32 = 0x133;
+const WM_COMMAND: u32 = 0x111;
 const WM_DPICHANGED: u32 = 0x02e0;
 const WM_NCHITTEST: u32 = 0x84;
 const WM_SETFONT: u32 = 0x30;
@@ -217,7 +218,7 @@ fn alias_sources(input: &str) -> Result<Vec<String>, &'static str> {
         if s.trim().is_empty() {
             continue;
         }
-        let v = vocabulary::term(s).ok_or("错误写法需 2～32 个汉字、字母、数字或空格。")?;
+        let v = vocabulary::term(s).ok_or("错误写法 2～64 字，支持 . + # - _。")?;
         if !out.iter().any(|a| a.eq_ignore_ascii_case(&v)) {
             out.push(v)
         }
@@ -232,6 +233,7 @@ enum Hit {
     Cancel,
     Edit(usize),
     Delete(usize),
+    AliasDelete(usize),
     Prev,
     Next,
 }
@@ -240,6 +242,7 @@ struct Model {
     rules: Vec<Rule>,
     mode: usize,
     page: usize,
+    alias_page: usize,
     editing: Option<usize>,
     status: String,
     error: bool,
@@ -252,6 +255,7 @@ impl Model {
             rules: parse_rows(&text),
             mode: 0,
             page: 0,
+            alias_page: 0,
             editing: None,
             status: "正确词自动优先识别 · 错词可选".into(),
             error: false,
@@ -292,7 +296,7 @@ impl Model {
                 Err(_) => self.fail("已写入，但无法核验。请重新打开。"),
             },
             Err(e) => self.fail(if e.starts_with("每行") {
-                "请填写 2～32 个字母、数字、汉字或空格。"
+                "请填写 2～64 字，支持 . + # - _。"
             } else {
                 e
             }),
@@ -301,9 +305,9 @@ impl Model {
     fn add(&mut self, a: String, b: String) -> bool {
         let Some(target) = vocabulary::term(&a) else {
             return self.fail(if self.mode == 0 {
-                "正确词需 2～32 个汉字、字母、数字或空格。"
+                "正确词 2～64 字，支持 . + # - _。"
             } else {
-                "保留短语需 2～32 个汉字、字母、数字或空格。"
+                "保留短语 2～64 字，支持 . + # - _。"
             });
         };
         let mut next = self.rules.clone();
@@ -398,12 +402,18 @@ impl Model {
             if let Some(i) = word_pos(&self.rules, &target) {
                 self.page = self.indices().iter().position(|v| *v == i).unwrap_or(0) / PER_PAGE;
             }
+            if target
+                .chars()
+                .any(|c| ('\u{3041}'..='\u{30fa}').contains(&c))
+            {
+                self.status = "已保存 · 假名无法原生加权，可设纠错".into();
+            }
             return true;
         }
         false
     }
 }
-fn hit_regions(m: &Model) -> Vec<(RectF, Hit)> {
+fn hit_regions(m: &Model, draft: Option<&[String]>) -> Vec<(RectF, Hit)> {
     let mut out = vec![(rect(W - 43., 15., W - 14., 43.), Hit::Close)];
     for i in 0..2 {
         let x = 15. + (W - 30.) / 2. * i as f32;
@@ -413,6 +423,23 @@ fn hit_regions(m: &Model) -> Vec<(RectF, Hit)> {
         out.push((rect(W - 173., 190., W - 111., 219.), Hit::Cancel));
     }
     out.push((rect(W - 104., 190., W - 22., 219.), Hit::Save));
+    if let Some(aliases) = draft {
+        let pages = aliases.len().div_ceil(PER_PAGE).max(1);
+        let page = m.alias_page.min(pages - 1);
+        for (line, i) in (0..aliases.len())
+            .skip(page * PER_PAGE)
+            .take(PER_PAGE)
+            .enumerate()
+        {
+            let y = 264. + line as f32 * 40.;
+            out.push((rect(W - 78., y + 5., W - 21., y + 31.), Hit::AliasDelete(i)));
+        }
+        if pages > 1 {
+            out.push((rect(15., 470., 62., 496.), Hit::Prev));
+            out.push((rect(W - 62., 470., W - 15., 496.), Hit::Next));
+        }
+        return out;
+    }
     for (line, &i) in m
         .indices()
         .iter()
@@ -515,12 +542,12 @@ unsafe fn move_inputs(st: &mut State) {
             ShowWindow(h, if idx == 0 || dual { SW_SHOW } else { SW_HIDE });
             let cue = wide(if idx == 0 {
                 if dual {
-                    "例如 Claude"
+                    "例如 AGENTS.md"
                 } else {
                     "例如 cloud storage"
                 }
             } else {
-                "例如 cloud、clod"
+                "例如 agents md"
             });
             SendMessageW(h, 0x1501, 0, cue.as_ptr() as isize);
         }
@@ -558,9 +585,10 @@ unsafe fn clear(st: &mut State) {
         SetWindowTextW(e, wide("").as_ptr());
     }
     st.model.editing = None;
+    st.model.alias_page = 0;
 }
 unsafe fn edit_text(h: isize) -> String {
-    let mut b = vec![0u16; 2112];
+    let mut b = vec![0u16; 4160];
     let n = GetWindowTextW(h, b.as_mut_ptr(), b.len() as i32).max(0) as usize;
     String::from_utf16_lossy(&b[..n])
 }
@@ -595,6 +623,7 @@ unsafe fn action(hwnd: isize, hit: Hit) {
             Hit::Edit(i) => {
                 if let Some(r) = st.model.rules.get(i).cloned() {
                     st.model.editing = Some(i);
+                    st.model.alias_page = 0;
                     let (a, b) = r.display_fields();
                     SetWindowTextW(st.edit[0], wide(&a).as_ptr());
                     SetWindowTextW(st.edit[1], wide(&b).as_ptr());
@@ -613,8 +642,39 @@ unsafe fn action(hwnd: isize, hit: Hit) {
                     }
                 }
             }
-            Hit::Prev => st.model.page = st.model.page.saturating_sub(1),
-            Hit::Next => st.model.page = (st.model.page + 1).min(st.model.pages() - 1),
+            Hit::AliasDelete(i) => {
+                if let Ok(mut list) = alias_sources(&edit_text(st.edit[1])) {
+                    if i < list.len() {
+                        list.remove(i);
+                        SetWindowTextW(st.edit[1], wide(&list.join("，")).as_ptr());
+                        st.model.alias_page = st
+                            .model
+                            .alias_page
+                            .min(list.len().div_ceil(PER_PAGE).max(1) - 1);
+                        st.model.error = false;
+                        st.model.status = "已移除该错词 · 保存修改后生效".into();
+                    }
+                }
+            }
+            Hit::Prev => {
+                if st.model.mode == 0 && st.model.editing.is_some() {
+                    st.model.alias_page = st.model.alias_page.saturating_sub(1);
+                } else {
+                    st.model.page = st.model.page.saturating_sub(1);
+                }
+            }
+            Hit::Next => {
+                if st.model.mode == 0 && st.model.editing.is_some() {
+                    let pages = alias_sources(&edit_text(st.edit[1]))
+                        .unwrap_or_default()
+                        .len()
+                        .div_ceil(PER_PAGE)
+                        .max(1);
+                    st.model.alias_page = (st.model.alias_page + 1).min(pages - 1);
+                } else {
+                    st.model.page = (st.model.page + 1).min(st.model.pages() - 1);
+                }
+            }
         }
     });
     if hit == Hit::Close {
@@ -876,8 +936,8 @@ unsafe fn paint(hwnd: isize, hdc: isize) {
         if dual && st.model.editing.is_none() {
             p.txt(
                 rect(24., 190., W - 111., 219.),
-                "多个错词用逗号分开",
-                10.5,
+                "支持 . + # - _ · 错词用逗号隔开",
+                10.0,
                 false,
                 c.muted,
                 Align::Left,
@@ -907,124 +967,221 @@ unsafe fn paint(hwnd: isize, hdc: isize) {
             true,
             false,
         );
-        p.txt(
-            rect(15., 237., W - 15., 258.),
-            &format!("已保存 · {} 项", st.model.indices().len()),
-            12.5,
-            true,
-            c.ink,
-            Align::Left,
-        );
-        let ids = st.model.indices();
-        let start = st.model.page * PER_PAGE;
-        if ids.is_empty() {
-            p.box_(
-                rect(15., 264., W - 15., 320.),
-                9.,
-                c.card,
-                Some(c.card_border),
-            );
+        if dual && st.model.editing.is_some() {
+            let raw = edit_text(st.edit[1]);
+            let draft = alias_sources(&raw);
+            let invalid = draft.is_err();
+            let list = draft.unwrap_or_default();
+            let pages = list.len().div_ceil(PER_PAGE).max(1);
+            let page = st.model.alias_page.min(pages - 1);
             p.txt(
-                rect(22., 266., W - 22., 317.),
-                "还没有设置，先在上方添加一条。",
+                rect(15., 237., W - 15., 258.),
+                &format!("关联的错误写法 · {} 项（修改后保存）", list.len()),
                 12.,
-                false,
-                c.muted,
-                Align::Center,
+                true,
+                c.ink,
+                Align::Left,
             );
-        }
-        for (line, &i) in ids.iter().skip(start).take(PER_PAGE).enumerate() {
-            let y = 264. + line as f32 * 40.;
-            p.box_(
-                rect(15., y, W - 15., y + 36.),
-                7.,
-                c.card,
-                Some(c.card_border),
-            );
-            match &st.model.rules[i] {
-                Rule::Word { target, aliases } => {
-                    p.txt(
-                        rect(24., y + 1., W - 104., y + 20.),
-                        &short(target, 26),
-                        12.3,
-                        true,
-                        c.ink,
-                        Align::Left,
-                    );
-                    let detail = if aliases.is_empty() {
-                        "仅优先识别".into()
+            if list.is_empty() {
+                p.box_(
+                    rect(15., 264., W - 15., 320.),
+                    9.,
+                    c.card,
+                    Some(c.card_border),
+                );
+                p.txt(
+                    rect(22., 266., W - 22., 317.),
+                    if invalid {
+                        "请检查上方错误写法的格式。"
                     } else {
-                        let list = aliases
-                            .iter()
-                            .map(|a| a.source.as_str())
-                            .collect::<Vec<_>>()
-                            .join("、");
-                        format!("{} 个纠错 · {}", aliases.len(), list)
-                    };
-                    p.txt(
-                        rect(24., y + 19., W - 104., y + 35.),
-                        &short(&detail, 29),
-                        10.5,
-                        false,
-                        c.muted,
-                        Align::Left,
-                    );
-                }
-                Rule::Keep(a) => p.txt(
-                    rect(24., y + 1., W - 103., y + 35.),
-                    &short(a, 28),
+                        "暂无错词 · 正确词仍会优先识别"
+                    },
                     12.,
+                    false,
+                    c.muted,
+                    Align::Center,
+                );
+            }
+            for (line, (i, a)) in list
+                .iter()
+                .enumerate()
+                .skip(page * PER_PAGE)
+                .take(PER_PAGE)
+                .enumerate()
+            {
+                let y = 264. + line as f32 * 40.;
+                p.box_(
+                    rect(15., y, W - 15., y + 36.),
+                    7.,
+                    c.card,
+                    Some(c.card_border),
+                );
+                p.txt(
+                    rect(24., y + 1., W - 85., y + 35.),
+                    &short(a, 35),
+                    12.3,
                     true,
                     c.ink,
                     Align::Left,
-                ),
+                );
+                p.button(
+                    &mut hits,
+                    rect(W - 78., y + 5., W - 21., y + 31.),
+                    Hit::AliasDelete(i),
+                    "移除",
+                    h,
+                    false,
+                    true,
+                );
             }
-            p.button(
-                &mut hits,
-                rect(W - 99., y + 5., W - 60., y + 31.),
-                Hit::Edit(i),
-                "编辑",
-                h,
-                false,
-                false,
-            );
-            p.button(
-                &mut hits,
-                rect(W - 57., y + 5., W - 21., y + 31.),
-                Hit::Delete(i),
-                "删除",
-                h,
-                false,
-                true,
-            );
-        }
-        if st.model.pages() > 1 {
-            p.button(
-                &mut hits,
-                rect(15., 470., 62., 496.),
-                Hit::Prev,
-                "上一页",
-                h,
-                false,
-                false,
-            );
+            if pages > 1 {
+                p.button(
+                    &mut hits,
+                    rect(15., 470., 62., 496.),
+                    Hit::Prev,
+                    "上一页",
+                    h,
+                    false,
+                    false,
+                );
+                p.txt(
+                    rect(65., 470., W - 65., 496.),
+                    &format!("{} / {}", page + 1, pages),
+                    11.,
+                    false,
+                    c.muted,
+                    Align::Center,
+                );
+                p.button(
+                    &mut hits,
+                    rect(W - 62., 470., W - 15., 496.),
+                    Hit::Next,
+                    "下一页",
+                    h,
+                    false,
+                    false,
+                );
+            }
+        } else {
             p.txt(
-                rect(65., 470., W - 65., 496.),
-                &format!("{} / {}", st.model.page + 1, st.model.pages()),
-                11.,
-                false,
-                c.muted,
-                Align::Center,
+                rect(15., 237., W - 15., 258.),
+                &format!("已保存 · {} 项", st.model.indices().len()),
+                12.5,
+                true,
+                c.ink,
+                Align::Left,
             );
-            p.button(
-                &mut hits,
-                rect(W - 62., 470., W - 15., 496.),
-                Hit::Next,
-                "下一页",
-                h,
-                false,
-                false,
-            );
+            let ids = st.model.indices();
+            let start = st.model.page * PER_PAGE;
+            if ids.is_empty() {
+                p.box_(
+                    rect(15., 264., W - 15., 320.),
+                    9.,
+                    c.card,
+                    Some(c.card_border),
+                );
+                p.txt(
+                    rect(22., 266., W - 22., 317.),
+                    "还没有设置，先在上方添加一条。",
+                    12.,
+                    false,
+                    c.muted,
+                    Align::Center,
+                );
+            }
+            for (line, &i) in ids.iter().skip(start).take(PER_PAGE).enumerate() {
+                let y = 264. + line as f32 * 40.;
+                p.box_(
+                    rect(15., y, W - 15., y + 36.),
+                    7.,
+                    c.card,
+                    Some(c.card_border),
+                );
+                match &st.model.rules[i] {
+                    Rule::Word { target, aliases } => {
+                        p.txt(
+                            rect(24., y + 1., W - 104., y + 20.),
+                            &short(target, 26),
+                            12.3,
+                            true,
+                            c.ink,
+                            Align::Left,
+                        );
+                        let detail = if aliases.is_empty() {
+                            "仅优先识别".into()
+                        } else {
+                            let list = aliases
+                                .iter()
+                                .map(|a| a.source.as_str())
+                                .collect::<Vec<_>>()
+                                .join("、");
+                            format!("{} 个纠错 · {}", aliases.len(), list)
+                        };
+                        p.txt(
+                            rect(24., y + 19., W - 104., y + 35.),
+                            &short(&detail, 29),
+                            10.5,
+                            false,
+                            c.muted,
+                            Align::Left,
+                        );
+                    }
+                    Rule::Keep(a) => p.txt(
+                        rect(24., y + 1., W - 103., y + 35.),
+                        &short(a, 28),
+                        12.,
+                        true,
+                        c.ink,
+                        Align::Left,
+                    ),
+                }
+                p.button(
+                    &mut hits,
+                    rect(W - 99., y + 5., W - 60., y + 31.),
+                    Hit::Edit(i),
+                    "编辑",
+                    h,
+                    false,
+                    false,
+                );
+                p.button(
+                    &mut hits,
+                    rect(W - 57., y + 5., W - 21., y + 31.),
+                    Hit::Delete(i),
+                    "删除",
+                    h,
+                    false,
+                    true,
+                );
+            }
+            if st.model.pages() > 1 {
+                p.button(
+                    &mut hits,
+                    rect(15., 470., 62., 496.),
+                    Hit::Prev,
+                    "上一页",
+                    h,
+                    false,
+                    false,
+                );
+                p.txt(
+                    rect(65., 470., W - 65., 496.),
+                    &format!("{} / {}", st.model.page + 1, st.model.pages()),
+                    11.,
+                    false,
+                    c.muted,
+                    Align::Center,
+                );
+                p.button(
+                    &mut hits,
+                    rect(W - 62., 470., W - 15., 496.),
+                    Hit::Next,
+                    "下一页",
+                    h,
+                    false,
+                    false,
+                );
+            }
         }
         p.txt(
             rect(16., 497., W - 16., 520.),
@@ -1071,6 +1228,10 @@ unsafe fn raise(hwnd: isize) {
 unsafe extern "system" fn proc(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize {
     match msg {
         WM_ERASEBKGND => 1,
+        WM_COMMAND if (wp >> 16) == 0x300 => {
+            InvalidateRect(hwnd, ptr::null(), 0);
+            0
+        }
         WM_PAINT => {
             let mut ps: PaintStruct = std::mem::zeroed();
             if BeginPaint(hwnd, &mut ps) != 0 {
@@ -1099,7 +1260,12 @@ unsafe extern "system" fn proc(hwnd: isize, msg: u32, wp: usize, lp: isize) -> i
                 let Some(st) = st.as_ref() else { return None };
                 let x = (lp as i16) as f32 / st.scale;
                 let y = ((lp >> 16) as i16) as f32 / st.scale;
-                hit_regions(&st.model)
+                let draft = if st.model.mode == 0 && st.model.editing.is_some() {
+                    Some(alias_sources(&edit_text(st.edit[1])).unwrap_or_default())
+                } else {
+                    None
+                };
+                hit_regions(&st.model, draft.as_deref())
                     .iter()
                     .find_map(|(r, h)| r.contains(x, y).then_some(*h))
             });
@@ -1310,12 +1476,12 @@ fn run(path: PathBuf) -> Result<(), String> {
                 return Err("cannot create edit controls".into());
             }
             st.edit[i] = e;
-            SendMessageW(e, 0xc5, if i == 0 { 32 } else { 2111 }, 0);
+            SendMessageW(e, 0xc5, if i == 0 { 64 } else { 4159 }, 0);
             SendMessageW(e, 0xd3, 3, 0);
             let cue = wide(if i == 0 {
-                "例如 Claude"
+                "例如 AGENTS.md"
             } else {
-                "例如 cloud、clod"
+                "例如 agents md"
             });
             SendMessageW(e, 0x1501, 0, cue.as_ptr() as isize);
         }

@@ -120,7 +120,7 @@ class TextContract(unittest.TestCase):
                                                      corrections=corrections), wanted)
             # No mappings unless explicitly declared; clearing is next-call reversible.
             path.write_text("Claude", encoding="utf8")
-            self.assertIsNone(asr.compile_corrections(asr.personal_preferences(path)))
+            self.assertEqual(asr.apply_corrections("CLAUDE", asr.compile_corrections(asr.personal_preferences(path))), "Claude")
             self.assertEqual(asr.render_text("CLOUD", use_itn=False, final=True,
                                              corrections=asr.compile_corrections(asr.personal_preferences(path))), "cloud")
             path.write_text("cloud -> Claude\nCLOUD -> Other", encoding="utf8")
@@ -153,6 +153,64 @@ class TextContract(unittest.TestCase):
             path.write_text("", encoding="utf8")
             self.assertIsNone(asr.stream_hints(path, None, False))
             self.assertIsNone(asr.compile_corrections(asr.personal_preferences(path)))
+
+    def test_technical_terms_exact_spelling_and_safe_readings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=pathlib.Path(tmp)/"personal-words.txt"
+            corpus=("AGENTS.md\nagent md -> AGENTS.md\nagents dot md -> AGENTS.md\nC++\nC#\n.NET\nGPT-4o\nfoo_bar\nnode.js\nOpenAI API\n语音输入\n日本語\nテスト\n测试 -> テスト\ncloud -> Claude\n!cloud storage")
+            path.write_text(corpus,encoding="utf8")
+            prefs=asr.personal_preferences(path)
+            self.assertEqual(len([x for x in prefs[3] if x.casefold()=="agents.md"]),1)
+            self.assertIn("AGENTS MD",prefs[0])
+            self.assertIn("C PLUS PLUS",prefs[0])
+            self.assertIn("C SHARP",prefs[0])
+            self.assertIn("DOT NET",prefs[0])
+            self.assertIn("GPT FOUR O",prefs[0])
+            self.assertIn("FOO BAR",prefs[0])
+            self.assertIn("NODE JS",prefs[0])
+            self.assertIn("OPENAI API",prefs[0])
+            self.assertFalse(any(any(c in ".+#-_" or "\u3041"<=c<="\u30fa" or c.isdecimal() for c in v) for v in prefs[0]))
+            rules=asr.compile_corrections(prefs)
+            cases=[
+                ("AGENTS MD","AGENTS.md"),("AGENT MD","AGENTS.md"),("AGENTS DOT MD","AGENTS.md"),
+                ("agents.md","AGENTS.md"),("AGENTS . M D","AGENTS.md"),("AGENTS 点 MD","AGENTS.md"),
+                ("C PLUS PLUS","C++"),("C + +","C++"),("C 加 加","C++"),
+                ("C SHARP","C#"),("C #","C#"),("DOT NET",".NET"),(". NET",".NET"),
+                ("GPT FOUR O","GPT-4o"),("GPT 四 O","GPT-4o"),("GPT 4 O","GPT-4o"),("GPT-4O","GPT-4o"),
+                ("FOO UNDERSCORE BAR","foo_bar"),("FOO _ BAR","foo_bar"),
+                ("NODE DOT JS","node.js"),("NODE JS","node.js"),("NODE . J S","node.js"),
+                ("OPENAI API","OpenAI API"),("语音输入","语音输入"),("测试","テスト"),
+                ("CLOUD STORAGE","cloud storage"),("CLOUDFLARE","Cloudflare"),("cloud.com","cloud.com"),
+                ("CLOUD","Claude"),("C","C"),("NET","net"),("FOO BAR","foo bar"),
+                ("agents.md.bak","agents.md.bak"),("my.agents.md","my.agents.md"),
+                ("foo_bar2","foo_bar2"),("GPT-4O-MINI","GPT-4O-MINI"),("C++17","C++17"),
+                ("ASP.NET","ASP.NET"),
+            ]
+            for source, target in cases:
+                with self.subTest(source=source):
+                    base=asr.render_text(source,punct_mode="space",final=True)
+                    result=asr.render_text(source,punct_mode="space",final=True,corrections=rules)
+                    # Unrelated identifiers are required to keep exactly what the
+                    # existing formatter would produce, not a guessed casing.
+                    if source in ["agents.md.bak","my.agents.md","foo_bar2","GPT-4O-MINI","C++17","ASP.NET"]:
+                        self.assertEqual(result,base)
+                    else:self.assertEqual(result,target)
+            # An explicit differently named target beats an automatically generated reading.
+            path.write_text("AGENTS.md\nagents md -> Another",encoding="utf8")
+            self.assertEqual(asr.apply_corrections("agents md",asr.compile_corrections(asr.personal_preferences(path))),"Another")
+            # A spoken-symbol alias collision is ambiguous and must not be invented.
+            path.write_text("foo-bar\nfoo_bar\n",encoding="utf8")
+            self.assertEqual(asr.apply_corrections("foo bar",asr.compile_corrections(asr.personal_preferences(path))),"foo bar")
+            # Removal also clears canonical technical spellings and native hints.
+            path.write_text("",encoding="utf8")
+            self.assertIsNone(asr.compile_corrections(asr.personal_preferences(path)))
+            self.assertIsNone(asr.stream_hints(path,None,False))
+
+    def test_term_symbols_and_config_injection_bounds(self):
+        for v in ["AGENTS.md","C++","C#",".NET","GPT-4o","foo_bar","node.js","OpenAI API","日本語","カタカナ","こんにちは","a"*64]:
+            self.assertEqual(asr._valid_term(v),v)
+        for v in ["#AI","++","a/b","a:b","a,b","a;b","\"agents.md\"","a\nb","a\tb","a|b","a->b","a"*65]:
+            self.assertIsNone(asr._valid_term(v))
 
     def test_runtime_vocabulary_is_per_phrase_and_removable(self):
         with tempfile.TemporaryDirectory() as tmp:

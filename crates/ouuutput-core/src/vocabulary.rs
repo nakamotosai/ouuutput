@@ -103,7 +103,7 @@ fn template() -> Vec<u32> {
         0,
         0,
     ];
-    v.extend(wide("个人词库 · ouuutput"));
+    v.extend(wide("自定义热词 · ouuutput"));
     v.push(9);
     v.extend(wide("Microsoft YaHei UI"));
     let mut add = |class: u16, id: i32, style: u32, rect: [u16; 4], text: &str| {
@@ -140,7 +140,7 @@ fn template() -> Vec<u32> {
         -1,
         0,
         [10, 59, 276, 13],
-        "只填正确的词，一行一个。下次说话时优先识别，不强制替换。",
+        "输入正确写法（如 Claude、人名、术语），一行一个。下句生效。",
     );
     add(
         EDIT,
@@ -154,14 +154,14 @@ fn template() -> Vec<u32> {
         STATUS,
         0,
         [10, 177, 276, 22],
-        "仅保存到本机。最多 64 条，每条 2 至 32 字。删行后保存即可撤回。",
+        "仅本机识别提示，不强制替换；最多 64 条。删行或清空后保存即可撤回。",
     );
     add(
         BUTTON,
         IDOK.0,
         WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32,
         [159, 203, 64, 19],
-        "保存词库",
+        "保存热词",
     );
     add(BUTTON, IDCANCEL.0, WS_TABSTOP.0, [229, 203, 57, 19], "取消");
     if v.len() % 2 != 0 {
@@ -250,7 +250,7 @@ pub fn open(path: PathBuf, recent: Option<String>) {
                         windows::core::w!(
                             "无法打开词库。请检查 personal-words.txt 的大小、权限和 UTF-8 编码。"
                         ),
-                        windows::core::w!("个人词库 · ouuutput"),
+                        windows::core::w!("自定义热词 · ouuutput"),
                         MB_OK | MB_ICONERROR,
                     );
                 }

@@ -37,7 +37,7 @@ def main():
         )
     # One phrase in the fixture, one absent. Native errors may be silent,
     # so a ready signal or an empty stderr is not sufficient evidence.
-    for hints in ["不认识/机器学习", None]:
+    for hints in ["不认识/机器学习/CLAUDE", None]:
         stream = rec.create_stream(hotwords=xasr_vocab.encode(hints))
         stream.accept_waveform(16000, signal)
         stream.input_finished()
@@ -45,6 +45,7 @@ def main():
             rec.decode_stream(stream)
         result = rec.get_result_all(stream)
         assert "不认识" in result.text, result.text
+        assert "CLAUDE" not in result.text.upper(), "absent name was inserted"
         if hints:
             scores = dict(zip(result.tokens, result.context_scores))
             assert all(scores.get(" " + token, 0) > 0 for token in "不认识"), scores

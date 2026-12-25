@@ -2435,7 +2435,7 @@ fn worker(
                     .map(|(_, s, _)| s.chars().take(160).collect());
                 ouuutput_core::vocabulary::open(find_root().join(ouuutput_core::vocabulary::FILE), recent);
             } else {
-                notify_writer(&o, "请在识别结束后再打开个人词库");
+                notify_writer(&o, "请在识别结束后再打开自定义热词");
             }
         }
         if COPY_REQUEST.swap(false, std::sync::atomic::Ordering::SeqCst) && !o.dry {

@@ -772,8 +772,8 @@ fn build_layout(f: &TrayFlags, open: Option<Drawer>, title_ver: &str) -> Layout 
     }
     y += mode_card_h + 8.0;
 
-    // 4) 常用开关卡片（保留最日常的 2 项）
-    let sw_card_h = 84.0;
+    // 4) 常用设置：热词是主动配置，始终直接可见，不藏在排版抽屉。
+    let sw_card_h = 118.0;
     w.push(Widget {
         rect: RectF { l: inner_l, t: y, r: inner_r, b: y + sw_card_h },
         kind: WidgetKind::CardBg,
@@ -789,7 +789,12 @@ fn build_layout(f: &TrayFlags, open: Option<Drawer>, title_ver: &str) -> Layout 
         action: Some(Action::CommandKeepOpen(ID_CTX_BIAS)),
     });
     w.push(Widget {
-        rect: RectF { l: inner_l + 6.0, t: y + 42.0, r: inner_r - 6.0, b: y + 80.0 },
+        rect: RectF { l: inner_l + 10.0, t: y + 45.0, r: inner_r - 10.0, b: y + 77.0 },
+        kind: WidgetKind::ToolBtn { text: "自定义热词 · 添加 Claude / 人名 / 术语".into() },
+        action: Some(Action::CommandClose(ID_PERSONAL_WORDS)),
+    });
+    w.push(Widget {
+        rect: RectF { l: inner_l + 6.0, t: y + 78.0, r: inner_r - 6.0, b: y + 114.0 },
         kind: WidgetKind::ToggleRow {
             title: "开机自动启动".into(),
             subtitle: Some("登录 Windows 后静默驻留托盘".into()),
@@ -801,7 +806,7 @@ fn build_layout(f: &TrayFlags, open: Option<Drawer>, title_ver: &str) -> Layout 
 
     // 5) 排版与断句细节（折叠抽屉）
     let typo_open = open == Some(Drawer::Typography);
-    let typo_h = if typo_open { 250.0 } else { 38.0 };
+    let typo_h = if typo_open { 220.0 } else { 38.0 };
     w.push(Widget {
         rect: RectF { l: inner_l, t: y, r: inner_r, b: y + typo_h },
         kind: WidgetKind::CardBg,
@@ -878,11 +883,6 @@ fn build_layout(f: &TrayFlags, open: Option<Drawer>, title_ver: &str) -> Layout 
                 action: Some(Action::CommandKeepOpen(ID_SILENCE_BASE + i)),
             });
         }
-        w.push(Widget {
-            rect: RectF { l: inner_l + 10.0, t: ty + 29.0, r: inner_r - 10.0, b: ty + 54.0 },
-            kind: WidgetKind::ToolBtn { text: "个人词库 · 添加或修改常用词".into() },
-            action: Some(Action::CommandClose(ID_PERSONAL_WORDS)),
-        });
     }
     y += typo_h + 8.0;
 
@@ -2222,6 +2222,36 @@ mod tests {
             for w in &l.widgets {
                 assert!(w.rect.l >= 0.0 && w.rect.r <= l.panel_w + 0.5, "oob x: {:?}", w.rect);
                 assert!(w.rect.t >= 0.0 && w.rect.b <= l.panel_h + 0.5, "oob y: {:?}", w.rect);
+            }
+        }
+    }
+
+    #[test]
+    fn hotword_editor_is_always_visible_in_top_level_settings() {
+        let mut f = sample_flags();
+        for mode in [0, 2, 4, 5] {
+            f.overlay_mode = mode;
+            let base = build_layout(&f, None, "v0.4.7");
+            let first = base.widgets.iter().find(|w| matches!(
+                w.action, Some(Action::CommandClose(ID_PERSONAL_WORDS))
+            )).expect("hotword editor must be visible before a drawer is opened");
+            assert!(matches!(&first.kind, WidgetKind::ToolBtn { text } if text.starts_with("自定义热词")));
+            let key = first.rect;
+            for drawer in [None, Some(Drawer::Typography), Some(Drawer::Tools)] {
+                let layout = build_layout(&f, drawer, "v0.4.7");
+                let editor: Vec<_> = layout.widgets.iter().filter(|w| matches!(
+                    w.action, Some(Action::CommandClose(ID_PERSONAL_WORDS))
+                )).collect();
+                assert_eq!(editor.len(), 1);
+                assert_eq!(editor[0].rect.t, key.t);
+                let r = editor[0].rect;
+                for w in &layout.widgets {
+                    if w.action.is_some() && !matches!(w.action, Some(Action::CommandClose(ID_PERSONAL_WORDS))) {
+                        let s = w.rect;
+                        assert!(r.b <= s.t || s.b <= r.t || r.r <= s.l || s.r <= r.l, "overlapping hotword action");
+                    }
+                }
+                assert!(r.b <= layout.panel_h);
             }
         }
     }

@@ -271,8 +271,8 @@ ouuutput $Version - local Windows voice input (no network at runtime)
      alongside the halo animation, then deliver in one shot on release.
   5. Quit: right-click the tray icon -> Exit.
 
-Personal vocabulary: right-click the tray icon, expand the typography
-section and open the vocabulary editor. Add one correct term per line;
+Custom hotwords: right-click the tray icon and select the visible hotword
+button in the main panel. Add one correct term per line (e.g. Claude);
 remove a line and save to undo. These are hints, not hard replacements.
 Keep personal-words.txt private. Old sessions are not training data.
 

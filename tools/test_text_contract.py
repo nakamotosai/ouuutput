@@ -87,6 +87,19 @@ class TextContract(unittest.TestCase):
             with self.assertRaises(ValueError):
                 xasr_vocab.export(md, md / "other.vocab")
 
+    def test_claude_hint_is_not_a_cloud_replacement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "personal-words.txt"
+            path.write_text("Claude\nCLAUDE\n语音输入\n", encoding="utf-8-sig")
+            self.assertEqual(asr.stream_hints(path, None, False), "CLAUDE/语音输入")
+            self.assertEqual(xasr_vocab.encode(asr.stream_hints(path, None, False)), "CLAUDE/语 音 输 入")
+            # A hotword guides the decoder; it does not rewrite the accepted
+            # transcript. The usual cloud noun and Claude name stay distinct.
+            self.assertEqual(asr.render_text("CLOUD", use_itn=False, final=True), "cloud")
+            self.assertEqual(asr.render_text("CLAUDE", use_itn=False, final=True), "Claude")
+            path.write_text("", encoding="utf-8")
+            self.assertIsNone(asr.stream_hints(path, None, False))
+
     def test_runtime_vocabulary_is_per_phrase_and_removable(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = pathlib.Path(tmp) / "personal-words.txt"

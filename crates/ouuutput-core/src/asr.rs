@@ -116,11 +116,26 @@ pub struct Sidecar {
 impl Sidecar {
     /// `args` 直接透传给 asr_sidecar.py（--model-dir / --punct-dir / --hotwords ...）。
     pub fn spawn(python: &Path, script: &Path, args: &[String]) -> Result<Self> {
+        Self::spawn_with_env(python, script, args, &[])
+    }
+
+    /// 带额外环境变量启动 sidecar（避免把 API 密钥放进命令行参数）。
+    pub fn spawn_with_env(
+        python: &Path,
+        script: &Path,
+        args: &[String],
+        extra_env: &[(&str, &str)],
+    ) -> Result<Self> {
         let mut cmd = Command::new(python);
         cmd.arg(script).args(args);
         // 直接双击 ouuutput.exe 启动时不经过 start.bat，这里兜底统一 UTF-8，
         // 避免 Windows 默认代码页让 sidecar 的 stdin/stderr 中文乱码或解码异常。
         cmd.env("PYTHONIOENCODING", "utf-8");
+        for (k, v) in extra_env {
+            if !v.is_empty() {
+                cmd.env(k, v);
+            }
+        }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());

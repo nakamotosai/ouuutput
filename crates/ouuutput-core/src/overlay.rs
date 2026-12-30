@@ -144,10 +144,14 @@ const BOTTOM_GAP: i32 = 56;
 const BAR_PAD_X: i32 = 18;
 const BAR_PAD_Y: i32 = 10;
 const BAR_LINE_H: i32 = 28;
-const BAR_MIN_W: i32 = 320;
+const BAR_MIN_W: i32 = 460;
 const BAR_MAX_W: i32 = 860;
-const BAR_MIN_H: i32 = 44;
+const BAR_MIN_H: i32 = 48;
 const BAR_MAX_H: i32 = 260;
+const HUD_FADE_IN_SECS: f32 = 0.16;
+const HUD_TENTATIVE_HOLD_SECS: f32 = 0.38;
+const HUD_COOL_SECS: f32 = 0.30;
+const HUD_SETTLED_SECS: f32 = HUD_TENTATIVE_HOLD_SECS + HUD_COOL_SECS;
 /// 估宽用：ASCII 字符宽 / 中日韩字符宽（设计像素）。
 const BAR_CHAR_ASCII: i32 = 10;
 const BAR_CHAR_CJK: i32 = 18;
@@ -765,6 +769,7 @@ struct State {
     text: String,
     /// 叠加在 Halo / Orb / Ring 动画上的实时 HUD 字幕（与 `mode` 互不覆盖）。
     hud_text: String,
+    hud_final: bool,
     hud_seq: u64,
     seq: u64,
     at: Option<(i32, i32)>,
@@ -1303,9 +1308,34 @@ impl Overlay {
             if s.mode == Mode::Bar {
                 s.text = text.to_string();
                 s.hud_text.clear();
+                s.hud_final = false;
                 s.visible = !text.is_empty();
             } else {
                 s.hud_text = text.to_string();
+                s.hud_final = false;
+                if !text.is_empty() {
+                    s.visible = true;
+                }
+            }
+            s.hud_seq += 1;
+            s.seq += 1;
+        }
+    }
+
+    /// 标记 HUD 为定稿态：全部文字立即转白定格并收起呼吸游标。
+    pub fn set_hud_final(&self, text: &str) {
+        if !self.enabled {
+            return;
+        }
+        if let Ok(mut s) = state().lock() {
+            if s.mode == Mode::Bar {
+                s.text = text.to_string();
+                s.hud_text.clear();
+                s.hud_final = true;
+                s.visible = !text.is_empty();
+            } else {
+                s.hud_text = text.to_string();
+                s.hud_final = true;
                 if !text.is_empty() {
                     s.visible = true;
                 }
@@ -1321,8 +1351,9 @@ impl Overlay {
             return;
         }
         if let Ok(mut s) = state().lock() {
-            if !s.hud_text.is_empty() {
+            if !s.hud_text.is_empty() || s.hud_final {
                 s.hud_text.clear();
+                s.hud_final = false;
                 s.hud_seq += 1;
                 s.seq += 1;
             }
@@ -1708,7 +1739,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
 ///
 /// 🔴 窗口**尺寸恒定 = 整屏**,而且只在第一次 ShowWindow,之后永不 hide/show。
 unsafe fn sync(hwnd: isize) {
-    let (visible, seq, mode, status, text, hud_text, at) = match state().lock() {
+    let (visible, seq, mode, status, text, hud_text, hud_final, at) = match state().lock() {
         Ok(s) => (
             s.visible,
             s.seq,
@@ -1716,6 +1747,7 @@ unsafe fn sync(hwnd: isize) {
             s.status.clone(),
             s.text.clone(),
             s.hud_text.clone(),
+            s.hud_final,
             s.at,
         ),
         Err(_) => return,
@@ -1813,8 +1845,24 @@ unsafe fn sync(hwnd: isize) {
         }
     };
 
+    let (hud_animating, hud_w_dp, hud_h_dp, hud_visible, hud_alpha) = if mode != Mode::Bar {
+        let shown = if !hud_text.is_empty() {
+            hud_tail_text(&hud_text)
+        } else {
+            std::borrow::Cow::Borrowed("")
+        };
+        let (anim, wdp, hdp, vis) = HUD_ANIM.with(|ha| {
+            ha.borrow_mut().tick(&shown, hud_final, std::time::Instant::now())
+        });
+        let a = HUD_ANIM.with(|ha| ha.borrow().alpha);
+        (anim, wdp, hdp, vis, a)
+    } else {
+        (false, BAR_MIN_W as f32, BAR_MIN_H as f32, false, 0.0)
+    };
+    let hud_active = mode != Mode::Bar && hud_visible;
+
     let orb_active_anim = visible && is_indicator && (orb_alpha_now > 0.004 || orb_target_now > 0.0);
-    set_high_res_timer(visible && ((is_fullscreen_anim && edge_active) || orb_active_anim));
+    set_high_res_timer((visible && ((is_fullscreen_anim && edge_active) || orb_active_anim)) || hud_animating);
     set_click_through(hwnd, !(visible && is_indicator && (orb_alpha_now > 0.02 || dragging)));
 
     let edge_due = is_fullscreen_anim && edge_active && {
@@ -1832,7 +1880,7 @@ unsafe fn sync(hwnd: isize) {
             false
         }
     };
-    let repaint = changed || edge_due || edge_done || orb_done || (is_indicator && orb_alpha_now > 0.004);
+    let repaint = changed || edge_due || edge_done || orb_done || hud_animating || (is_indicator && orb_alpha_now > 0.004);
     let (sw, sh) = overlay_size();
     if sw <= 0 || sh <= 0 {
         return;
@@ -1876,9 +1924,10 @@ unsafe fn sync(hwnd: isize) {
         right: x + w,
         bottom: y + h,
     };
-    let bar_panel = if visible && has_hud {
-        let shown = hud_tail_text(&hud_text);
-        let (bw, bh) = measure("", &shown);
+    let bar_panel = if hud_active {
+        let s = scale().max(0.5);
+        let bw = (hud_w_dp * s).round() as i32;
+        let bh = (hud_h_dp * s).round() as i32;
         let bx = ((sw - bw) / 2).clamp(4, (sw - bw - 4).max(4));
         let by = if is_indicator {
             (work_area_bottom(sh) - bh - h - px(20)).clamp(4, (sh - bh - 4).max(4))
@@ -1916,12 +1965,13 @@ unsafe fn sync(hwnd: isize) {
         WINDOW_PLACED.store(true, Ordering::Relaxed);
     }
 
-    let nothing_visible = !visible
-        || (!has_hud && is_indicator && orb_alpha_now <= 0.004)
-        || (!has_hud && is_fullscreen_anim && !edge_active);
+    let nothing_visible = !hud_active
+        && (!visible
+            || (!has_hud && is_indicator && orb_alpha_now <= 0.004)
+            || (!has_hud && is_fullscreen_anim && !edge_active));
     if nothing_visible {
         if PAINTED.load(Ordering::Relaxed) {
-            paint(hwnd, &panel, None, false);
+            paint(hwnd, &panel, None, false, 0.0);
             PAINTED.store(false, Ordering::Relaxed);
         }
         return;
@@ -1940,7 +1990,7 @@ unsafe fn sync(hwnd: isize) {
         );
     }
     if repaint {
-        paint(hwnd, &panel, bar_panel.as_ref(), true);
+        paint(hwnd, &panel, bar_panel.as_ref(), true, hud_alpha);
         PAINTED.store(true, Ordering::Relaxed);
     }
 }
@@ -2188,7 +2238,7 @@ unsafe fn caret_pos(hwnd: isize, _w: i32, _h: i32) -> (i32, i32) {
 /// ⚠️ 尺寸唯一真源 = 屏幕:以前这里跟着「细条/悬浮球/边缘光」算 (w,h),
 /// 于是每句话都在整屏 ↔ 小面板之间重建位图、同时窗口也跟着改尺寸 ——
 /// 那正是"一句一块 32 MiB"的来源(见 sync 的注释)。
-unsafe fn paint(hwnd: isize, panel: &Rect, bar_panel: Option<&Rect>, draw: bool) {
+unsafe fn paint(hwnd: isize, panel: &Rect, bar_panel: Option<&Rect>, draw: bool, hud_alpha: f32) {
     let (mode, _status, text, hud_text, edge_level, orb_alpha, orb_env, orb_bass, orb_mid, orb_treble) =
         match state().lock() {
             Ok(s) => (
@@ -2330,7 +2380,7 @@ unsafe fn paint(hwnd: isize, panel: &Rect, bar_panel: Option<&Rect>, draw: bool)
             }
             if let Some(bp) = bar_panel {
                 let shown = hud_tail_text(&hud_text);
-                composite_hud_bar(bits, sw, sh, bp, &shown, scale_snap);
+                composite_hud_bar(bits, sw, sh, bp, &shown, scale_snap, hud_alpha);
             }
         }
     });
@@ -2789,8 +2839,256 @@ fn d2d_paint_bar(hdc: isize, canvas: &Rect, clear: &[Rect], rc: &Rect, offset: (
     });
 }
 
+/// 动态稳态分色游标（Scheme B 智能版）：不固定死字数，按每个字符真实的“新增/被改写时长”
+/// 驱动琥珀暖光 → 纯白稳态的平滑过渡；松手定稿后全部瞬间转白并收起呼吸竖线。
+#[derive(Clone, Copy)]
+struct HudChar {
+    ch: char,
+    born: std::time::Instant,
+    revised: std::time::Instant,
+}
+
+struct HudAnimState {
+    target_text: String,
+    displayed: Vec<HudChar>,
+    last_pace: std::time::Instant,
+    last_tick: std::time::Instant,
+    cursor_epoch: std::time::Instant,
+    alpha: f32,
+    cur_w_dp: f32,
+    cur_h_dp: f32,
+    scroll_y: f32,
+    peak_w_dp: f32,
+    last_render_text: String,
+    fading_out: bool,
+    is_final: bool,
+    animating: bool,
+}
+
+impl HudAnimState {
+    fn new() -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            target_text: String::new(),
+            displayed: Vec::new(),
+            last_pace: now,
+            last_tick: now,
+            cursor_epoch: now,
+            alpha: 0.0,
+            cur_w_dp: BAR_MIN_W as f32,
+            cur_h_dp: BAR_MIN_H as f32,
+            scroll_y: 0.0,
+            peak_w_dp: BAR_MIN_W as f32,
+            last_render_text: String::new(),
+            fading_out: false,
+            is_final: false,
+            animating: false,
+        }
+    }
+
+    /// 推进一拍流式 HUD 状态，返回 `(是否还需 60fps 重绘, 本帧渲染矩形宽度dp, 高度dp, 是否可见)`。
+    fn tick(&mut self, incoming: &str, is_final: bool, now: std::time::Instant) -> (bool, f32, f32, bool) {
+        let dt = now.duration_since(self.last_tick).as_secs_f32().clamp(0.004, 0.08);
+        self.last_tick = now;
+
+        let active = !incoming.is_empty();
+        if active {
+            if self.fading_out || (self.alpha <= 0.004 && self.target_text.is_empty()) {
+                self.displayed.clear();
+                self.scroll_y = 0.0;
+                self.peak_w_dp = BAR_MIN_W as f32;
+                self.cur_w_dp = BAR_MIN_W as f32;
+                self.cur_h_dp = BAR_MIN_H as f32;
+                self.last_pace = now;
+                self.cursor_epoch = now;
+                self.fading_out = false;
+            }
+            self.is_final = is_final;
+            if self.target_text != incoming {
+                self.target_text.clear();
+                self.target_text.push_str(incoming);
+                self.last_render_text.clear();
+                self.last_render_text.push_str(incoming);
+            }
+        } else {
+            self.fading_out = true;
+            if self.alpha <= 0.004 {
+                self.target_text.clear();
+                self.displayed.clear();
+                self.scroll_y = 0.0;
+                self.peak_w_dp = BAR_MIN_W as f32;
+                self.cur_w_dp = BAR_MIN_W as f32;
+                self.cur_h_dp = BAR_MIN_H as f32;
+                self.alpha = 0.0;
+                self.fading_out = false;
+                self.is_final = false;
+                self.animating = false;
+                return (false, self.cur_w_dp, self.cur_h_dp, false);
+            }
+        }
+
+        // 透明度平滑淡入淡出
+        let target_alpha = if active { 1.0 } else { 0.0 };
+        let tau_a = if active { 0.075 } else { 0.16 };
+        let ka = 1.0 - (-dt / tau_a).exp();
+        self.alpha += (target_alpha - self.alpha) * ka;
+        if (target_alpha - self.alpha).abs() < 0.008 {
+            self.alpha = target_alpha;
+        }
+        let alpha_moving = (target_alpha - self.alpha).abs() >= 0.008;
+
+        // 仅在有目标文本时推进打字机缓冲；淡出期间冻结最后一句原样淡出。
+        let mut has_backlog = false;
+        let mut any_anim_char = false;
+        if active {
+            let target_chars: Vec<char> = self.target_text.chars().collect();
+            let settled_stamp = now
+                .checked_sub(std::time::Duration::from_secs_f32(HUD_SETTLED_SECS + 0.5))
+                .unwrap_or(now);
+            let overlap = self.displayed.len().min(target_chars.len());
+            for i in 0..overlap {
+                if self.displayed[i].ch != target_chars[i] {
+                    // Preserve `born` so revised words cross-fade smoothly in place while lighting amber.
+                    let born = if is_final {
+                        settled_stamp
+                    } else {
+                        now.checked_sub(std::time::Duration::from_secs_f32(HUD_FADE_IN_SECS * 0.55))
+                            .unwrap_or(now)
+                    };
+                    self.displayed[i] = HudChar {
+                        ch: target_chars[i],
+                        born,
+                        revised: if is_final { settled_stamp } else { now },
+                    };
+                } else if is_final {
+                    self.displayed[i].born = settled_stamp;
+                    self.displayed[i].revised = settled_stamp;
+                }
+            }
+            if target_chars.len() < self.displayed.len() {
+                self.displayed.truncate(target_chars.len());
+            }
+            let backlog = target_chars.len().saturating_sub(self.displayed.len());
+            if backlog > 0 {
+                let emit = if is_final {
+                    backlog
+                } else {
+                    let step_ms: f32 = if backlog <= 2 {
+                        26.0
+                    } else if backlog <= 6 {
+                        17.0
+                    } else if backlog <= 14 {
+                        10.0
+                    } else {
+                        5.0
+                    };
+                    let elapsed_ms = now.duration_since(self.last_pace).as_secs_f32() * 1000.0;
+                    if backlog > 36 {
+                        backlog - 12
+                    } else if elapsed_ms >= step_ms {
+                        ((elapsed_ms / step_ms).floor() as usize).clamp(1, 3)
+                    } else {
+                        0
+                    }
+                    .min(backlog)
+                };
+                if emit > 0 {
+                    let start = self.displayed.len();
+                    let stamp = if is_final { settled_stamp } else { now };
+                    for &ch in &target_chars[start..start + emit] {
+                        self.displayed.push(HudChar { ch, born: stamp, revised: stamp });
+                    }
+                    self.last_pace = now;
+                }
+            } else {
+                self.last_pace = now;
+            }
+            has_backlog = target_chars.len() > self.displayed.len();
+            any_anim_char = !is_final
+                && self
+                    .displayed
+                    .iter()
+                    .any(|c| now.duration_since(c.revised).as_secs_f32() < HUD_SETTLED_SECS
+                        || now.duration_since(c.born).as_secs_f32() < HUD_FADE_IN_SECS);
+
+            // 宽度只增不缩（本句内稳住左对齐起点，彻底消灭逗号/纠错带来的整句左右抖动）。
+            let est_text_w: f32 = self
+                .target_text
+                .chars()
+                .map(|c| if c.is_ascii() { BAR_CHAR_ASCII as f32 } else { BAR_CHAR_CJK as f32 })
+                .sum();
+            let want_w = (est_text_w + (BAR_PAD_X * 2 + 32) as f32).clamp(BAR_MIN_W as f32, BAR_MAX_W as f32);
+            if want_w > self.peak_w_dp {
+                self.peak_w_dp = want_w;
+            }
+            let usable = (self.peak_w_dp - (BAR_PAD_X * 2 + 8) as f32).max(80.0);
+            let want_h = if est_text_w <= usable {
+                BAR_MIN_H as f32
+            } else {
+                (BAR_PAD_Y * 2 + BAR_LINE_H * 2) as f32
+            };
+            let kw = 1.0 - (-dt * 12.0).exp();
+            self.cur_w_dp += (self.peak_w_dp - self.cur_w_dp) * kw;
+            self.cur_h_dp += (want_h - self.cur_h_dp) * kw;
+            if (self.peak_w_dp - self.cur_w_dp).abs() < 0.6 {
+                self.cur_w_dp = self.peak_w_dp;
+            }
+            if (want_h - self.cur_h_dp).abs() < 0.6 {
+                self.cur_h_dp = want_h;
+            }
+        }
+        let geom_moving = active && {
+            let est_text_w: f32 = self
+                .target_text
+                .chars()
+                .map(|c| if c.is_ascii() { BAR_CHAR_ASCII as f32 } else { BAR_CHAR_CJK as f32 })
+                .sum();
+            let usable = (self.peak_w_dp - (BAR_PAD_X * 2 + 8) as f32).max(80.0);
+            let want_h = if est_text_w <= usable {
+                BAR_MIN_H as f32
+            } else {
+                (BAR_PAD_Y * 2 + BAR_LINE_H * 2) as f32
+            };
+            (self.peak_w_dp - self.cur_w_dp).abs() >= 0.6 || (want_h - self.cur_h_dp).abs() >= 0.6
+        };
+        let cursor_alive = active && !self.is_final;
+        let visible = self.alpha > 0.004;
+        self.animating = alpha_moving || has_backlog || any_anim_char || geom_moving || cursor_alive;
+        (self.animating, self.cur_w_dp, self.cur_h_dp, visible)
+    }
+
+    /// 返回当前时刻某个字符应当呈现的颜色（RGBA），从暖琥珀平滑冷却为纯白稳态。
+    fn char_color(dc: &HudChar, is_final: bool, now: std::time::Instant) -> (f32, f32, f32, f32) {
+        if is_final {
+            return (246.0 / 255.0, 242.0 / 255.0, 234.0 / 255.0, 0.96);
+        }
+        let born_age = now.duration_since(dc.born).as_secs_f32();
+        let fade_p = (born_age / HUD_FADE_IN_SECS).clamp(0.0, 1.0);
+        let fade_ease = 1.0 - (1.0 - fade_p).powi(3);
+        let alpha = 0.12 + 0.84 * fade_ease;
+
+        let rev_age = now.duration_since(dc.revised).as_secs_f32();
+        let warm = if rev_age <= HUD_TENTATIVE_HOLD_SECS {
+            1.0
+        } else if rev_age >= HUD_SETTLED_SECS {
+            0.0
+        } else {
+            let cool_p = (rev_age - HUD_TENTATIVE_HOLD_SECS) / HUD_COOL_SECS;
+            (1.0 - cool_p).powi(2)
+        };
+        // Settled warm-white (246, 242, 234) <-> tentative amber (245, 198, 106)
+        let r = (246.0 + (245.0 - 246.0) * warm) / 255.0;
+        let g = (242.0 + (198.0 - 242.0) * warm) / 255.0;
+        let b = (234.0 + (106.0 - 234.0) * warm) / 255.0;
+        (r, g, b, alpha)
+    }
+}
+
+thread_local! {
+    static HUD_ANIM: std::cell::RefCell<HudAnimState> = std::cell::RefCell::new(HudAnimState::new());
+}
+
 /// 叠加 HUD 字幕的离屏缓存：固定最大尺寸、独立 D2D 目标与画刷（进程内只绑一次，不触碰主 RT）。
-/// 仅在 `hud_text` 变化时重绘，60fps 动画帧里只做极快的小矩形预乘 alpha 叠混（<0.05ms）。
 struct BarCache {
     // 声明顺序保证 Drop 先放画刷、再放 D2D 目标、最后释放 DIB/DC。
     bg: windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
@@ -2798,10 +3096,11 @@ struct BarCache {
     ink: windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
     rt: RtCache,
     canvas: Canvas,
-    text: String,
     scale_milli: u32,
     rendered_w: i32,
     rendered_h: i32,
+    dw_factory: Option<windows::Win32::Graphics::DirectWrite::IDWriteFactory>,
+    dw_fmt: Option<windows::Win32::Graphics::DirectWrite::IDWriteTextFormat>,
 }
 
 thread_local! {
@@ -2844,6 +3143,44 @@ unsafe fn create_bar_cache(max_w: i32, max_h: i32, scale_milli: u32) -> Option<B
     let border = target.CreateSolidColorBrush(&argb(BAR_BORDER) as *const _, None).ok()?;
     let ink = target.CreateSolidColorBrush(&argb(BAR_INK) as *const _, None).ok()?;
     let bound = Some((canvas.mem_dc, 0, 0, max_w, max_h));
+    let (dw_factory, dw_fmt) = {
+        use windows::core::PCWSTR;
+        use windows::Win32::Graphics::DirectWrite::{
+            DWriteCreateFactory, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+            DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_WRAP,
+        };
+        let s = (scale_milli as f32 / 1000.0).max(0.5);
+        let size_px = BAR_FONT * s;
+        let line_h = (BAR_LINE_H as f32 * s).round();
+        let baseline = (size_px * 1.18).round();
+        let f_opt = DWriteCreateFactory::<windows::Win32::Graphics::DirectWrite::IDWriteFactory>(
+            DWRITE_FACTORY_TYPE_SHARED,
+        )
+        .ok();
+        let fmt_opt = f_opt.as_ref().and_then(|dw| {
+            let face = wide("Microsoft YaHei UI");
+            let loc = wide("zh-CN");
+            let f = dw
+                .CreateTextFormat(
+                    PCWSTR(face.as_ptr()),
+                    None,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size_px,
+                    PCWSTR(loc.as_ptr()),
+                )
+                .ok()?;
+            let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            let _ = f.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line_h, baseline);
+            Some(f)
+        });
+        (f_opt, fmt_opt)
+    };
     Some(BarCache {
         bg,
         border,
@@ -2855,10 +3192,11 @@ unsafe fn create_bar_cache(max_w: i32, max_h: i32, scale_milli: u32) -> Option<B
             bound,
         },
         canvas,
-        text: String::new(),
         scale_milli,
         rendered_w: 0,
         rendered_h: 0,
+        dw_factory,
+        dw_fmt,
     })
 }
 
@@ -2874,7 +3212,26 @@ unsafe fn blend_premul_over(
     copy_w: i32,
     copy_h: i32,
 ) {
-    if copy_w <= 0 || copy_h <= 0 || dst_w <= 0 || dst_h <= 0 {
+    blend_premul_over_alpha(dst_bits, dst_w, dst_h, dst_x, dst_y, src_bits, src_stride, copy_w, copy_h, 1.0);
+}
+
+unsafe fn blend_premul_over_alpha(
+    dst_bits: *mut u8,
+    dst_w: i32,
+    dst_h: i32,
+    dst_x: i32,
+    dst_y: i32,
+    src_bits: *const u8,
+    src_stride: i32,
+    copy_w: i32,
+    copy_h: i32,
+    opacity: f32,
+) {
+    if copy_w <= 0 || copy_h <= 0 || dst_w <= 0 || dst_h <= 0 || opacity <= 0.002 {
+        return;
+    }
+    let op_q = (opacity.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    if op_q == 0 {
         return;
     }
     let x0 = dst_x.max(0);
@@ -2893,17 +3250,19 @@ unsafe fn blend_premul_over(
         let drow = dst_bits.add(((y0 as usize + row) * dst_w as usize + x0 as usize) * 4);
         for col in 0..cols {
             let off = col * 4;
-            let sa = *srow.add(off + 3);
-            if sa == 0 {
+            let raw_sa = *srow.add(off + 3) as u32;
+            if raw_sa == 0 {
                 continue;
             }
-            if sa == 255 {
+            if op_q >= 255 && raw_sa == 255 {
                 ptr::copy_nonoverlapping(srow.add(off), drow.add(off), 4);
                 continue;
             }
-            let inv = 255u32 - sa as u32;
+            let sa = if op_q >= 255 { raw_sa } else { (raw_sa * op_q + 127) / 255 };
+            let inv = 255u32 - sa;
             for c in 0..4 {
-                let s = *srow.add(off + c) as u32;
+                let raw_s = *srow.add(off + c) as u32;
+                let s = if op_q >= 255 { raw_s } else { (raw_s * op_q + 127) / 255 };
                 let d = *drow.add(off + c) as u32;
                 *drow.add(off + c) = (s + (d * inv + 127) / 255).min(255) as u8;
             }
@@ -2916,16 +3275,21 @@ unsafe fn composite_hud_bar(
     sw: i32,
     sh: i32,
     bar_panel: &Rect,
-    text: &str,
+    _text: &str,
     s: f32,
+    hud_alpha: f32,
 ) {
+    use windows::core::Interface;
     use windows::Foundation::Numerics::Matrix3x2;
     use windows::Win32::Graphics::Direct2D as d2d;
     use windows::Win32::Graphics::Direct2D::Common as d2dc;
+    use windows::Win32::Graphics::DirectWrite::{
+        DWRITE_LINE_METRICS, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
+    };
 
     let bw = (bar_panel.right - bar_panel.left).max(0);
     let bh = (bar_panel.bottom - bar_panel.top).max(0);
-    if bw <= 0 || bh <= 0 || text.is_empty() {
+    if bw <= 0 || bh <= 0 || hud_alpha <= 0.004 {
         return;
     }
     let scale_milli = (s * 1000.0).round() as u32;
@@ -2944,44 +3308,210 @@ unsafe fn composite_hud_bar(
         let Some(cache) = slot.as_mut() else {
             return;
         };
-        let need_draw = cache.text != text || cache.rendered_w != bw || cache.rendered_h != bh;
-        if need_draw {
-            let mut dead = false;
-            let target = &cache.rt.target;
-            target.BeginDraw();
-            target.SetTransform(&Matrix3x2::identity());
-            target.Clear(Some(&color(0, 0, 0, 0.0)));
-            let body = d2d::D2D1_ROUNDED_RECT {
-                rect: d2dc::D2D_RECT_F {
-                    left: 0.0,
-                    top: 0.0,
-                    right: bw as f32,
-                    bottom: bh as f32,
-                },
-                radiusX: px(BAR_RADIUS) as f32,
-                radiusY: px(BAR_RADIUS) as f32,
-            };
-            target.FillRoundedRectangle(&body, &cache.bg);
-            target.DrawRoundedRectangle(&body, &cache.border, 1.0, None);
-            draw_bar_text_with_brush(target, &body.rect, text, &cache.ink);
-            if let Err(e) = target.EndDraw(None, None) {
-                log_d2d_err("BarCache::EndDraw", &e);
-                dead = true;
-            } else {
-                cache.text.clear();
-                cache.text.push_str(text);
-                cache.rendered_w = bw;
-                cache.rendered_h = bh;
-            }
-            if dead {
-                *slot = None;
-                return;
-            }
+
+        let now = std::time::Instant::now();
+        let mut dead = false;
+        let target = &cache.rt.target;
+        target.BeginDraw();
+        target.SetTransform(&Matrix3x2::identity());
+        target.Clear(Some(&color(0, 0, 0, 0.0)));
+        let body = d2d::D2D1_ROUNDED_RECT {
+            rect: d2dc::D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: bw as f32,
+                bottom: bh as f32,
+            },
+            radiusX: px(BAR_RADIUS) as f32,
+            radiusY: px(BAR_RADIUS) as f32,
+        };
+        target.FillRoundedRectangle(&body, &cache.bg);
+        target.DrawRoundedRectangle(&body, &cache.border, 1.0, None);
+
+        let pad_x = (BAR_PAD_X as f32 * s).round();
+        let pad_y = (BAR_PAD_Y as f32 * s).round();
+        let body_l = pad_x;
+        let body_t = pad_y;
+        let body_w = (bw as f32 - pad_x * 2.0).max(40.0);
+        let body_h = (bh as f32 - pad_y * 2.0).max(20.0);
+        let clip_rect = d2dc::D2D_RECT_F {
+            left: body_l,
+            top: body_t,
+            right: body_l + body_w,
+            bottom: body_t + body_h,
+        };
+
+        if let (Some(dw_f), Some(dw_fmt)) = (&cache.dw_factory, &cache.dw_fmt) {
+            HUD_ANIM.with(|ha| {
+                let mut hs = ha.borrow_mut();
+                if hs.displayed.is_empty() {
+                    return;
+                }
+                let mut utf16: Vec<u16> = Vec::with_capacity(hs.displayed.len() * 2);
+                let mut char_styles: Vec<(u32, u32, (f32, f32, f32, f32))> = Vec::new();
+                let mut last_start_u16: u32 = 0;
+                for dc in &hs.displayed {
+                    let start = utf16.len() as u32;
+                    last_start_u16 = start;
+                    let mut tmp = [0u16; 2];
+                    let enc = dc.ch.encode_utf16(&mut tmp);
+                    utf16.extend_from_slice(enc);
+                    let len = enc.len() as u32;
+                    let rgba_col = HudAnimState::char_color(dc, hs.is_final || hs.fading_out, now);
+                    // Only allocate per-char brush while fading in or cooling from amber -> white.
+                    let is_settled = (rgba_col.0 - 246.0 / 255.0).abs() < 0.004
+                        && (rgba_col.1 - 242.0 / 255.0).abs() < 0.004
+                        && (rgba_col.2 - 234.0 / 255.0).abs() < 0.004
+                        && (rgba_col.3 - 0.96).abs() < 0.01;
+                    if !is_settled {
+                        char_styles.push((start, len, rgba_col));
+                    }
+                }
+                if let Ok(layout) = dw_f.CreateTextLayout(&utf16, dw_fmt, body_w, 10000.0) {
+                    let mut metrics = DWRITE_TEXT_METRICS::default();
+                    let _ = layout.GetMetrics(&mut metrics);
+                    let target_scroll = (metrics.height - body_h + 2.0 * s).max(0.0);
+                    let diff = target_scroll - hs.scroll_y;
+                    if diff.abs() < 0.35 {
+                        hs.scroll_y = target_scroll;
+                    } else {
+                        hs.scroll_y += diff * 0.24;
+                        hs.animating = true;
+                    }
+
+                    // Keep transient brushes alive until after DrawTextLayout.
+                    let mut brushes: Vec<d2d::ID2D1SolidColorBrush> = Vec::with_capacity(char_styles.len() + 2);
+                    // Smoothly dissolve lines that have partially scrolled off the top edge.
+                    if hs.scroll_y > 1.5 && metrics.lineCount > 2 {
+                        let mut lms = vec![DWRITE_LINE_METRICS::default(); metrics.lineCount as usize];
+                        let mut actual = 0u32;
+                        if layout.GetLineMetrics(Some(&mut lms), &mut actual).is_ok() {
+                            let mut cur_y = 0.0f32;
+                            let mut pos_u16 = 0u32;
+                            for lm in &lms[..actual as usize] {
+                                let vis_frac = ((cur_y + lm.height - hs.scroll_y) / lm.height.max(1.0)).clamp(0.0, 1.0);
+                                if vis_frac < 0.98 && lm.length > 0 {
+                                    let a = 0.95 * vis_frac * vis_frac;
+                                    if let Ok(br) = target.CreateSolidColorBrush(
+                                        &d2dc::D2D1_COLOR_F {
+                                            r: 246.0 / 255.0,
+                                            g: 242.0 / 255.0,
+                                            b: 234.0 / 255.0,
+                                            a,
+                                        },
+                                        None,
+                                    ) {
+                                        if let Ok(unk) = br.cast::<windows::core::IUnknown>() {
+                                            let _ = layout.SetDrawingEffect(
+                                                &unk,
+                                                DWRITE_TEXT_RANGE {
+                                                    startPosition: pos_u16,
+                                                    length: lm.length,
+                                                },
+                                            );
+                                        }
+                                        brushes.push(br);
+                                    }
+                                }
+                                cur_y += lm.height;
+                                pos_u16 += lm.length;
+                            }
+                        }
+                    }
+
+                    // Dynamic per-character amber -> white cooling & fade-in (no fixed 5-char cap!).
+                    for (start, len, (r, g, b, a)) in char_styles {
+                        if let Ok(br) = target.CreateSolidColorBrush(
+                            &d2dc::D2D1_COLOR_F { r, g, b, a },
+                            None,
+                        ) {
+                            if let Ok(unk) = br.cast::<windows::core::IUnknown>() {
+                                let _ = layout.SetDrawingEffect(
+                                    &unk,
+                                    DWRITE_TEXT_RANGE {
+                                        startPosition: start,
+                                        length: len,
+                                    },
+                                );
+                            }
+                            brushes.push(br);
+                        }
+                    }
+
+                    target.PushAxisAlignedClip(&clip_rect, d2d::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    let y_origin = if metrics.height <= (BAR_LINE_H as f32 * s * 1.15) {
+                        body_t + ((body_h - metrics.height) * 0.5).max(0.0)
+                    } else {
+                        body_t - hs.scroll_y
+                    };
+                    target.DrawTextLayout(
+                        d2dc::D2D_POINT_2F { x: body_l, y: y_origin },
+                        &layout,
+                        &cache.ink,
+                        d2d::D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+
+                    // Breathing vertical amber cursor positioned exactly after the trailing glyph while holding.
+                    if !hs.is_final && !hs.fading_out {
+                        let mut hx = 0.0f32;
+                        let mut hy = 0.0f32;
+                        let mut htm = windows::Win32::Graphics::DirectWrite::DWRITE_HIT_TEST_METRICS::default();
+                        if layout
+                            .HitTestTextPosition(last_start_u16, true, &mut hx, &mut hy, &mut htm)
+                            .is_ok()
+                        {
+                            let t = now.duration_since(hs.cursor_epoch).as_secs_f32();
+                            let pulse = 0.35 + 0.60 * (0.5 + 0.5 * (t * 5.2).sin());
+                            let cur_w = (2.0 * s).max(1.5);
+                            let cur_h = (BAR_FONT * 1.05 * s).min(htm.height.max(BAR_FONT * s));
+                            let cx = (body_l + hx + 2.0 * s).min(body_l + body_w - cur_w);
+                            let cy = y_origin + hy + ((htm.height - cur_h) * 0.5).max(0.0);
+                            if let Ok(cbr) = target.CreateSolidColorBrush(
+                                &d2dc::D2D1_COLOR_F {
+                                    r: 245.0 / 255.0,
+                                    g: 198.0 / 255.0,
+                                    b: 106.0 / 255.0,
+                                    a: pulse,
+                                },
+                                None,
+                            ) {
+                                let rr = d2d::D2D1_ROUNDED_RECT {
+                                    rect: d2dc::D2D_RECT_F {
+                                        left: cx,
+                                        top: cy,
+                                        right: cx + cur_w,
+                                        bottom: cy + cur_h,
+                                    },
+                                    radiusX: cur_w * 0.5,
+                                    radiusY: cur_w * 0.5,
+                                };
+                                target.FillRoundedRectangle(&rr, &cbr);
+                                brushes.push(cbr);
+                            }
+                        }
+                    }
+
+                    target.PopAxisAlignedClip();
+                    drop(brushes);
+                }
+            });
+        }
+
+        if let Err(e) = target.EndDraw(None, None) {
+            log_d2d_err("BarCache::EndDraw", &e);
+            dead = true;
+        } else {
+            cache.rendered_w = bw;
+            cache.rendered_h = bh;
+        }
+        if dead {
+            *slot = None;
+            return;
         }
         let Some(cache) = slot.as_ref() else {
             return;
         };
-        blend_premul_over(
+        blend_premul_over_alpha(
             dst_bits,
             sw,
             sh,
@@ -2991,6 +3521,7 @@ unsafe fn composite_hud_bar(
             cache.canvas.w,
             cache.rendered_w,
             cache.rendered_h,
+            hud_alpha,
         );
     });
 }
@@ -5175,6 +5706,44 @@ mod tests {
             DeleteObject(dib);
             DeleteDC(mem_dc);
         }
+    }
+
+    #[test]
+    fn hud_anim_streams_smoothly_keeps_width_and_fades_out() {
+        let mut hs = HudAnimState::new();
+        let t0 = std::time::Instant::now();
+        let (anim1, w1, _, vis1) = hs.tick("你好世界这是一个很长的测试句子用来验证逐字淡入和宽度稳定", false, t0);
+        assert!(anim1 && vis1);
+        assert!(hs.displayed.len() < 26, "should pace instead of dumping entire burst");
+        let t1 = t0 + Duration::from_millis(60);
+        let (_, w2, _, _) = hs.tick("你好世界这是一个很长的测试句子用来验证逐字淡入和宽度稳定", false, t1);
+        assert!(w2 >= w1, "width must expand smoothly");
+        // Newly added characters start warm amber; after settling >= 0.7s they turn crisp white.
+        let c_fresh = HudAnimState::char_color(&hs.displayed[0], false, t0 + Duration::from_millis(10));
+        assert!(c_fresh.2 < 0.65, "fresh char should start warm amber, got {c_fresh:?}");
+        let c_settled = HudAnimState::char_color(&hs.displayed[0], false, t0 + Duration::from_millis(900));
+        assert!(c_settled.2 > 0.88, "untouched char should cool to white, got {c_settled:?}");
+        // Short revision must NOT shrink card width mid-utterance (prevents horizontal jump)
+        let (_, w3, _, _) = hs.tick("你好", false, t1 + Duration::from_millis(30));
+        assert!(w3 >= w2, "width must not shrink mid-utterance: {w3} < {w2}");
+        // Final immediately locks all chars white and emits any remaining backlog
+        let (_, _, _, vis_fin) = hs.tick("你好完成", true, t1 + Duration::from_millis(40));
+        assert!(vis_fin && hs.is_final && hs.displayed.len() == 4);
+        let c_fin = HudAnimState::char_color(&hs.displayed[3], true, t1 + Duration::from_millis(40));
+        assert!(c_fin.2 > 0.88, "final char must turn white immediately, got {c_fin:?}");
+        // Clear triggers fade-out while staying briefly visible, then settles to idle
+        let (anim_fade, _, _, vis_fade) = hs.tick("", false, t1 + Duration::from_millis(60));
+        assert!(anim_fade && vis_fade);
+        assert!(hs.fading_out);
+        let mut t = t1 + Duration::from_millis(80);
+        for _ in 0..40 {
+            let (a, _, _, v) = hs.tick("", false, t);
+            if !a && !v {
+                return;
+            }
+            t += Duration::from_millis(40);
+        }
+        panic!("HudAnimState did not settle to hidden idle after fade-out");
     }
 
     #[test]

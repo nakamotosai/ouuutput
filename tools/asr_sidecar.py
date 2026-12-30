@@ -24,18 +24,19 @@
                             [--threads N] [--beam] [--no-itn] [--throttle-ms N]
                             [--twopass --twopass-model-dir <dir>]
 """
-import sys, os, glob, json, base64, argparse, time, traceback, unicodedata, re
+import sys, os, glob, json, base64, argparse, time, traceback, unicodedata, re, threading
 from functools import lru_cache
 
 sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
 
 import numpy as np
-import sherpa_onnx
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import itn as itn_mod
+import pinyin_fuzzy
 import polish as polish_mod
 import repair as repair_mod
+import semantic_rewrite
 import textfix as textfix_mod
 import xasr_vocab
 
@@ -70,12 +71,35 @@ class TurnSequence:
 
 
 _sequence = TurnSequence()
+_emit_lock = threading.Lock()
 
 
 def emit(obj):
+    with _emit_lock:
+        obj = _sequence.wrap(obj)
+        sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+
+
+def _emit_locked(obj):
     obj = _sequence.wrap(obj)
     sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
     sys.stdout.flush()
+
+
+def _make_rewriter(a, on_update):
+    return semantic_rewrite.SemanticRewriter(
+        mode=getattr(a, "rewrite_mode", "off"),
+        local_model=getattr(a, "rewrite_local_model", "") or "",
+        local_server=getattr(a, "rewrite_local_server", "") or "",
+        local_threads=getattr(a, "rewrite_local_threads", 8) or 8,
+        cloud_url=getattr(a, "rewrite_cloud_url", "") or "",
+        cloud_model=getattr(a, "rewrite_cloud_model", "") or "",
+        cloud_key_env=getattr(a, "rewrite_cloud_key_env", "OUUUTPUT_REWRITE_API_KEY") or "OUUUTPUT_REWRITE_API_KEY",
+        cloud_key_cmd=getattr(a, "rewrite_cloud_key_cmd", "") or "",
+        note_fn=note,
+        on_update=on_update,
+    )
 
 
 def note(msg):
@@ -245,7 +269,8 @@ def _is_bare_number(t):
 
 
 def render_text(t, punct=None, use_itn=True, punct_mode="keep",
-                merge_terms=True, fix_case=True, final=False, corrections=None):
+                merge_terms=True, fix_case=True, final=False, corrections=None,
+                fuzzy_hotwords=None):
     """ITN -> 标点 -> 排版整形。render() 的纯函数版本(不碰 live 状态,好测)。
 
     `final=True` 表示这是**定稿**(整句已说完):标点整句一次算准,不做尾巴守卫。
@@ -305,7 +330,10 @@ def render_text(t, punct=None, use_itn=True, punct_mode="keep",
         # Reapply only the same idempotent technical grammar; keep personal
         # matches protected and apply their literal outputs the very last.
         t = itn_mod.normalize_technical(t, correction_spans(t, corrections))
-    return apply_corrections(t.rstrip(), corrections)
+    out = apply_corrections(t.rstrip(), corrections)
+    if fuzzy_hotwords:
+        out = pinyin_fuzzy.apply_fuzzy_hotwords(out, fuzzy_hotwords, correction_spans(out, corrections))
+    return out
 
 
 def _word_lines(path, limit):
@@ -667,9 +695,400 @@ def stream_hints(personal_path,context_path,context_enabled,preferences=None):
                 result[projection]=None
     return "/".join(result) or None
 
+def _join_tiny_words(words):
+    out = []
+    for w in words or ():
+        t = w.get("text") or ""
+        if not t:
+            continue
+        if out and not w.get("join", False):
+            prev = out[-1][-1]
+            nxt = t[0]
+            if prev.isascii() and prev.isalnum() and nxt.isascii() and nxt.isalnum():
+                out.append(" ")
+            elif prev.isascii() and nxt.isascii() and prev not in " \t" and nxt not in ".,!?;:)]\"'":
+                out.append(" ")
+        out.append(t)
+    return "".join(out)
+
+
+def _join_tiny_parts(*parts):
+    out = ""
+    for p in parts:
+        if not p:
+            continue
+        if not out:
+            out = p
+        else:
+            prev = out[-1]
+            nxt = p[0]
+            if prev.isascii() and prev.isalnum() and nxt.isascii() and nxt.isalnum():
+                out += " " + p
+            else:
+                out += p
+    return out
+
+
+class _TinyAsrEngine:
+    """Thin ctypes wrapper over tools/tinyasr.dll (Apache-2.0, zero external deps)."""
+
+    def __init__(self, dll_path, model_dir, threads=4, beam=2, lang="zh"):
+        import ctypes
+        self._ct = ctypes
+        self.lang = lang.encode("utf-8")
+        self.beam = int(beam) if int(beam) > 0 else 2
+        if not os.path.isfile(dll_path):
+            raise SystemExit(f"找不到 TinyASR 动态库: {dll_path}")
+        asr_path = os.path.join(model_dir, "zh.tzf")
+        vad_path = os.path.join(model_dir, "silero_vad.onnx")
+        if not os.path.isfile(asr_path):
+            raise SystemExit(f"找不到 TinyASR 模型文件: {asr_path}")
+        if not os.path.isfile(vad_path):
+            raise SystemExit(f"找不到 Silero VAD 文件: {vad_path}")
+
+        dll = ctypes.CDLL(dll_path)
+        dll.tinyasr_load_file.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t]
+        dll.tinyasr_load_file.restype = ctypes.c_void_p
+        dll.tinyasr_set_threads.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        dll.tinyasr_free.argtypes = [ctypes.c_void_p]
+        dll.tinyasr_session_new.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t,
+        ]
+        dll.tinyasr_session_new.restype = ctypes.c_void_p
+        dll.tinyasr_session_push.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_float), ctypes.c_size_t]
+        dll.tinyasr_session_push.restype = ctypes.c_char_p
+        dll.tinyasr_session_finish.argtypes = [ctypes.c_void_p]
+        dll.tinyasr_session_finish.restype = ctypes.c_char_p
+        dll.tinyasr_session_set_context.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_float,
+        ]
+        dll.tinyasr_session_free.argtypes = [ctypes.c_void_p]
+        self._dll = dll
+
+        err = ctypes.create_string_buffer(512)
+        self._model = dll.tinyasr_load_file(asr_path.encode("utf-8"), vad_path.encode("utf-8"), err, 512)
+        if not self._model:
+            raise SystemExit(f"TinyASR 加载失败: {err.value.decode('utf-8', 'replace')}")
+        dll.tinyasr_set_threads(self._model, max(1, min(8, int(threads))))
+        self._session = None
+
+    def new_session(self, hints=None):
+        self.free_session()
+        err = self._ct.create_string_buffer(512)
+        # low_cpu=2 enables push-to-talk dictation mode: 160ms greedy live refreshes,
+        # gentle VAD hangover, no mid-hold auto-freeze, and full beam on finish().
+        s = self._dll.tinyasr_session_new(self._model, self.lang, None, self.beam, 2, err, 512)
+        if not s:
+            raise RuntimeError(f"TinyASR 会话创建失败: {err.value.decode('utf-8', 'replace')}")
+        self._session = s
+        if hints:
+            ctx = ", ".join(p.strip() for p in hints.split("/") if p.strip())
+            if ctx:
+                self._dll.tinyasr_session_set_context(s, ctx.encode("utf-8"), b"", b"", 0.0)
+
+    def push(self, pcm_f32):
+        if self._session is None or len(pcm_f32) == 0:
+            return []
+        arr = np.ascontiguousarray(pcm_f32, dtype=np.float32)
+        res = self._dll.tinyasr_session_push(
+            self._session, arr.ctypes.data_as(self._ct.POINTER(self._ct.c_float)), len(arr)
+        )
+        return json.loads(res.decode("utf-8")) if res else []
+
+    def finish(self):
+        if self._session is None:
+            return []
+        res = self._dll.tinyasr_session_finish(self._session)
+        evs = json.loads(res.decode("utf-8")) if res else []
+        self.free_session()
+        return evs
+
+    def free_session(self):
+        if self._session is not None:
+            self._dll.tinyasr_session_free(self._session)
+            self._session = None
+
+    def close(self):
+        self.free_session()
+        if self._model:
+            self._dll.tinyasr_free(self._model)
+            self._model = None
+
+
+def _run_tinyasr(a):
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    dll_path = a.tinyasr_dll or os.path.join(script_dir, "tinyasr.dll")
+    model_dir = a.tinyasr_dir or os.path.join(os.path.dirname(script_dir), "models", "tinyasr-zh")
+    threads = max(1, min(8, int(a.threads or 4)))
+    beam = 4
+    throttle_ms = min(int(a.throttle_ms), 40)
+
+    hw_static = []
+    n_hot = 0
+    if a.hotwords and os.path.isfile(a.hotwords):
+        with open(a.hotwords, encoding="utf-8-sig") as f:
+            hw_static = [ln.strip() for ln in f if ln.strip() and not ln.lstrip().startswith("#")]
+        n_hot = len(hw_static)
+    static_hints = "/".join(dict.fromkeys(hw_static)) or None
+
+    eng = _TinyAsrEngine(dll_path, model_dir, threads=threads, beam=beam, lang="zh")
+    use_itn = not a.no_itn
+    live = {
+        "punct_mode": a.punct_mode,
+        "merge_terms": not a.no_merge_terms,
+        "ctx_bias": not a.no_ctx_bias,
+        "fix_case": not a.no_fix_case,
+        "silence_sec": float(a.rule2),
+    }
+
+    current_corrections = None
+    current_fuzzy = None
+    has_session = False
+    committed_text = ""
+    open_text = ""
+    tail_text = ""
+    last_raw = ""
+    last_out = ""
+    last_tick = 0.0
+    silence_sec = 0.0
+    turn_guard = {"rw_id": None, "done": True, "last_out": "", "last_base": "", "last_raw": ""}
+
+    def on_rewrite_update(rw_id, latest_raw, rewritten_text):
+        nonlocal last_out
+        with _emit_lock:
+            if turn_guard["done"] or rw_id != turn_guard["rw_id"] or not rewritten_text:
+                return
+            disp = polish_mod.strip_terminal(rewritten_text, as_space=(live["punct_mode"] == "space"))
+            if not disp or disp == turn_guard["last_out"]:
+                return
+            turn_guard["last_out"] = disp
+            last_out = disp
+            _emit_locked({
+                "type": "partial", "text": disp, "raw": latest_raw,
+                "ms": 0.0, "rewrite": True, "errors": _err["count"],
+            })
+
+    rewriter = _make_rewriter(a, on_rewrite_update)
+
+    def ensure_session():
+        nonlocal has_session, current_corrections, current_fuzzy
+        if not has_session:
+            preferences = personal_preferences(a.personal_words)
+            current_corrections = compile_corrections(preferences)
+            current_fuzzy = pinyin_fuzzy.compile_fuzzy_hotwords(preferences[3])
+            rw_id = rewriter.reset_turn(preferences[3], preferences[2])
+            with _emit_lock:
+                turn_guard["rw_id"] = rw_id
+                turn_guard["done"] = False
+                turn_guard["last_out"] = ""
+                turn_guard["last_base"] = ""
+                turn_guard["last_raw"] = ""
+            live_hints = stream_hints(a.personal_words, a.hotwords_extra, live["ctx_bias"], preferences)
+            hints = "/".join(filter(None, (static_hints, live_hints))) or None
+            if hints:
+                hints = "/".join(dict.fromkeys(hints.split("/")))
+            eng.new_session(hints)
+            has_session = True
+
+    def reset_state():
+        nonlocal has_session, committed_text, open_text, tail_text, last_raw, last_out, last_tick, current_corrections, current_fuzzy
+        eng.free_session()
+        has_session = False
+        committed_text = ""
+        open_text = ""
+        tail_text = ""
+        last_raw = ""
+        last_out = ""
+        last_tick = 0.0
+        current_corrections = None
+        current_fuzzy = None
+        with _emit_lock:
+            turn_guard["done"] = True
+            turn_guard["last_out"] = ""
+            turn_guard["last_base"] = ""
+            turn_guard["last_raw"] = ""
+
+    def apply_events(evs):
+        nonlocal committed_text, open_text, tail_text
+        for ev in evs:
+            et = ev.get("type")
+            if et == "commit":
+                seg = _join_tiny_words(ev.get("words"))
+                if seg:
+                    committed_text = _join_tiny_parts(committed_text, seg)
+                open_text = ""
+                tail_text = ""
+            elif et == "partial":
+                open_text = _join_tiny_words(ev.get("open"))
+                tail_text = _join_tiny_words(ev.get("tail"))
+
+    def render_cur(final=False):
+        raw_txt = _join_tiny_parts(committed_text, open_text, tail_text)
+        if not raw_txt:
+            return "", "", 0.0
+        t0 = time.perf_counter()
+        out = render_text(
+            raw_txt, None, use_itn, live["punct_mode"],
+            live["merge_terms"], live["fix_case"],
+            final=final, corrections=current_corrections,
+            fuzzy_hotwords=current_fuzzy,
+        )
+        return raw_txt, out, (time.perf_counter() - t0) * 1000.0
+
+    def emit_partial(force=False, idle_sec=0.0):
+        nonlocal last_raw, last_out, last_tick
+        raw_txt = _join_tiny_parts(committed_text, open_text, tail_text)
+        if raw_txt == last_raw and not force:
+            if idle_sec >= 0.35 and turn_guard["last_base"]:
+                rewriter.observe(turn_guard["last_base"], idle_sec=idle_sec)
+            return
+        now = time.monotonic()
+        if not force and (now - last_tick) * 1000.0 < throttle_ms:
+            return
+        last_tick = now
+        last_raw = raw_txt
+        _, base_out, ms = render_cur(final=force)
+        if not base_out:
+            return
+        if not force:
+            rewriter.observe(base_out, idle_sec=idle_sec)
+            spliced = rewriter.apply_cached(base_out)
+            out = polish_mod.strip_terminal(spliced, as_space=(live["punct_mode"] == "space"))
+        else:
+            out = rewriter.apply_cached(base_out)
+        if not out:
+            return
+        with _emit_lock:
+            turn_guard["last_base"] = base_out
+            turn_guard["last_raw"] = raw_txt
+            if force or out != last_out:
+                last_out = out
+                turn_guard["last_out"] = out
+                _emit_locked({"type": "partial", "text": out, "raw": raw_txt, "ms": round(ms, 2), "errors": _err["count"]})
+
+    emit({
+        "type": "ready",
+        "revision_protocol": 2,
+        "model": "tinyasr-zh-35mb",
+        "decoding": f"tinyasr-beam{beam}",
+        "punct": True,
+        "itn": use_itn,
+        "hotwords": n_hot,
+        "twopass": False,
+        "rewrite_mode": rewriter.mode,
+        "errors": _err["count"],
+    })
+
+    try:
+        for raw in sys.stdin.buffer:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                msg = json.loads(raw)
+            except Exception as e:
+                report_error(sig="bad json", msg=f"bad json: {e}")
+                continue
+            cmd = msg.get("cmd")
+            try:
+                if cmd == "audio":
+                    b = base64.b64decode(msg.get("pcm") or "")
+                    if b:
+                        x = np.frombuffer(b, dtype="<i2").astype("float32") / 32768.0
+                        dur = len(x) / float(RATE)
+                        rms = float(np.sqrt(np.mean(np.square(x)))) if len(x) else 0.0
+                        silence_sec = silence_sec + dur if rms < 0.015 else 0.0
+                        ensure_session()
+                        apply_events(eng.push(x))
+                        emit_partial(idle_sec=silence_sec)
+                        threshold = float(live.get("silence_sec") or 0.0)
+                        if threshold > 0 and silence_sec >= threshold:
+                            apply_events(eng.finish())
+                            raw_txt, base_out, _ = render_cur(final=True)
+                            out, rw_ms, _ = rewriter.finish_rewrite(base_out, timeout_ms=800)
+                            with _emit_lock:
+                                turn_guard["done"] = True
+                                _emit_locked({
+                                    "type": "final", "text": out, "raw": raw_txt,
+                                    "reason": "endpoint", "tail_chunks": 0,
+                                    "rewrite_mode": rewriter.mode, "rewrite_ms": round(rw_ms, 1),
+                                })
+                            reset_state()
+                            silence_sec = 0.0
+                elif cmd == "pad":
+                    # TinyASR's final pass already appends 800ms internal TAIL padding;
+                    # skip pushing redundant noise here so key-release doesn't run two full decodes.
+                    emit({"type": "padded", "ms": 0})
+                elif cmd == "finish":
+                    silence_sec = 0.0
+                    if has_session:
+                        apply_events(eng.finish())
+                    raw_txt, base_out, _ = render_cur(final=True)
+                    out, rw_ms, _ = rewriter.finish_rewrite(base_out)
+                    with _emit_lock:
+                        turn_guard["done"] = True
+                        _emit_locked({
+                            "type": "final", "text": out, "raw": raw_txt,
+                            "reason": "finish", "tail_chunks": 0,
+                            "twopass": False, "twopass_ms": 0.0,
+                            "rewrite_mode": rewriter.mode, "rewrite_ms": round(rw_ms, 1),
+                        })
+                    reset_state()
+                elif cmd == "render":
+                    t0 = time.perf_counter()
+                    prefs = personal_preferences(a.personal_words)
+                    out = render_text(
+                        msg.get("text") or "", None, use_itn,
+                        live["punct_mode"], live["merge_terms"], live["fix_case"],
+                        final=True, corrections=compile_corrections(prefs),
+                        fuzzy_hotwords=pinyin_fuzzy.compile_fuzzy_hotwords(prefs[3]),
+                    )
+                    emit({"type": "rendered", "text": out, "ms": round((time.perf_counter() - t0) * 1000.0, 2)})
+                elif cmd == "set":
+                    k = (msg.get("key") or "").strip()
+                    v = msg.get("value")
+                    if k == "punct_mode":
+                        live["punct_mode"] = str(v) if v is not None else a.punct_mode
+                    elif k == "merge_terms":
+                        live["merge_terms"] = bool(v) if v is not None else (not a.no_merge_terms)
+                    elif k == "silence_sec":
+                        try:
+                            live["silence_sec"] = float(v)
+                        except (TypeError, ValueError):
+                            pass
+                    elif k == "fix_case":
+                        live["fix_case"] = bool(v) if v is not None else True
+                    elif k == "ctx_bias":
+                        live["ctx_bias"] = bool(v) if v is not None else True
+                    elif k == "rewrite_mode":
+                        rewriter.set_mode(str(v) if v is not None else "off")
+                    emit({"type": "set_ack", "key": k, "ok": True})
+                elif cmd == "reset":
+                    with _emit_lock:
+                        turn_guard["done"] = True
+                        _sequence.reset(msg.get("turn"))
+                    silence_sec = 0.0
+                    reset_state()
+                    rewriter.reset_turn()
+                    emit({"type": "reset", "ok": True})
+                elif cmd == "quit":
+                    break
+                else:
+                    report_error(sig=f"unknown cmd {cmd}", msg=f"unknown cmd {cmd}")
+            except Exception as e:
+                report_error(e)
+    finally:
+        rewriter.close()
+        eng.close()
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model-dir", required=True)
+    ap.add_argument("--engine", default="xasr", choices=["xasr", "tinyasr"], help="识别引擎: xasr(默认) 或 tinyasr(35MB)")
+    ap.add_argument("--tinyasr-dir", default=None, help="TinyASR 模型目录（含 zh.tzf 与 silero_vad.onnx）")
+    ap.add_argument("--tinyasr-dll", default=None, help="tinyasr.dll 路径（默认脚本同目录）")
+    ap.add_argument("--model-dir", required=False, default="")
     ap.add_argument("--punct-dir", default=None, help="CT-Transformer 标点模型目录")
     ap.add_argument("--hotwords", default=None, help="热词文件（一行一个词）")
     ap.add_argument("--personal-words", default=None, help="本地确认的个人词库，每句重读")
@@ -704,7 +1123,22 @@ def main():
                     help="松键后用 --twopass-model-dir 的模型对本句整段音频重解一遍")
     ap.add_argument("--twopass-model-dir", default=None,
                     help="二遍用的模型目录(只有 --twopass 时才加载)")
+    ap.add_argument("--rewrite-mode", default="off", choices=["off", "local", "cloud"],
+                    help="流式语义纠错模式: off(默认) / local(本地CPU小模型) / cloud(云端快模型)")
+    ap.add_argument("--rewrite-local-model", default="", help="本地纠错 GGUF 模型路径")
+    ap.add_argument("--rewrite-local-server", default="", help="llama-server.exe 路径")
+    ap.add_argument("--rewrite-local-threads", type=int, default=8, help="本地纠错 CPU 线程数")
+    ap.add_argument("--rewrite-cloud-url", default="", help="云端纠错 API 地址（/v1/messages 或 /v1/chat/completions）")
+    ap.add_argument("--rewrite-cloud-model", default="", help="云端纠错模型名")
+    ap.add_argument("--rewrite-cloud-key-env", default="OUUUTPUT_REWRITE_API_KEY", help="云端 API 密钥环境变量名")
+    ap.add_argument("--rewrite-cloud-key-cmd", default="", help="读取云端密钥的本地命令（可选）")
     a = ap.parse_args()
+    if a.engine == "tinyasr":
+        _run_tinyasr(a)
+        return
+    if not a.model_dir:
+        raise SystemExit("--engine xasr 需要 --model-dir")
+    import sherpa_onnx
     if a.twopass and not a.twopass_model_dir:
         raise SystemExit("--twopass 必须配 --twopass-model-dir")
 
@@ -915,8 +1349,28 @@ def main():
         t0 = time.perf_counter()
         out = render_text(t, punct, use_itn,
                           live["punct_mode"], live["merge_terms"], live["fix_case"],
-                          final=final, corrections=current_corrections)
+                          final=final, corrections=current_corrections,
+                          fuzzy_hotwords=current_fuzzy)
         return out, (time.perf_counter() - t0) * 1000.0
+
+    turn_guard = {"rw_id": None, "done": True, "last_out": "", "last_base": "", "last_raw": ""}
+
+    def on_rewrite_update(rw_id, latest_raw, rewritten_text):
+        nonlocal last_out
+        with _emit_lock:
+            if turn_guard["done"] or rw_id != turn_guard["rw_id"] or not rewritten_text:
+                return
+            disp = polish_mod.strip_terminal(rewritten_text, as_space=(live["punct_mode"] == "space"))
+            if not disp or disp == turn_guard["last_out"]:
+                return
+            turn_guard["last_out"] = disp
+            last_out = disp
+            _emit_locked({
+                "type": "partial", "text": disp, "raw": latest_raw,
+                "ms": 0.0, "rewrite": True, "errors": _err["count"],
+            })
+
+    rewriter = _make_rewriter(a, on_rewrite_update)
 
     emit({
         "type": "ready",
@@ -927,6 +1381,7 @@ def main():
         "itn": use_itn,
         "hotwords": n_hot,
         "twopass": tp is not None,
+        "rewrite_mode": rewriter.mode,
         "errors": _err["count"],
     })
 
@@ -937,6 +1392,7 @@ def main():
     _stream = [None]
     current_hints = None
     current_corrections = None
+    current_fuzzy = None
     primary_filter = xasr_vocab.phrase_filter(a.model_dir) if marked else None
     tp_filter = xasr_vocab.phrase_filter(a.twopass_model_dir) if tp is not None and tp_marked else None
 
@@ -954,9 +1410,17 @@ def main():
 
     def new_stream():
         """Read the current terms before the first frame, never at app exit."""
-        nonlocal current_hints, current_corrections
+        nonlocal current_hints, current_corrections, current_fuzzy
         preferences = personal_preferences(a.personal_words)
         current_corrections = compile_corrections(preferences)
+        current_fuzzy = pinyin_fuzzy.compile_fuzzy_hotwords(preferences[3])
+        rw_id = rewriter.reset_turn(preferences[3], preferences[2])
+        with _emit_lock:
+            turn_guard["rw_id"] = rw_id
+            turn_guard["done"] = False
+            turn_guard["last_out"] = ""
+            turn_guard["last_base"] = ""
+            turn_guard["last_raw"] = ""
         live_hints = stream_hints(a.personal_words, a.hotwords_extra, live["ctx_bias"], preferences)
         current_hints = "/".join(filter(None, (static_hints, live_hints))) or None
         if current_hints:
@@ -1021,6 +1485,8 @@ def main():
             emit({"type": "dbg", "n": _n, "still_ready": bool(rec.is_ready(stream))})
         raw = rec.get_result(stream)
         if raw == last_raw and not force:
+            if silence_sec >= 0.35 and turn_guard["last_base"]:
+                rewriter.observe(turn_guard["last_base"], idle_sec=silence_sec)
             return raw
         now = time.monotonic()
         if not force and (now - last_tick) * 1000.0 < a.throttle_ms:
@@ -1032,24 +1498,38 @@ def main():
             return raw
         last_tick = now
         last_raw = raw      # 只有真正走完渲染、这一版才算「已处理」
-        out, ms = render(raw, final=force)
+        base_out, ms = render(raw, final=force)
+        if not base_out:
+            return raw          # 没东西可显示就别发,免得下游把屏上的字擦掉
         if not force:
+            rewriter.observe(base_out, idle_sec=silence_sec)
+            spliced = rewriter.apply_cached(base_out)
             # 流式阶段不显示句尾还没定稿的标点（否则屏幕上一闪一闪）。
             # 但如果用户开了「标点转空格」，句读本来就应该显示成空格 ——
             # 这时直接剥掉会让屏幕上看到「…是怎么回事尤其是」（词全粘住），
             # 和用户要的效果正好相反。所以那种模式下把标点位置换成空格。
-            out = polish_mod.strip_terminal(out, as_space=(live["punct_mode"] == "space"))
+            out = polish_mod.strip_terminal(spliced, as_space=(live["punct_mode"] == "space"))
+        else:
+            out = base_out
         if not out:
-            return raw          # 没东西可显示就别发,免得下游把屏上的字擦掉
-        if force or out != last_out:
-            last_out = out
-            emit({"type": "partial", "text": out, "raw": raw, "ms": round(ms, 2),
-                  "errors": _err["count"]})
+            return raw
+        with _emit_lock:
+            turn_guard["last_base"] = base_out
+            turn_guard["last_raw"] = raw
+            if force or out != last_out:
+                last_out = out
+                turn_guard["last_out"] = out
+                if not force:
+                    _emit_locked({"type": "partial", "text": out, "raw": raw, "ms": round(ms, 2),
+                                  "errors": _err["count"]})
+        if force:
+            return raw
         return raw
 
     def reset_stream():
-        nonlocal stream, last_raw, last_out, last_tick, current_corrections
+        nonlocal stream, last_raw, last_out, last_tick, current_corrections, current_fuzzy
         current_corrections = None
+        current_fuzzy = None
         # **不要**在这里建流 —— 见 new_stream 上方注释:此刻偏置文件还是上一轮的,
         # 真建了就整整晚一句生效。这里只标记"本句无流",等第一帧音频到了再惰性建。
         _stream[0] = None
@@ -1057,134 +1537,127 @@ def main():
         last_raw = ""
         last_out = ""
         last_tick = 0.0
+        with _emit_lock:
+            turn_guard["done"] = True
+            turn_guard["last_out"] = ""
+            turn_guard["last_base"] = ""
+            turn_guard["last_raw"] = ""
         pcm_clear()                         # 本句 PCM 用完即释放(二遍只重解本句)
 
-    for raw in sys.stdin.buffer:
-        raw = raw.strip()
-        if not raw:
-            continue
-        try:
-            msg = json.loads(raw)
-        except Exception as e:
-            report_error(sig="bad json", msg=f"bad json: {e}")
-            continue
-        cmd = msg.get("cmd")
-        try:
-            if cmd == "audio":
-                b = base64.b64decode(msg.get("pcm") or "")
-                if b:
-                    x = np.frombuffer(b, dtype="<i2").astype("float32") / 32768.0
-                    stream = ensure_stream()
-                    stream.accept_waveform(RATE, x)
-                    pcm_push(x)         # 二遍重打要用整段音频(没开 --twopass 时是空操作)
-                    pump()
-                    # 自己判静音时长（内置 endpoint 已关，见上面注释）
-                    dur = len(x) / float(RATE)
-                    if is_silent_frame(x):
-                        silence_sec += dur
-                    else:
-                        silence_sec = 0.0
-                    threshold = float(live.get("silence_sec") or 0.0)
-                    if threshold > 0 and silence_sec >= threshold:
-                        # VAD 自动断句：这一句定稿，复位等下一句。
-                        #
-                        # 与同类产品的取舍（2026-10-17 按用户反馈调整）：
-                        #   · 有的产品全程**没有**「静音 N 秒就断句」—— 只有松手才 end_audio；
-                        #   · 也有的产品是「松键 fast-stop / VAD / no-speech timeout」三选一，
-                        #     且 VAD 是服务端语义判断，不是纯计时。
-                        # 用户的实际抱怨是「说着说着要想很久」，所以纯计时断句对他不合适。
-                        # 现在 rule1/rule2 默认拉到 10 秒（--rule1/--rule2 可调），
-                        # 让 VAD 退化成**兜底**（防止忘了松手一直录），而不是主要断句手段。
-                        pump(force=True, drain_all=True)
-                        emit({"type": "final", "text": last_out, "raw": last_raw,
-                              "reason": "endpoint", "tail_chunks": pump_last_decodes[0]})
-                        # 与 finish 完全一致的复位(体检报告 §7):原来只调 rec.reset(stream),
-                        # 那条流还留着本句的 per-stream 热词偏置,而且下一句还会沿用
-                        # 上一句的节拍/上屏状态。reset_stream 是「整条流丢掉、下一帧再惰性建」,
-                        # 顺带把本句 PCM 释放掉(二遍只重解本句)。
-                        # ⚠️ 二遍重打**不**在这里做:此刻用户还在说,同步重解 1s 会卡住
-                        # 音频回路;它只在 finish(已松键)时跑。
-                        reset_stream()
-                        silence_sec = 0.0
-            elif cmd == "pad":
-                # 一次性灌入「房间底噪」当静音：喂饱模型的右上下文，
-                # 让最后一个字吐出来（前端就不用再干等 600ms 实时音频）
-                ms = int(msg.get("ms") or 0)
-                rms = float(msg.get("rms") or 0.003)
-                n = int(RATE * ms / 1000.0)
-                if n > 0:
-                    noise = np.random.normal(0.0, max(rms, 0.0005), n)
-                    noise = np.clip(noise, -1.0, 1.0).astype(np.float32)
-                    stream = ensure_stream()
-                    stream.accept_waveform(RATE, noise)
-                    pcm_push(noise)     # 这段底噪也是本句音频的一部分(二遍要重解同样的输入)
-                    pump()
-                emit({"type": "padded", "ms": ms})
-            elif cmd == "finish":
-                silence_sec = 0.0
-                stream = ensure_stream()
-                stream.input_finished()
-                # 定稿:把流里剩下的帧**全部**解完再取结果。见 pump 里那段注释 ——
-                # 流式的每轮 4 帧限量用在收尾上就是丢尾巴。
-                pump(force=True, drain_all=True)
-                # 二遍重打:松键了,用更准的模型把**本句整段音频**重解一遍覆盖 final。
-                # 失败/没开 → tp_used=False,last_out/last_raw 保持流式结果(安静降级)。
-                tp_used, tp_ms = False, 0.0
-                if tp is not None:
-                    raw2, tp_ms = twopass_decode()
-                    if raw2:
-                        # 二遍结果同样走完整渲染(标点/ITN):final=True 保证精度,
-                        # 不做流式那套标点节拍与「复用上一次结果」的近似。
-                        out2, _ = render(raw2, final=True)
-                        if out2:
-                            last_raw, last_out = raw2, out2
-                            tp_used = True
+    try:
+        for raw in sys.stdin.buffer:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                msg = json.loads(raw)
+            except Exception as e:
+                report_error(sig="bad json", msg=f"bad json: {e}")
+                continue
+            cmd = msg.get("cmd")
+            try:
+                if cmd == "audio":
+                    b = base64.b64decode(msg.get("pcm") or "")
+                    if b:
+                        x = np.frombuffer(b, dtype="<i2").astype("float32") / 32768.0
+                        stream = ensure_stream()
+                        stream.accept_waveform(RATE, x)
+                        pcm_push(x)         # 二遍重打要用整段音频(没开 --twopass 时是空操作)
+                        dur = len(x) / float(RATE)
+                        if is_silent_frame(x):
+                            silence_sec += dur
                         else:
-                            note("[sidecar] 二遍结果渲染为空,本句沿用流式结果")
-                emit({"type": "final", "text": last_out, "raw": last_raw,
-                      "reason": "finish", "tail_chunks": pump_last_decodes[0],
-                      "twopass": tp_used, "twopass_ms": round(tp_ms, 1)})
-                reset_stream()
-            elif cmd == "render":
-                # 自检用的纯渲染:要精度,不受流式标点节拍限制。
-                # Explicit render is microphone-free; use the same production
-                # text pipeline and a fresh personal rule snapshot for this call.
-                t0 = time.perf_counter()
-                out = render_text(msg.get("text") or "", punct, use_itn,
-                                  live["punct_mode"], live["merge_terms"], live["fix_case"],
-                                  final=True, corrections=compile_corrections(personal_preferences(a.personal_words)))
-                emit({"type": "rendered", "text": out, "ms": round((time.perf_counter()-t0)*1000.0, 2)})
-            elif cmd == "set":
-                # 托盘开关推送：立刻改策略，不用重开 sidecar。
-                # key 用的是 conf 里的键名（punct_mode / merge_terms / ctx_bias），
-                # Rust 侧直接把 key 字符串发过来，这里翻译成内部状态。
-                k = (msg.get("key") or "").strip()
-                v = msg.get("value")
-                if k == "punct_mode":
-                    live["punct_mode"] = str(v) if v is not None else a.punct_mode
-                elif k == "merge_terms":
-                    live["merge_terms"] = bool(v) if v is not None else (not a.no_merge_terms)
-                elif k == "silence_sec":
-                    try:
-                        live["silence_sec"] = float(v)
-                    except (TypeError, ValueError):
-                        pass
-                elif k == "fix_case":
-                    live["fix_case"] = bool(v) if v is not None else True
-                elif k == "ctx_bias":
-                    live["ctx_bias"] = bool(v) if v is not None else True
-                emit({"type": "set_ack", "key": k, "ok": True})
-            elif cmd == "reset":
-                _sequence.reset(msg.get("turn"))
-                silence_sec = 0.0
-                reset_stream()
-                emit({"type": "reset", "ok": True})
-            elif cmd == "quit":
-                break
-            else:
-                report_error(sig=f"unknown cmd {cmd}", msg=f"unknown cmd {cmd}")
-        except Exception as e:
-            report_error(e)
+                            silence_sec = 0.0
+                        pump()
+                        threshold = float(live.get("silence_sec") or 0.0)
+                        if threshold > 0 and silence_sec >= threshold:
+                            pump(force=True, drain_all=True)
+                            rw_out, rw_ms, _ = rewriter.finish_rewrite(last_out, timeout_ms=800)
+                            with _emit_lock:
+                                turn_guard["done"] = True
+                                _emit_locked({"type": "final", "text": rw_out, "raw": last_raw,
+                                              "reason": "endpoint", "tail_chunks": pump_last_decodes[0],
+                                              "rewrite_mode": rewriter.mode, "rewrite_ms": round(rw_ms, 1)})
+                            reset_stream()
+                            silence_sec = 0.0
+                elif cmd == "pad":
+                    ms = int(msg.get("ms") or 0)
+                    rms = float(msg.get("rms") or 0.003)
+                    n = int(RATE * ms / 1000.0)
+                    if n > 0:
+                        noise = np.random.normal(0.0, max(rms, 0.0005), n)
+                        noise = np.clip(noise, -1.0, 1.0).astype(np.float32)
+                        stream = ensure_stream()
+                        stream.accept_waveform(RATE, noise)
+                        pcm_push(noise)
+                        pump()
+                    emit({"type": "padded", "ms": ms})
+                elif cmd == "finish":
+                    silence_sec = 0.0
+                    stream = ensure_stream()
+                    stream.input_finished()
+                    pump(force=True, drain_all=True)
+                    tp_used, tp_ms = False, 0.0
+                    if tp is not None:
+                        raw2, tp_ms = twopass_decode()
+                        if raw2:
+                            out2, _ = render(raw2, final=True)
+                            if out2:
+                                last_raw, last_out = raw2, out2
+                                tp_used = True
+                            else:
+                                note("[sidecar] 二遍结果渲染为空,本句沿用流式结果")
+                    rw_out, rw_ms, _ = rewriter.finish_rewrite(last_out)
+                    with _emit_lock:
+                        turn_guard["done"] = True
+                        _emit_locked({"type": "final", "text": rw_out, "raw": last_raw,
+                                      "reason": "finish", "tail_chunks": pump_last_decodes[0],
+                                      "twopass": tp_used, "twopass_ms": round(tp_ms, 1),
+                                      "rewrite_mode": rewriter.mode, "rewrite_ms": round(rw_ms, 1)})
+                    reset_stream()
+                elif cmd == "render":
+                    t0 = time.perf_counter()
+                    prefs = personal_preferences(a.personal_words)
+                    out = render_text(msg.get("text") or "", punct, use_itn,
+                                      live["punct_mode"], live["merge_terms"], live["fix_case"],
+                                      final=True, corrections=compile_corrections(prefs),
+                                      fuzzy_hotwords=pinyin_fuzzy.compile_fuzzy_hotwords(prefs[3]))
+                    emit({"type": "rendered", "text": out, "ms": round((time.perf_counter()-t0)*1000.0, 2)})
+                elif cmd == "set":
+                    k = (msg.get("key") or "").strip()
+                    v = msg.get("value")
+                    if k == "punct_mode":
+                        live["punct_mode"] = str(v) if v is not None else a.punct_mode
+                    elif k == "merge_terms":
+                        live["merge_terms"] = bool(v) if v is not None else (not a.no_merge_terms)
+                    elif k == "silence_sec":
+                        try:
+                            live["silence_sec"] = float(v)
+                        except (TypeError, ValueError):
+                            pass
+                    elif k == "fix_case":
+                        live["fix_case"] = bool(v) if v is not None else True
+                    elif k == "ctx_bias":
+                        live["ctx_bias"] = bool(v) if v is not None else True
+                    elif k == "rewrite_mode":
+                        rewriter.set_mode(str(v) if v is not None else "off")
+                    emit({"type": "set_ack", "key": k, "ok": True})
+                elif cmd == "reset":
+                    with _emit_lock:
+                        turn_guard["done"] = True
+                        _sequence.reset(msg.get("turn"))
+                    silence_sec = 0.0
+                    reset_stream()
+                    rewriter.reset_turn()
+                    emit({"type": "reset", "ok": True})
+                elif cmd == "quit":
+                    break
+                else:
+                    report_error(sig=f"unknown cmd {cmd}", msg=f"unknown cmd {cmd}")
+            except Exception as e:
+                report_error(e)
+    finally:
+        rewriter.close()
 
 
 if __name__ == "__main__":

@@ -138,6 +138,35 @@ fn flag(args: &[String], key: &str) -> bool {
 /// 不能要求重开。所以这几个开关放在共享原子量里，每句开始时问一次当前值。
 static PUNCT_SPACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static MERGE_TERMS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static ASR_ENGINE_IDX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static REWRITE_MODE_IDX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn tinyasr_ready(dll: &Path, dir: &Path) -> bool {
+    dll.is_file() && dir.join("zh.tzf").is_file() && dir.join("silero_vad.onnx").is_file()
+}
+
+fn find_rewrite_server(root: &Path, explicit: Option<String>) -> PathBuf {
+    if let Some(p) = explicit.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        return resolve_path(root, &p);
+    }
+    let bundled = root.join("tools").join("llama-server.exe");
+    if bundled.is_file() {
+        return bundled;
+    }
+    PathBuf::from(r"F:\Tools\llama-embed\bin\llama-server.exe")
+}
+
+fn rewrite_local_ready(model: &Path, server: &Path) -> bool {
+    model.is_file() && server.is_file()
+}
+
+fn rewrite_mode_idx_of(mode: &str) -> usize {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "local" => 1,
+        "cloud" => 2,
+        _ => 0,
+    }
+}
 static CTX_BIAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static VERBOSE_CTX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 光标前有字时,在前面补一个空格(默认开 —— 用户明确要的)。
@@ -407,6 +436,9 @@ impl<'a> Args<'a> {
 struct Cfg {
     python: PathBuf,
     script: PathBuf,
+    asr_engine: String,
+    tinyasr_dir: PathBuf,
+    tinyasr_dll: PathBuf,
     model_dir: PathBuf,
     punct_dir: Option<PathBuf>,
     hotwords: Option<PathBuf>,
@@ -441,18 +473,38 @@ struct Cfg {
     twopass_model_dir: PathBuf,
     /// 额外的焦点变更诊断；目标核验始终开启。
     focus_guard: bool,
+    /// 流式语义纠错模式：off | local | cloud
+    rewrite_mode: String,
+    rewrite_local_model: PathBuf,
+    rewrite_local_server: PathBuf,
+    rewrite_local_threads: u32,
+    rewrite_cloud_url: String,
+    rewrite_cloud_model: String,
+    rewrite_cloud_key_env: String,
+    rewrite_cloud_key_cmd: String,
+    rewrite_cloud_api_key: String,
 }
 
 impl Cfg {
     fn asr_args(&self) -> Vec<String> {
+        let is_tiny = self.asr_engine == "tinyasr";
+        let threads = if is_tiny { self.threads.max(6) } else { self.threads };
         let mut v = vec![
+            "--engine".to_string(),
+            if is_tiny { "tinyasr" } else { "xasr" }.to_string(),
             "--model-dir".to_string(),
             self.model_dir.display().to_string(),
             "--threads".to_string(),
-            self.threads.to_string(),
+            threads.to_string(),
             "--throttle-ms".to_string(),
             self.throttle_ms.to_string(),
         ];
+        if is_tiny {
+            v.push("--tinyasr-dir".to_string());
+            v.push(self.tinyasr_dir.display().to_string());
+            v.push("--tinyasr-dll".to_string());
+            v.push(self.tinyasr_dll.display().to_string());
+        }
         if let Some(p) = &self.punct_dir {
             v.push("--punct-dir".to_string());
             v.push(p.display().to_string());
@@ -504,27 +556,67 @@ impl Cfg {
         v.push(self.rule2.to_string());
         v.push("--rule3".to_string());
         v.push(self.rule3.to_string());
+        v.push("--rewrite-mode".to_string());
+        v.push(self.rewrite_mode.clone());
+        if !self.rewrite_local_model.as_os_str().is_empty() {
+            v.push("--rewrite-local-model".to_string());
+            v.push(self.rewrite_local_model.display().to_string());
+        }
+        if !self.rewrite_local_server.as_os_str().is_empty() {
+            v.push("--rewrite-local-server".to_string());
+            v.push(self.rewrite_local_server.display().to_string());
+        }
+        v.push("--rewrite-local-threads".to_string());
+        v.push(self.rewrite_local_threads.to_string());
+        if !self.rewrite_cloud_url.is_empty() {
+            v.push("--rewrite-cloud-url".to_string());
+            v.push(self.rewrite_cloud_url.clone());
+        }
+        if !self.rewrite_cloud_model.is_empty() {
+            v.push("--rewrite-cloud-model".to_string());
+            v.push(self.rewrite_cloud_model.clone());
+        }
+        if !self.rewrite_cloud_key_env.is_empty() {
+            v.push("--rewrite-cloud-key-env".to_string());
+            v.push(self.rewrite_cloud_key_env.clone());
+        }
+        if !self.rewrite_cloud_key_cmd.is_empty() {
+            v.push("--rewrite-cloud-key-cmd".to_string());
+            v.push(self.rewrite_cloud_key_cmd.clone());
+        }
         v
     }
 
     fn spawn(&self) -> Result<Sidecar> {
-        let mut s = Sidecar::spawn(&self.python, &self.script, &self.asr_args())?;
+        let extra: Vec<(&str, &str)> = if !self.rewrite_cloud_api_key.is_empty() {
+            vec![(self.rewrite_cloud_key_env.as_str(), self.rewrite_cloud_api_key.as_str())]
+        } else {
+            Vec::new()
+        };
+        let mut s = Sidecar::spawn_with_env(&self.python, &self.script, &self.asr_args(), &extra)?;
         s.wait_ready(Duration::from_secs(300))?;
         Ok(s)
     }
 
     fn describe(&self) {
-        println!(
-            "[ouuutput] 模型={}  标点={}  ITN={}  热词={}",
+        let model_label = if self.asr_engine == "tinyasr" {
+            "tinyasr-zh-35mb".to_string()
+        } else {
             self.model_dir
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_default(),
+                .unwrap_or_default()
+        };
+        println!(
+            "[ouuutput] 引擎={}  模型={}  标点={}  ITN={}  纠错={}  热词={}",
+            self.asr_engine,
+            model_label,
             match &self.punct_dir {
                 Some(_) => "开",
                 None => "关",
             },
             if self.itn { "开" } else { "关" },
+            self.rewrite_mode,
             match &self.hotwords {
                 Some(h) => h.display().to_string(),
                 None => "无".to_string(),
@@ -625,10 +717,66 @@ fn cfg(a: &Args) -> Result<Cfg> {
 
     // 上下文偏置总开关：run 用它决定要不要写偏置文件，sidecar 用它决定要不要挂 per-stream 热词。
     let ctx_bias = a.b("ctx_bias", "--ctx-bias", "--no-ctx-bias", true);
+    let tinyasr_dir = resolve_path(&root, "models/tinyasr-zh");
+    let tinyasr_dll = resolve_path(&root, "tools/tinyasr.dll");
+    let mut asr_engine = a
+        .s("asr_engine", "--asr-engine")
+        .unwrap_or_else(|| "xasr".to_string())
+        .to_ascii_lowercase();
+    if asr_engine != "tinyasr" {
+        asr_engine = "xasr".to_string();
+    } else if !tinyasr_ready(&tinyasr_dll, &tinyasr_dir) {
+        eprintln!(
+            "[ouuutput] ⚠ 缺少 TinyASR 文件（需要 {} 与 {}\\zh.tzf, silero_vad.onnx），自动回退 X-ASR 160ms",
+            tinyasr_dll.display(),
+            tinyasr_dir.display()
+        );
+        asr_engine = "xasr".to_string();
+    }
+
+    let rewrite_local_model = resolve_path(
+        &root,
+        &a.s("rewrite_local_model", "--rewrite-local-model")
+            .unwrap_or_else(|| "models/rewrite/chinese-text-correction-1.5b.Q4_K_M.gguf".to_string()),
+    );
+    let rewrite_local_server = find_rewrite_server(&root, a.s("rewrite_local_server", "--rewrite-local-server"));
+    let rewrite_local_threads = a.u("rewrite_local_threads", "--rewrite-local-threads", 8)? as u32;
+    let rewrite_cloud_url = a.s("rewrite_cloud_url", "--rewrite-cloud-url").unwrap_or_default().trim().to_string();
+    let rewrite_cloud_model = a.s("rewrite_cloud_model", "--rewrite-cloud-model").unwrap_or_default().trim().to_string();
+    let rewrite_cloud_key_env = a
+        .s("rewrite_cloud_key_env", "--rewrite-cloud-key-env")
+        .unwrap_or_else(|| "OUUUTPUT_REWRITE_API_KEY".to_string())
+        .trim()
+        .to_string();
+    let rewrite_cloud_key_cmd = a.s("rewrite_cloud_key_cmd", "--rewrite-cloud-key-cmd").unwrap_or_default().trim().to_string();
+    let rewrite_cloud_api_key = a.s("rewrite_cloud_api_key", "--rewrite-cloud-api-key").unwrap_or_default().trim().to_string();
+    let mut rewrite_mode = a
+        .s("rewrite_mode", "--rewrite-mode")
+        .unwrap_or_else(|| {
+            if rewrite_local_ready(&rewrite_local_model, &rewrite_local_server) {
+                "local".to_string()
+            } else {
+                "off".to_string()
+            }
+        })
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(rewrite_mode.as_str(), "off" | "local" | "cloud") {
+        rewrite_mode = "off".to_string();
+    } else if rewrite_mode == "local" && !rewrite_local_ready(&rewrite_local_model, &rewrite_local_server) {
+        eprintln!(
+            "[ouuutput] ⚠ 缺少本地纠错模型或 llama-server（{}），语义纠错暂退回仅拼音热词",
+            rewrite_local_model.display()
+        );
+        rewrite_mode = "off".to_string();
+    }
 
     Ok(Cfg {
         python,
         script,
+        asr_engine,
+        tinyasr_dir,
+        tinyasr_dll,
         model_dir,
         punct_dir,
         hotwords,
@@ -657,6 +805,15 @@ fn cfg(a: &Args) -> Result<Cfg> {
         twopass_model_dir,
         // 仅额外记录焦点诊断，目标核验始终启用。
         focus_guard: a.b("focus_guard", "--focus-guard", "--no-focus-guard", false),
+        rewrite_mode,
+        rewrite_local_model,
+        rewrite_local_server,
+        rewrite_local_threads,
+        rewrite_cloud_url,
+        rewrite_cloud_model,
+        rewrite_cloud_key_env,
+        rewrite_cloud_key_cmd,
+        rewrite_cloud_api_key,
         ctx_bias,
         personal_words: None,
         // 上下文偏置的临时热词文件：默认放仓库根下 .ctx_hotwords.txt，由 run 主循环写。
@@ -1313,7 +1470,7 @@ fn complete_delivery(
                 hud.show_bar(&line);
                 hud.hide_after(hold);
             } else {
-                hud.set_hud_text(&line);
+                hud.set_hud_final(&line);
                 hud.clear_hud_after(hold);
             }
         }
@@ -1580,7 +1737,17 @@ fn cmd_config(a: &Args, root: &Path) -> Result<()> {
     }
     println!("Python    : {}", c.python.display());
     println!("sidecar   : {}", c.script.display());
+    println!("ASR 引擎  : {}", c.asr_engine);
     println!("ASR 模型  : {}", c.model_dir.display());
+    println!(
+        "语义纠错  : {} (本地模型={})",
+        c.rewrite_mode,
+        if rewrite_local_ready(&c.rewrite_local_model, &c.rewrite_local_server) {
+            "就绪"
+        } else {
+            "未安装"
+        }
+    );
     println!(
         "标点模型  : {}",
         c.punct_dir
@@ -2246,7 +2413,7 @@ fn report_tail(
 fn worker(
     rx: mpsc::Receiver<hotkey::HookEvent>,
     mut side: Sidecar,
-    o: RunOpts,
+    mut o: RunOpts,
     ctl: mpsc::Receiver<String>,
 ) -> Result<()> {
     // 默认在临时 HUD 上实时修订、松手一次直投目标窗口，不再初始化跨进程 UIA COM。
@@ -2331,6 +2498,7 @@ fn worker(
     let mut side_dead = false;
     // 连续写失败帧数(和 try_wait 互为旁证)。
     let mut side_fails: u32 = 0;
+    let mut pending_engine: Option<String> = None;
     // 焦点守卫(体检报告 §4.3):按下那一刻的前台窗口,整句以它为准。
     // `focus_lost` = 中途复核发现不一致 → 本句不再注入。
     let mut guard_hwnd: isize = 0;
@@ -2933,6 +3101,21 @@ fn worker(
 
         // 2.5) 托盘开关 → sidecar（立刻改策略，不必重开）
         while let Ok(key) = ctl.try_recv() {
+            if let Some(eng) = key.strip_prefix("asr_engine:") {
+                let norm = if eng == "tinyasr" { "tinyasr" } else { "xasr" };
+                pending_engine = Some(norm.to_string());
+                continue;
+            }
+            if let Some(rm) = key.strip_prefix("rewrite_mode:") {
+                let norm = match rm {
+                    "local" => "local",
+                    "cloud" => "cloud",
+                    _ => "off",
+                };
+                o.cfg.rewrite_mode = norm.to_string();
+                let _ = side.send_set("rewrite_mode", serde_json::Value::String(norm.to_string()));
+                continue;
+            }
             // 静音门槛是"值"而不是"开关"，单独一条格式：silence_sec:15
             if let Some(sec) = key.strip_prefix("silence_sec:") {
                 let _ = side.send_set("silence_sec", serde_json::Value::String(sec.to_string()));
@@ -2958,6 +3141,48 @@ fn worker(
                 _ => continue,
             };
             let _ = side.send_set(&key, v);
+        }
+        if stage == Stage::Idle && tail.is_none() && !recording {
+            if let Some(next_eng) = pending_engine.take() {
+                if next_eng != o.cfg.asr_engine || side_dead {
+                    let prev_eng = o.cfg.asr_engine.clone();
+                    o.cfg.asr_engine = next_eng.clone();
+                    let cur_rw_idx = REWRITE_MODE_IDX.load(Ordering::Relaxed).min(tray::REWRITE_MODE_CONF.len() - 1);
+                    o.cfg.rewrite_mode = tray::REWRITE_MODE_CONF[cur_rw_idx].to_string();
+                    match o.cfg.spawn() {
+                        Ok(s) => {
+                            side = s;
+                            side_dead = false;
+                            side_fails = 0;
+                            if o.cfg.personal_words.is_some() {
+                                use std::sync::atomic::Ordering::Relaxed;
+                                let mode = if PUNCT_SPACE.load(Relaxed) { "space" } else { "keep" };
+                                let _ = side.send_set("punct_mode", mode.into());
+                                let _ = side.send_set("fix_case", FIX_CASE.load(Relaxed).into());
+                                let _ = side.send_set("merge_terms", MERGE_TERMS.load(Relaxed).into());
+                                let _ = side.send_set("silence_sec", SILENCE_SEC.load(Relaxed).into());
+                                let _ = side.send_set("ctx_bias", CTX_BIAS.load(Relaxed).into());
+                            }
+                            let idx = if next_eng == "tinyasr" { 1 } else { 0 };
+                            ASR_ENGINE_IDX.store(idx, Ordering::Relaxed);
+                            let name = tray::ASR_ENGINE_NAMES[idx];
+                            println!("[ouuutput] 已切换识别模型 → {name} ({})", side.model);
+                            if let Some(tx) = &o.notify {
+                                let _ = tx.send(format!("已切换识别模型：{name}"));
+                            }
+                        }
+                        Err(e) => {
+                            o.cfg.asr_engine = prev_eng.clone();
+                            let prev_idx = if prev_eng == "tinyasr" { 1 } else { 0 };
+                            ASR_ENGINE_IDX.store(prev_idx, Ordering::Relaxed);
+                            eprintln!("[ouuutput] ✗ 切换识别模型失败，已保留 {prev_eng}: {e}");
+                            if let Some(tx) = &o.notify {
+                                let _ = tx.send(format!("切换模型失败，已保留 {}", tray::ASR_ENGINE_NAMES[prev_idx]));
+                            }
+                        }
+                    }
+                }
+            }
         }
         // Guard the entire utterance, not just the release tail. The optional
         // legacy focus flag only controls extra diagnostics, not safety checks.
@@ -3749,6 +3974,8 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
         FIX_CASE.store(c.fix_case, O::Relaxed);
         SILENCE_SEC.store(c.rule2.round() as u32, O::Relaxed);
         OVERLAY_MODE.store(overlay_mode_init, O::Relaxed);
+        ASR_ENGINE_IDX.store(if c.asr_engine == "tinyasr" { 1 } else { 0 }, O::Relaxed);
+        REWRITE_MODE_IDX.store(rewrite_mode_idx_of(&c.rewrite_mode), O::Relaxed);
         // 光色从配置读；没配就白
         let tint = EdgeTint::from_conf(
             &a.s("edge_tint", "--edge-tint").unwrap_or_else(|| "white".to_string()),
@@ -3795,6 +4022,8 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
             edge_fps_idx: edge_fps_idx(),
             hotkey: cur_hotkey_conf,
             autostart: autostart::is_enabled(),
+            asr_engine_idx: ASR_ENGINE_IDX.load(O::Relaxed),
+            rewrite_mode_idx: REWRITE_MODE_IDX.load(O::Relaxed),
         });
     }
     // Live recognition/HUD is always incremental; by default the target sees
@@ -3958,6 +4187,10 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
     // worker → 主线程的提示通道(现在是「sidecar 死了 / 重启了」)。
     // worker 手里没有 `Tray` 句柄,弹气泡只能借主线程那次 tick。
     let (notify_tx, notify_rx) = mpsc::channel::<String>();
+
+    let rw_local_mdl = c.rewrite_local_model.clone();
+    let rw_local_srv = c.rewrite_local_server.clone();
+    let rw_cloud_ready = !c.rewrite_cloud_url.trim().is_empty() && !c.rewrite_cloud_model.trim().is_empty();
 
     let opts = RunOpts {
         feed,
@@ -4142,6 +4375,8 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
                     edge_fps_idx: edge_fps_idx(),
                     hotkey: CUR_HOTKEY.lock().map(|g| *g).unwrap_or("rightctrl"),
                     autostart: autostart::is_enabled(),
+                    asr_engine_idx: ASR_ENGINE_IDX.load(O::Relaxed),
+                    rewrite_mode_idx: REWRITE_MODE_IDX.load(O::Relaxed),
                 });
                 return;
             }
@@ -4282,6 +4517,8 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
                     edge_fps_idx: edge_fps_idx(),
                     hotkey: CUR_HOTKEY.lock().map(|g| *g).unwrap_or("rightctrl"),
                     autostart: autostart::is_enabled(),
+                    asr_engine_idx: ASR_ENGINE_IDX.load(O::Relaxed),
+                    rewrite_mode_idx: REWRITE_MODE_IDX.load(O::Relaxed),
                 });
                 onboarding::sync_external(
                     hotkey_idx_of(CUR_HOTKEY.lock().map(|g| *g).unwrap_or("rightctrl")),
@@ -4421,6 +4658,8 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
                     edge_fps_idx: edge_fps_idx(),
                     hotkey: CUR_HOTKEY.lock().map(|g| *g).unwrap_or("rightctrl"),
                     autostart: autostart::is_enabled(),
+                    asr_engine_idx: ASR_ENGINE_IDX.load(O::Relaxed),
+                    rewrite_mode_idx: REWRITE_MODE_IDX.load(O::Relaxed),
                 });
                 return;
             }
@@ -4481,6 +4720,118 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
                 edge_demo();
                 println!("[ouuutput] 边缘光速度 → {v:.1}×");
                 ("edge_speed", tray::EDGE_SPEED_CONF[i], format!("边缘光速度:{v:.1}×"))
+            }
+            tray::TrayToggle::SetAsrEngine(i) => {
+                let Some(&conf) = tray::ASR_ENGINE_CONF.get(i) else { return; };
+                if conf == "tinyasr" {
+                    let dll = root_tg.join("tools").join("tinyasr.dll");
+                    let dir = root_tg.join("models").join("tinyasr-zh");
+                    if !tinyasr_ready(&dll, &dir) {
+                        eprintln!("[ouuutput] 缺少 TinyASR 文件，无法切换");
+                        if let Some(t) = settings_tray.as_ref() {
+                            t.balloon("缺少 TinyASR 文件", "请确认 tools\\tinyasr.dll 与 models\\tinyasr-zh\\ 存在");
+                        }
+                        return;
+                    }
+                }
+                ASR_ENGINE_IDX.store(i, O::Relaxed);
+                let _ = side_tx.send(format!("asr_engine:{conf}"));
+                let name = tray::ASR_ENGINE_NAMES[i];
+                if let Err(e) = config::save_key(&conf_path, "asr_engine", conf) {
+                    eprintln!("[ouuutput] asr_engine 写回失败（本次仍生效）: {e}");
+                } else {
+                    println!("[ouuutput] 托盘切换识别模型 → {name}（已写入 ouuutput.conf）");
+                }
+                tray::set_flags(tray::TrayFlags {
+                    punct_to_space: PUNCT_SPACE.load(O::Relaxed),
+                    merge_terms: MERGE_TERMS.load(O::Relaxed),
+                    ctx_bias: CTX_BIAS.load(O::Relaxed),
+                    ctx_verbose: VERBOSE_CTX.load(O::Relaxed),
+                    leading_space: LEADING_SPACE.load(O::Relaxed),
+                    trailing_space: TRAILING_SPACE.load(O::Relaxed),
+                    fix_case: FIX_CASE.load(O::Relaxed),
+                    silence_sec: SILENCE_SEC.load(O::Relaxed),
+                    overlay_mode: overlay_mode() as usize,
+                    edge_tint: tint_code_of(),
+                    halo_tint: halo_tint_code_of(),
+                    orb_size_idx: ouuutput_core::overlay::orb_size_preset().idx(),
+                    ring_size_idx: ouuutput_core::overlay::ring_size_preset().idx(),
+                    ring_sens_idx: ouuutput_core::overlay::ring_sens_preset().idx(),
+                    halo_spread_idx: halo_param_idxs().0,
+                    halo_speed_idx: halo_param_idxs().1,
+                    halo_opacity_idx: halo_param_idxs().2,
+                    edge_spread_idx: edge_param_idxs().0,
+                    edge_peak_idx: edge_param_idxs().1,
+                    edge_speed_idx: edge_param_idxs().2,
+                    edge_fps_idx: edge_fps_idx(),
+                    hotkey: CUR_HOTKEY.lock().map(|g| *g).unwrap_or("rightctrl"),
+                    autostart: autostart::is_enabled(),
+                    asr_engine_idx: i,
+                    rewrite_mode_idx: REWRITE_MODE_IDX.load(O::Relaxed),
+                });
+                return;
+            }
+            tray::TrayToggle::SetRewriteMode(i) => {
+                let Some(&conf) = tray::REWRITE_MODE_CONF.get(i) else { return; };
+                if conf == "local" && !rewrite_local_ready(&rw_local_mdl, &rw_local_srv) {
+                    eprintln!(
+                        "[ouuutput] 缺少本地纠错模型或 llama-server（{}），无法切换本地纠错",
+                        rw_local_mdl.display()
+                    );
+                    if let Some(t) = settings_tray.as_ref() {
+                        t.balloon(
+                            "缺少本地纠错模型",
+                            "请确认 models\\rewrite\\chinese-text-correction-1.5b.Q4_K_M.gguf 与 llama-server.exe 存在",
+                        );
+                    }
+                    return;
+                }
+                if conf == "cloud" && !rw_cloud_ready {
+                    eprintln!("[ouuutput] 未配置 rewrite_cloud_url / rewrite_cloud_model，无法切换云端纠错");
+                    if let Some(t) = settings_tray.as_ref() {
+                        t.balloon(
+                            "云端纠错未配置",
+                            "请在 ouuutput.conf 配置 rewrite_cloud_url 与 rewrite_cloud_model",
+                        );
+                    }
+                    return;
+                }
+                REWRITE_MODE_IDX.store(i, O::Relaxed);
+                let _ = side_tx.send(format!("rewrite_mode:{conf}"));
+                let name = tray::REWRITE_MODE_NAMES[i];
+                if let Err(e) = config::save_key(&conf_path, "rewrite_mode", conf) {
+                    eprintln!("[ouuutput] rewrite_mode 写回失败（本次仍生效）: {e}");
+                } else {
+                    println!("[ouuutput] 托盘切换语义纠错 → {name}（已写入 ouuutput.conf）");
+                }
+                tray::set_flags(tray::TrayFlags {
+                    punct_to_space: PUNCT_SPACE.load(O::Relaxed),
+                    merge_terms: MERGE_TERMS.load(O::Relaxed),
+                    ctx_bias: CTX_BIAS.load(O::Relaxed),
+                    ctx_verbose: VERBOSE_CTX.load(O::Relaxed),
+                    leading_space: LEADING_SPACE.load(O::Relaxed),
+                    trailing_space: TRAILING_SPACE.load(O::Relaxed),
+                    fix_case: FIX_CASE.load(O::Relaxed),
+                    silence_sec: SILENCE_SEC.load(O::Relaxed),
+                    overlay_mode: overlay_mode() as usize,
+                    edge_tint: tint_code_of(),
+                    halo_tint: halo_tint_code_of(),
+                    orb_size_idx: ouuutput_core::overlay::orb_size_preset().idx(),
+                    ring_size_idx: ouuutput_core::overlay::ring_size_preset().idx(),
+                    ring_sens_idx: ouuutput_core::overlay::ring_sens_preset().idx(),
+                    halo_spread_idx: halo_param_idxs().0,
+                    halo_speed_idx: halo_param_idxs().1,
+                    halo_opacity_idx: halo_param_idxs().2,
+                    edge_spread_idx: edge_param_idxs().0,
+                    edge_peak_idx: edge_param_idxs().1,
+                    edge_speed_idx: edge_param_idxs().2,
+                    edge_fps_idx: edge_fps_idx(),
+                    hotkey: CUR_HOTKEY.lock().map(|g| *g).unwrap_or("rightctrl"),
+                    autostart: autostart::is_enabled(),
+                    asr_engine_idx: ASR_ENGINE_IDX.load(O::Relaxed),
+                    rewrite_mode_idx: i,
+                });
+                return;
             }
             tray::TrayToggle::SetHotkey(i) => {
                 let Some((conf, _)) = tray::HOTKEY_CANDIDATES.get(i) else {
@@ -4551,6 +4902,8 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
             edge_fps_idx: edge_fps_idx(),
             hotkey: CUR_HOTKEY.lock().map(|g| *g).unwrap_or("rightctrl"),
             autostart: autostart::is_enabled(),
+            asr_engine_idx: ASR_ENGINE_IDX.load(O::Relaxed),
+            rewrite_mode_idx: REWRITE_MODE_IDX.load(O::Relaxed),
         });
         onboarding::sync_external(
             hotkey_idx_of(CUR_HOTKEY.lock().map(|g| *g).unwrap_or("rightctrl")),

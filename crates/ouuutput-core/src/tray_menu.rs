@@ -11,14 +11,15 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use crate::tray::{
-    self, EDGE_FPS_CHOICES, HALO_OPACITY_NAMES,
+    self, ASR_ENGINE_NAMES, EDGE_FPS_CHOICES, HALO_OPACITY_NAMES,
     HALO_SPEED_NAMES, HALO_SPREAD_SHORT, HOTKEY_CANDIDATES, ID_AUTOSTART, ID_CTX_BIAS,
     ID_CTX_VERBOSE, ID_EDGE_FPS_BASE, ID_EDGE_PEAK_BASE, ID_EDGE_SPEED_BASE, ID_EDGE_SPREAD_BASE,
-    ID_EDGE_TINT_BASE, ID_EXIT, ID_FIX_CASE, ID_HALO_OPACITY_BASE, ID_HALO_SPEED_BASE,
+    ID_EDGE_TINT_BASE, ID_ENGINE_BASE, ID_EXIT, ID_FIX_CASE, ID_HALO_OPACITY_BASE, ID_HALO_SPEED_BASE,
     ID_HALO_SPREAD_BASE, ID_HALO_TINT_BASE, ID_HOTKEY_BASE, ID_LEADING_SPACE, ID_MERGE_TERMS,
     ID_ONBOARD, ID_ORB_RESET, ID_ORB_SIZE_BASE, ID_OVERLAY_BASE, ID_PUNCT_SPACE, ID_RELEASE_KEYS,
-    ID_RESTART, ID_RING_SENS_BASE, ID_RING_SIZE_BASE, ID_SHOW_CONSOLE, ID_SILENCE_BASE,
-    ID_TRAILING_SPACE, ID_UNDO_LAST, ID_COPY_RECOVERED, ID_PERSONAL_WORDS, INDICATOR_SIZE_NAMES, RING_SENS_NAMES, SILENCE_CHOICES,
+    ID_RESTART, ID_REWRITE_BASE, ID_RING_SENS_BASE, ID_RING_SIZE_BASE, ID_SHOW_CONSOLE, ID_SILENCE_BASE,
+    ID_TRAILING_SPACE, ID_UNDO_LAST, ID_COPY_RECOVERED, ID_PERSONAL_WORDS, INDICATOR_SIZE_NAMES,
+    REWRITE_MODE_NAMES, RING_SENS_NAMES, SILENCE_CHOICES,
     TrayFlags,
 };
 
@@ -940,7 +941,119 @@ fn build_layout(f: &TrayFlags, open: Option<Drawer>, title_ver: &str) -> Layout 
             action: Some(Action::CommandClose(ID_ONBOARD)),
         });
     }
-    y += tools_h + 10.0;
+    y += tools_h + 8.0;
+
+    // 6.5) 识别模型切换卡片（放在抽屉下方，确保既有抽屉点击坐标不变）
+    let eng_card_h = 64.0;
+    w.push(Widget {
+        rect: RectF { l: inner_l, t: y, r: inner_r, b: y + eng_card_h },
+        kind: WidgetKind::CardBg,
+        action: None,
+    });
+    w.push(Widget {
+        rect: RectF { l: inner_l + 10.0, t: y + 7.0, r: inner_r - 120.0, b: y + 24.0 },
+        kind: WidgetKind::Text {
+            text: "识别模型".into(),
+            size: 12.0,
+            bold: true,
+            tone: Tone::Ink,
+            align: Align::Left,
+        },
+        action: None,
+    });
+    let eng_hint = if f.asr_engine_idx == 1 { "轻量 · 中英混说" } else { "默认 · 160ms 跟手" };
+    w.push(Widget {
+        rect: RectF { l: inner_r - 120.0, t: y + 7.0, r: inner_r - 10.0, b: y + 24.0 },
+        kind: WidgetKind::Text {
+            text: eng_hint.into(),
+            size: 10.8,
+            bold: false,
+            tone: Tone::Muted,
+            align: Align::Right,
+        },
+        action: None,
+    });
+    let eng_seg_l = inner_l + 10.0;
+    let eng_seg_t = y + 28.0;
+    let eng_seg_w = inner_w - 20.0;
+    let eng_seg_h = 27.0;
+    w.push(Widget {
+        rect: RectF { l: eng_seg_l, t: eng_seg_t, r: eng_seg_l + eng_seg_w, b: eng_seg_t + eng_seg_h },
+        kind: WidgetKind::Segment { text: String::new(), on: false, group_bg: true },
+        action: None,
+    });
+    let eng_cell_w = (eng_seg_w - 6.0) / ASR_ENGINE_NAMES.len() as f32;
+    for (idx, lbl) in ASR_ENGINE_NAMES.iter().enumerate() {
+        let sl = eng_seg_l + 3.0 + idx as f32 * eng_cell_w;
+        w.push(Widget {
+            rect: RectF { l: sl, t: eng_seg_t + 3.0, r: sl + eng_cell_w, b: eng_seg_t + eng_seg_h - 3.0 },
+            kind: WidgetKind::Segment {
+                text: (*lbl).into(),
+                on: f.asr_engine_idx == idx,
+                group_bg: false,
+            },
+            action: Some(Action::CommandKeepOpen(ID_ENGINE_BASE + idx)),
+        });
+    }
+    y += eng_card_h + 8.0;
+
+    // 6.6) 语义纠错模式（关闭 / 本地小模型 / 云端快模型，支持边说边改热切换）
+    let rw_card_h = 64.0;
+    w.push(Widget {
+        rect: RectF { l: inner_l, t: y, r: inner_r, b: y + rw_card_h },
+        kind: WidgetKind::CardBg,
+        action: None,
+    });
+    w.push(Widget {
+        rect: RectF { l: inner_l + 10.0, t: y + 7.0, r: inner_r - 132.0, b: y + 24.0 },
+        kind: WidgetKind::Text {
+            text: "语义纠错".into(),
+            size: 12.0,
+            bold: true,
+            tone: Tone::Ink,
+            align: Align::Left,
+        },
+        action: None,
+    });
+    let rw_hint = match f.rewrite_mode_idx {
+        1 => "离线 CPU · 边说边改",
+        2 => "云端快通道 · 边说边改",
+        _ => "仅拼音热词 (<1ms)",
+    };
+    w.push(Widget {
+        rect: RectF { l: inner_r - 132.0, t: y + 7.0, r: inner_r - 10.0, b: y + 24.0 },
+        kind: WidgetKind::Text {
+            text: rw_hint.into(),
+            size: 10.8,
+            bold: false,
+            tone: Tone::Muted,
+            align: Align::Right,
+        },
+        action: None,
+    });
+    let rw_seg_l = inner_l + 10.0;
+    let rw_seg_t = y + 28.0;
+    let rw_seg_w = inner_w - 20.0;
+    let rw_seg_h = 27.0;
+    w.push(Widget {
+        rect: RectF { l: rw_seg_l, t: rw_seg_t, r: rw_seg_l + rw_seg_w, b: rw_seg_t + rw_seg_h },
+        kind: WidgetKind::Segment { text: String::new(), on: false, group_bg: true },
+        action: None,
+    });
+    let rw_cell_w = (rw_seg_w - 6.0) / REWRITE_MODE_NAMES.len() as f32;
+    for (idx, lbl) in REWRITE_MODE_NAMES.iter().enumerate() {
+        let sl = rw_seg_l + 3.0 + idx as f32 * rw_cell_w;
+        w.push(Widget {
+            rect: RectF { l: sl, t: rw_seg_t + 3.0, r: sl + rw_cell_w, b: rw_seg_t + rw_seg_h - 3.0 },
+            kind: WidgetKind::Segment {
+                text: (*lbl).into(),
+                on: f.rewrite_mode_idx == idx,
+                group_bg: false,
+            },
+            action: Some(Action::CommandKeepOpen(ID_REWRITE_BASE + idx)),
+        });
+    }
+    y += rw_card_h + 10.0;
 
     // 7) 底部操作行：撤回上一句 + 复制识别稿 + 退出
     let exit_w = 72.0;
@@ -1791,6 +1904,12 @@ fn apply_local_optimistic(st: &mut MenuState, id: usize) {
         _ if id >= ID_OVERLAY_BASE && id <= ID_OVERLAY_BASE + 5 => {
             st.flags.overlay_mode = id - ID_OVERLAY_BASE;
         }
+        _ if id >= ID_ENGINE_BASE && id < ID_ENGINE_BASE + ASR_ENGINE_NAMES.len() => {
+            st.flags.asr_engine_idx = id - ID_ENGINE_BASE;
+        }
+        _ if id >= ID_REWRITE_BASE && id < ID_REWRITE_BASE + REWRITE_MODE_NAMES.len() => {
+            st.flags.rewrite_mode_idx = id - ID_REWRITE_BASE;
+        }
         _ if id >= ID_ORB_SIZE_BASE && id < ID_ORB_SIZE_BASE + 3 => {
             st.flags.orb_size_idx = id - ID_ORB_SIZE_BASE;
         }
@@ -2188,6 +2307,8 @@ mod tests {
             edge_fps_idx: 0,
             hotkey: "mousex1",
             autostart: false,
+            asr_engine_idx: 0,
+            rewrite_mode_idx: 0,
         }
     }
 
@@ -2199,12 +2320,17 @@ mod tests {
         assert!(l_halo.widgets.iter().any(|w| matches!(w.kind, WidgetKind::Swatch { grad: SwatchStyle::Halo(5), .. })));
         assert_eq!(l_halo.widgets.iter().filter(|w| matches!(w.kind, WidgetKind::Swatch { .. })).count(), 8);
         assert_eq!(l_halo.widgets.iter().filter(|w| matches!(w.kind, WidgetKind::MiniCycleBtn(_))).count(), 4);
+        assert_eq!(l_halo.widgets.iter().filter(|w| matches!(w.action, Some(Action::CommandKeepOpen(id)) if (ID_ENGINE_BASE..ID_ENGINE_BASE + 2).contains(&id))).count(), 2);
+        assert_eq!(l_halo.widgets.iter().filter(|w| matches!(w.action, Some(Action::CommandKeepOpen(id)) if (ID_REWRITE_BASE..ID_REWRITE_BASE + 3).contains(&id))).count(), 3);
 
         f.overlay_mode = 2;
         let l_orb = build_layout(&f, None, "v0.3.2");
         assert_eq!(l_orb.widgets.iter().filter(|w| matches!(w.kind, WidgetKind::Swatch { .. })).count(), 8);
         assert_eq!(l_orb.widgets.iter().filter(|w| matches!(w.action, Some(Action::CommandKeepOpen(id)) if (ID_ORB_SIZE_BASE..ID_ORB_SIZE_BASE + 3).contains(&id))).count(), 3);
-        assert_eq!(l_orb.widgets.iter().filter(|w| matches!(w.kind, WidgetKind::Segment { group_bg: false, .. })).count(), 4);
+        assert_eq!(l_orb.widgets.iter().filter(|w| matches!(w.kind, WidgetKind::Segment { group_bg: false, .. })).count(), 9);
+        assert_eq!(l_orb.widgets.iter().filter(|w| matches!(w.action, Some(Action::CommandKeepOpen(id)) if (ID_OVERLAY_BASE..=ID_OVERLAY_BASE + 5).contains(&id))).count(), 4);
+        assert_eq!(l_orb.widgets.iter().filter(|w| matches!(w.action, Some(Action::CommandKeepOpen(id)) if (ID_ENGINE_BASE..ID_ENGINE_BASE + 2).contains(&id))).count(), 2);
+        assert_eq!(l_orb.widgets.iter().filter(|w| matches!(w.action, Some(Action::CommandKeepOpen(id)) if (ID_REWRITE_BASE..ID_REWRITE_BASE + 3).contains(&id))).count(), 3);
 
         f.overlay_mode = 5;
         let l_ring = build_layout(&f, None, "v0.3.2");

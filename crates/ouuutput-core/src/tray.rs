@@ -81,6 +81,12 @@ pub const INDICATOR_SIZE_CONF: [&str; 3] = ["small", "medium", "large"];
 pub(crate) const ID_RING_SENS_BASE: usize = 440;
 pub const RING_SENS_NAMES: [&str; 3] = ["低", "中", "高"];
 pub const RING_SENS_CONF: [&str; 3] = ["low", "medium", "high"];
+pub(crate) const ID_ENGINE_BASE: usize = 460;
+pub const ASR_ENGINE_CONF: [&str; 2] = ["xasr", "tinyasr"];
+pub const ASR_ENGINE_NAMES: [&str; 2] = ["X-ASR 160ms", "TinyASR 35MB"];
+pub(crate) const ID_REWRITE_BASE: usize = 470;
+pub const REWRITE_MODE_CONF: [&str; 3] = ["off", "local", "cloud"];
+pub const REWRITE_MODE_NAMES: [&str; 3] = ["关闭", "本地小模型", "云端快模型"];
 ///
 /// 为什么给三档而不是让用户填数字:托盘里没有输入框,而这三档覆盖了
 /// "几乎看不见 / 刚好 / 很显眼"的实际需求;真要精确值就走配置项。
@@ -178,6 +184,10 @@ pub enum TrayToggle {
     ResetOrbPos,
     /// 重新打开新手启动教学引导窗口
     OpenOnboard,
+    /// 切换识别模型（0=X-ASR 160ms, 1=TinyASR 35MB）
+    SetAsrEngine(usize),
+    /// 切换流式语义纠错模式（0=关闭, 1=本地小模型, 2=云端快模型）
+    SetRewriteMode(usize),
 }
 
 /// 热键候选表 —— 托盘「换热键」子菜单就照这个列。
@@ -225,6 +235,8 @@ static FLAGS: std::sync::Mutex<TrayFlags> = std::sync::Mutex::new(TrayFlags {
     edge_fps_idx: 0,
     hotkey: "rightctrl",
     autostart: false,
+    asr_engine_idx: 0,
+    rewrite_mode_idx: 0,
 });
 /// 托盘要显示的开关状态。
 #[derive(Clone, Copy)]
@@ -266,6 +278,10 @@ pub struct TrayFlags {
     pub hotkey: &'static str,
     /// 是否已设置开机自启。
     pub autostart: bool,
+    /// 识别引擎（0=X-ASR 160ms, 1=TinyASR 35MB）
+    pub asr_engine_idx: usize,
+    /// 流式语义纠错模式（0=关闭, 1=本地小模型, 2=云端快模型）
+    pub rewrite_mode_idx: usize,
 }
 
 /// 主循环把当前生效状态推给托盘（决定菜单里哪几项打勾）。
@@ -307,6 +323,8 @@ pub(crate) fn snapshot_flags() -> TrayFlags {
         edge_fps_idx: 0,
         hotkey: "rightctrl",
         autostart: false,
+        asr_engine_idx: 0,
+        rewrite_mode_idx: 0,
     })
 }
 
@@ -863,6 +881,12 @@ fn queue_toggle(id: usize) {
         }
         _ if id >= ID_EDGE_FPS_BASE && id < ID_EDGE_FPS_BASE + 2 => {
             Some(TrayToggle::SetEdgeFps(id - ID_EDGE_FPS_BASE))
+        }
+        _ if id >= ID_ENGINE_BASE && id < ID_ENGINE_BASE + ASR_ENGINE_CONF.len() => {
+            Some(TrayToggle::SetAsrEngine(id - ID_ENGINE_BASE))
+        }
+        _ if id >= ID_REWRITE_BASE && id < ID_REWRITE_BASE + REWRITE_MODE_CONF.len() => {
+            Some(TrayToggle::SetRewriteMode(id - ID_REWRITE_BASE))
         }
         _ => None,
     };

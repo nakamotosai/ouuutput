@@ -28,6 +28,9 @@ _CN_MAP = {
 }
 _SMALL = {'十': 10, '百': 100, '千': 1000}
 _BIG = {'万': 10 ** 4, '亿': 10 ** 8}
+# Adjacent nonzero single Han digits ("两三", "三四", "十二三", "两三千") express
+# approximate ranges, never positional multi-digit integers ("23", "34", "13", "3000").
+_APPROX_ADJ = re.compile(r'[一二两三四五六七八九]{2}')
 
 _N = '零〇一二三四五六七八九'            # 纯数位
 _NU = '零〇一二两三四五六七八九十百千万亿'   # 数位 + 单位
@@ -55,6 +58,8 @@ def cn2num(s):
         return None
     if not any(c in _SMALL or c in _BIG for c in s):
         return int(''.join(str(_CN_MAP[c]) for c in s))   # 二零二五 -> 2025
+    if _APPROX_ADJ.search(s):
+        return None
     for big, mul in (('亿', _BIG['亿']), ('万', _BIG['万'])):
         if big in s:
             i = s.index(big)
@@ -217,6 +222,8 @@ def _decimal(g):
 
 
 def _money(g):
+    if _APPROX_ADJ.search(g[0]) and not any(c in _SMALL or c in _BIG for c in g[0]):
+        return None
     v = _g(g[0])
     return None if v is None else '%s%s' % (v[0], g[1])
 
@@ -225,6 +232,9 @@ def _unit(g):
     raw = g[0]
     # 单字「一」「三」+ 量词保持汉字,正文才不别扭(一个/三个/一本书)
     if len(raw) < 2 and not any(c in _SMALL or c in _BIG for c in raw):
+        return None
+    # 概数「两三秒 / 三四个 / 一两分钟」不含进位单位且相邻两字均为非零个位数字，绝不能并成 23秒 / 34个 / 12分钟
+    if _APPROX_ADJ.search(raw) and not any(c in _SMALL or c in _BIG for c in raw):
         return None
     v = _g(raw)
     return None if v is None else '%s%s' % (v[0], g[1])
@@ -725,6 +735,19 @@ CASES = [
     ('ISO 一', 'ISO 一'),
     ('C 一 班', 'C 一 班'),
     ('MP 一', 'MP 一'),                              # 同上(空格 + 「一」一律不并;`MP 四` 照旧转)
+    # --- 概数范围保护(2026-12-31 实测「两三秒」→「23秒」) ---
+    ('都有感觉两三秒了', '都有感觉两三秒了'),
+    ('等了三四个小时', '等了三四个小时'),
+    ('五六个人过来', '五六个人过来'),
+    ('一两分钟就好', '一两分钟就好'),
+    ('试了两三次', '试了两三次'),
+    ('十二三秒左右', '十二三秒左右'),
+    ('两三千个文件', '两三千个文件'),
+    ('大概三四百米', '大概三四百米'),
+    ('八九十个人', '八九十个人'),
+    ('四五块钱', '四五块钱'),
+    ('二十三秒', '23秒'),
+    ('一九九九年', '1999年'),
 ]
 
 

@@ -283,6 +283,16 @@ impl Sidecar {
         self.send(serde_json::json!({ "cmd": "set", "key": key, "value": value }))
     }
 
+    /// 把用户手工修改过的句对送给 sidecar 自动沉淀到 auto-learned.json（免手工维护词表）。
+    pub fn send_learn(&mut self, before: &str, after: &str, source: &str) -> Result<()> {
+        self.send(serde_json::json!({
+            "cmd": "learn",
+            "before": before,
+            "after": after,
+            "source": source,
+        }))
+    }
+
     /// 等一条 Rendered（超时返回 None）。期间其它消息直接丢掉。
     pub fn wait_rendered(&mut self, timeout: Duration) -> Option<Msg> {
         let deadline = Instant::now() + timeout;

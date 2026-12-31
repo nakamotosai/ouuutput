@@ -17,6 +17,8 @@
 /.ctx_hotwords.txt
 /personal-words.txt
 /personal-words.txt.tmp
+/auto-learned.json
+/auto-learned.json.tmp
 /@AutomationLog.txt
 /latency.txt
 

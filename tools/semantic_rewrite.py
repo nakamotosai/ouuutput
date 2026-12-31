@@ -34,6 +34,7 @@ import urllib.parse
 import pinyin_fuzzy
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+BELOW_NORMAL = 0x0000_4000
 _CLAUSE_SPLIT_RE = re.compile(r"([^，。？！；：,?!;]+[，。？！；：,?!;]+)")
 _CJK_OR_ALNUM_RE = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]")
 
@@ -166,7 +167,7 @@ class SemanticRewriter:
         mode: str = "off",
         local_model: str = "",
         local_server: str = "",
-        local_threads: int = 8,
+        local_threads: int = 4,
         cloud_url: str = "",
         cloud_model: str = "",
         cloud_key_env: str = "OUUUTPUT_REWRITE_API_KEY",
@@ -174,15 +175,17 @@ class SemanticRewriter:
         cloud_api_key: str = "",
         note_fn=None,
         on_update=None,
+        on_learned=None,
     ):
         self._note = note_fn or (lambda msg: print(msg, file=sys.stderr, flush=True))
         self._on_update = on_update
+        self._on_learned = on_learned
         self._lock = threading.Lock()
         self._done_cv = threading.Condition(self._lock)
 
         self._local_model = local_model
         self._local_server = local_server
-        self._local_threads = max(2, min(12, int(local_threads or 8)))
+        self._local_threads = max(2, min(8, int(local_threads or 4)))
         self._cloud_url = cloud_url.strip()
         self._cloud_model = cloud_model.strip()
         self._cloud_key_env = (cloud_key_env or "OUUUTPUT_REWRITE_API_KEY").strip()
@@ -197,6 +200,7 @@ class SemanticRewriter:
         self._personal_targets: tuple[str, ...] = ()
         self._targets_sig = ""
         self._protected_terms: tuple[str, ...] = ()
+        self._recent_context: collections.deque[str] = collections.deque(maxlen=3)
         self._cache: collections.OrderedDict[tuple[str, str, str], str] = collections.OrderedDict()
         self._inflight: set[tuple[str, str, str]] = set()
         self._latest_raw = ""
@@ -274,6 +278,16 @@ class SemanticRewriter:
             if api_key:
                 self._cloud_api_key_cfg = api_key.strip()
             self._backoff_until = 0.0
+
+    def record_context(self, text: str):
+        t = (text or "").strip()
+        if t and len(t) >= 2:
+            with self._lock:
+                self._recent_context.append(t[-120:])
+
+    def _context_text_locked(self) -> str:
+        joined = " ".join(self._recent_context).strip()
+        return joined[-180:] if len(joined) > 180 else joined
 
     def reset_turn(self, personal_targets: tuple[str, ...] = (), protected_terms: tuple[str, ...] = ()) -> int:
         sig = "|".join(personal_targets[:40])
@@ -362,7 +376,7 @@ class SemanticRewriter:
                 k = self._cache_key(mode, cl, sig)
                 if k not in self._cache and k not in self._inflight:
                     self._inflight.add(k)
-                    self._jobs.put(("rewrite", (turn_id, mode, cl, sig, targets, protected)))
+                    self._jobs.put(("rewrite", (turn_id, mode, cl, sig, targets, protected, False)))
 
             # Live pause polish: if the user pauses mid-utterance for >=350ms,
             # rewrite the active tail in the background before they release the key.
@@ -377,10 +391,17 @@ class SemanticRewriter:
                     self._inflight.add(k)
                     self._last_clause_submit_text = tail
                     self._last_pause_submit_at = now
-                    self._jobs.put(("rewrite", (turn_id, mode, tail, sig, targets, protected)))
+                    self._jobs.put(("rewrite", (turn_id, mode, tail, sig, targets, protected, False)))
 
     def finish_rewrite(self, text: str, timeout_ms: int | None = None) -> tuple[str, float, bool]:
-        """Submit any uncached clauses in the final text and wait up to timeout_ms."""
+        """Never stall key release for a brand-new LLM call.
+
+        - Applies all already-cached clauses immediately (0ms).
+        - If a clause rewrite is already in-flight from mid-utterance, waits up to
+          a short grace window (default: 180ms local / 300ms cloud).
+        - Uncached trailing clauses are dispatched asynchronously in `learn_only` mode
+          so future utterances benefit via auto-learned.json without slowing delivery.
+        """
         if not text:
             return text, 0.0, False
         t0 = time.perf_counter()
@@ -400,30 +421,31 @@ class SemanticRewriter:
             segments = list(clauses)
             if tail:
                 segments.append(tail)
-            # Filter tiny fragments; single short phrase still qualifies if >=4 lexical chars.
-            pending_keys: list[tuple[str, str, str]] = []
+            inflight_keys: list[tuple[str, str, str]] = []
             for seg in segments:
                 if _lex_len(seg) < (2 if len(segments) > 1 else 4):
                     continue
                 k = self._cache_key(mode, seg, sig)
                 if k in self._cache:
                     continue
-                pending_keys.append(k)
-                if k not in self._inflight:
+                if k in self._inflight:
+                    inflight_keys.append(k)
+                elif self._on_learned is not None:
                     self._inflight.add(k)
-                    self._jobs.put(("rewrite", (turn_id, mode, seg, sig, targets, protected)))
+                    self._jobs.put(("rewrite", (turn_id, mode, seg, sig, targets, protected, True)))
 
-            if pending_keys:
+            if inflight_keys:
                 if timeout_ms is None:
-                    timeout_ms = 1800 if mode == "cloud" else 1300
-                deadline = time.monotonic() + (timeout_ms / 1000.0)
-                while True:
-                    if all(k in self._cache or k not in self._inflight for k in pending_keys):
-                        break
-                    rem = deadline - time.monotonic()
-                    if rem <= 0:
-                        break
-                    self._done_cv.wait(timeout=rem)
+                    timeout_ms = 300 if mode == "cloud" else 180
+                if timeout_ms > 0:
+                    deadline = time.monotonic() + (timeout_ms / 1000.0)
+                    while True:
+                        if all(k in self._cache or k not in self._inflight for k in inflight_keys):
+                            break
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            break
+                        self._done_cv.wait(timeout=rem)
 
             out_parts = []
             changed = False
@@ -454,15 +476,14 @@ class SemanticRewriter:
             if kind != "rewrite":
                 continue
 
-            turn_id, mode, seg, sig, targets, protected = payload
+            turn_id, mode, seg, sig, targets, protected, learn_only = payload
             k = self._cache_key(mode, seg, sig)
 
             with self._lock:
-                # Skip obsolete jobs if user switched mode or started a newer utterance
-                # while this job was waiting behind an older one (unless it's still finishing).
                 cur_mode = self._mode
                 cur_turn = self._turn_id
-                is_stale = (mode != cur_mode) or (turn_id != cur_turn)
+                ctx_text = self._context_text_locked()
+                is_stale = (mode != cur_mode) or (not learn_only and turn_id != cur_turn)
                 if is_stale:
                     self._inflight.discard(k)
                     self._done_cv.notify_all()
@@ -483,7 +504,7 @@ class SemanticRewriter:
                         )
                         ok = True
                 elif mode == "cloud":
-                    raw_out = self._call_cloud(seg, targets)
+                    raw_out = self._call_cloud(seg, targets, ctx_text)
                     if raw_out is not None:
                         spans = self._protected_spans(seg, protected)
                         rewritten = pinyin_fuzzy.filter_rewrite(
@@ -507,6 +528,7 @@ class SemanticRewriter:
                 self._done_cv.notify_all()
                 if (
                     ok
+                    and not learn_only
                     and rewritten != seg
                     and mode == self._mode
                     and turn_id == self._turn_id
@@ -523,6 +545,12 @@ class SemanticRewriter:
                         tv = self._cache.get(self._cache_key(mode, tail, self._targets_sig))
                         parts.append(tv if tv is not None else tail)
                     notify_text = "".join(parts)
+
+            if ok and rewritten != seg and self._on_learned is not None:
+                try:
+                    self._on_learned(seg, rewritten, mode, protected)
+                except Exception:
+                    pass
 
             if notify_text and self._on_update is not None:
                 try:
@@ -555,7 +583,7 @@ class SemanticRewriter:
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     stdin=subprocess.DEVNULL,
-                    creationflags=NO_WINDOW,
+                    creationflags=NO_WINDOW | BELOW_NORMAL,
                 )
             except Exception as exc:
                 self._warn("local:spawn", f"[rewrite] 启动本地纠错服务失败: {exc}")
@@ -671,7 +699,7 @@ class SemanticRewriter:
                 self._warn("cloud:keycmd", f"[rewrite] 读取云端密钥命令失败: {exc}")
         return ""
 
-    def _call_cloud(self, clause: str, targets: tuple[str, ...]) -> str | None:
+    def _call_cloud(self, clause: str, targets: tuple[str, ...], ctx_text: str = "") -> str | None:
         if not self._cloud_url or not self._cloud_model:
             self._warn("cloud:nocfg", "[rewrite] 未配置 rewrite_cloud_url / rewrite_cloud_model，云端纠错暂未启用")
             return None
@@ -683,6 +711,8 @@ class SemanticRewriter:
             self._cloud_client = _KeepAliveClient(self._cloud_url, timeout=2.5)
 
         sys_prompt = CLOUD_SYSTEM_PROMPT
+        if ctx_text:
+            sys_prompt += "\n前文语境（仅用于推断同音词，不要输出前文）：" + ctx_text
         hint_terms = [t.strip() for t in targets[:30] if t and t.strip()]
         if hint_terms:
             sys_prompt += "\n用户常用词表（命中同音时优先采用）：" + "、".join(hint_terms)

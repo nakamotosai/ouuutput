@@ -403,9 +403,10 @@ def filter_rewrite(
         if tag == "delete" and len(s_seg) == 1 and s_seg in _FILLERS:
             merged.append("")
             continue
-        if tag == "delete" and s_seg and i1 > 0 and src[i1 - len(s_seg):i1] == s_seg and len(s_seg) <= 2:
-            merged.append("")
-            continue
+        if tag == "delete" and s_seg and len(s_seg) <= 2:
+            if (i1 > 0 and src[i1 - len(s_seg):i1] == s_seg) or src[i2:i2 + len(s_seg)] == s_seg:
+                merged.append("")
+                continue
         if tag == "insert" and len(d_seg) == 1 and d_seg in "的地得在再":
             merged.append(d_seg)
             continue

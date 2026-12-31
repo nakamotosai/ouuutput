@@ -32,6 +32,7 @@ sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import auto_learn
 import itn as itn_mod
 import pinyin_fuzzy
 import polish as polish_mod
@@ -87,18 +88,31 @@ def _emit_locked(obj):
     sys.stdout.flush()
 
 
-def _make_rewriter(a, on_update):
+def _make_learner(a):
+    path = (getattr(a, "auto_learned_path", "") or "").strip()
+    if not path:
+        pw = (getattr(a, "personal_words", "") or "").strip()
+        if pw:
+            path = os.path.join(os.path.dirname(os.path.abspath(pw)), auto_learn.FILE_NAME)
+        else:
+            root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            path = os.path.join(root, auto_learn.FILE_NAME)
+    return auto_learn.AutoLearner(path, note_fn=note)
+
+
+def _make_rewriter(a, on_update, on_learned=None):
     return semantic_rewrite.SemanticRewriter(
         mode=getattr(a, "rewrite_mode", "off"),
         local_model=getattr(a, "rewrite_local_model", "") or "",
         local_server=getattr(a, "rewrite_local_server", "") or "",
-        local_threads=getattr(a, "rewrite_local_threads", 8) or 8,
+        local_threads=getattr(a, "rewrite_local_threads", 4) or 4,
         cloud_url=getattr(a, "rewrite_cloud_url", "") or "",
         cloud_model=getattr(a, "rewrite_cloud_model", "") or "",
         cloud_key_env=getattr(a, "rewrite_cloud_key_env", "OUUUTPUT_REWRITE_API_KEY") or "OUUUTPUT_REWRITE_API_KEY",
         cloud_key_cmd=getattr(a, "rewrite_cloud_key_cmd", "") or "",
         note_fn=note,
         on_update=on_update,
+        on_learned=on_learned,
     )
 
 
@@ -840,7 +854,23 @@ def _run_tinyasr(a):
         "ctx_bias": not a.no_ctx_bias,
         "fix_case": not a.no_fix_case,
         "silence_sec": float(a.rule2),
+        "auto_learn": not getattr(a, "no_auto_learn", False),
     }
+
+    learner = _make_learner(a)
+
+    def _on_learned(src, dst, source, protected):
+        if not live.get("auto_learn"):
+            return
+        prefs = personal_preferences(a.personal_words)
+        manual_srcs = [s for s, _ in prefs[1]]
+        learner.learn_from_pair(src, dst, source=source, protected_terms=protected, manual_sources=manual_srcs)
+
+    def _load_prefs():
+        prefs = personal_preferences(a.personal_words)
+        if live.get("auto_learn"):
+            prefs = learner.merge_into_preferences(prefs)
+        return prefs
 
     current_corrections = None
     current_fuzzy = None
@@ -869,12 +899,12 @@ def _run_tinyasr(a):
                 "ms": 0.0, "rewrite": True, "errors": _err["count"],
             })
 
-    rewriter = _make_rewriter(a, on_rewrite_update)
+    rewriter = _make_rewriter(a, on_rewrite_update, on_learned=_on_learned)
 
     def ensure_session():
         nonlocal has_session, current_corrections, current_fuzzy
         if not has_session:
-            preferences = personal_preferences(a.personal_words)
+            preferences = _load_prefs()
             current_corrections = compile_corrections(preferences)
             current_fuzzy = pinyin_fuzzy.compile_fuzzy_hotwords(preferences[3])
             rw_id = rewriter.reset_turn(preferences[3], preferences[2])
@@ -1006,7 +1036,8 @@ def _run_tinyasr(a):
                         if threshold > 0 and silence_sec >= threshold:
                             apply_events(eng.finish())
                             raw_txt, base_out, _ = render_cur(final=True)
-                            out, rw_ms, _ = rewriter.finish_rewrite(base_out, timeout_ms=800)
+                            out, rw_ms, _ = rewriter.finish_rewrite(base_out)
+                            rewriter.record_context(out)
                             with _emit_lock:
                                 turn_guard["done"] = True
                                 _emit_locked({
@@ -1026,6 +1057,7 @@ def _run_tinyasr(a):
                         apply_events(eng.finish())
                     raw_txt, base_out, _ = render_cur(final=True)
                     out, rw_ms, _ = rewriter.finish_rewrite(base_out)
+                    rewriter.record_context(out)
                     with _emit_lock:
                         turn_guard["done"] = True
                         _emit_locked({
@@ -1035,9 +1067,21 @@ def _run_tinyasr(a):
                             "rewrite_mode": rewriter.mode, "rewrite_ms": round(rw_ms, 1),
                         })
                     reset_state()
+                elif cmd == "learn":
+                    learned = []
+                    if live.get("auto_learn"):
+                        prefs = personal_preferences(a.personal_words)
+                        learned = learner.learn_from_pair(
+                            str(msg.get("before") or ""),
+                            str(msg.get("after") or ""),
+                            source=str(msg.get("source") or "user_edit"),
+                            protected_terms=prefs[2],
+                            manual_sources=[s for s, _ in prefs[1]],
+                        )
+                    emit({"type": "learn_ack", "learned": len(learned)})
                 elif cmd == "render":
                     t0 = time.perf_counter()
-                    prefs = personal_preferences(a.personal_words)
+                    prefs = _load_prefs()
                     out = render_text(
                         msg.get("text") or "", None, use_itn,
                         live["punct_mode"], live["merge_terms"], live["fix_case"],
@@ -1061,6 +1105,8 @@ def _run_tinyasr(a):
                         live["fix_case"] = bool(v) if v is not None else True
                     elif k == "ctx_bias":
                         live["ctx_bias"] = bool(v) if v is not None else True
+                    elif k == "auto_learn":
+                        live["auto_learn"] = bool(v) if v is not None else True
                     elif k == "rewrite_mode":
                         rewriter.set_mode(str(v) if v is not None else "off")
                     emit({"type": "set_ack", "key": k, "ok": True})
@@ -1127,11 +1173,13 @@ def main():
                     help="流式语义纠错模式: off(默认) / local(本地CPU小模型) / cloud(云端快模型)")
     ap.add_argument("--rewrite-local-model", default="", help="本地纠错 GGUF 模型路径")
     ap.add_argument("--rewrite-local-server", default="", help="llama-server.exe 路径")
-    ap.add_argument("--rewrite-local-threads", type=int, default=8, help="本地纠错 CPU 线程数")
+    ap.add_argument("--rewrite-local-threads", type=int, default=4, help="本地纠错 CPU 线程数")
     ap.add_argument("--rewrite-cloud-url", default="", help="云端纠错 API 地址（/v1/messages 或 /v1/chat/completions）")
     ap.add_argument("--rewrite-cloud-model", default="", help="云端纠错模型名")
     ap.add_argument("--rewrite-cloud-key-env", default="OUUUTPUT_REWRITE_API_KEY", help="云端 API 密钥环境变量名")
     ap.add_argument("--rewrite-cloud-key-cmd", default="", help="读取云端密钥的本地命令（可选）")
+    ap.add_argument("--no-auto-learn", action="store_true", help="关闭自动学习词库（auto-learned.json）")
+    ap.add_argument("--auto-learned-path", default="", help="自动学习词库 JSON 路径")
     a = ap.parse_args()
     if a.engine == "tinyasr":
         _run_tinyasr(a)
@@ -1326,7 +1374,23 @@ def main():
     live = {"punct_mode": a.punct_mode, "merge_terms": not a.no_merge_terms,
             "ctx_bias": not a.no_ctx_bias, "fix_case": not a.no_fix_case,
             # 静音多少秒算一句说完（托盘可改，立刻生效）。0 = 不断句，只认松手。
-            "silence_sec": float(a.rule2)}
+            "silence_sec": float(a.rule2),
+            "auto_learn": not getattr(a, "no_auto_learn", False)}
+
+    learner = _make_learner(a)
+
+    def _on_learned(src, dst, source, protected):
+        if not live.get("auto_learn"):
+            return
+        prefs = personal_preferences(a.personal_words)
+        learner.learn_from_pair(src, dst, source=source, protected_terms=protected,
+                                manual_sources=[s for s, _ in prefs[1]])
+
+    def _load_prefs():
+        prefs = personal_preferences(a.personal_words)
+        if live.get("auto_learn"):
+            prefs = learner.merge_into_preferences(prefs)
+        return prefs
 
     # 标点:每一拍都整句重算(和 2026-10-30 之前的行为一致)。
     #
@@ -1370,7 +1434,7 @@ def main():
                 "ms": 0.0, "rewrite": True, "errors": _err["count"],
             })
 
-    rewriter = _make_rewriter(a, on_rewrite_update)
+    rewriter = _make_rewriter(a, on_rewrite_update, on_learned=_on_learned)
 
     emit({
         "type": "ready",
@@ -1411,7 +1475,7 @@ def main():
     def new_stream():
         """Read the current terms before the first frame, never at app exit."""
         nonlocal current_hints, current_corrections, current_fuzzy
-        preferences = personal_preferences(a.personal_words)
+        preferences = _load_prefs()
         current_corrections = compile_corrections(preferences)
         current_fuzzy = pinyin_fuzzy.compile_fuzzy_hotwords(preferences[3])
         rw_id = rewriter.reset_turn(preferences[3], preferences[2])
@@ -1572,7 +1636,8 @@ def main():
                         threshold = float(live.get("silence_sec") or 0.0)
                         if threshold > 0 and silence_sec >= threshold:
                             pump(force=True, drain_all=True)
-                            rw_out, rw_ms, _ = rewriter.finish_rewrite(last_out, timeout_ms=800)
+                            rw_out, rw_ms, _ = rewriter.finish_rewrite(last_out)
+                            rewriter.record_context(rw_out)
                             with _emit_lock:
                                 turn_guard["done"] = True
                                 _emit_locked({"type": "final", "text": rw_out, "raw": last_raw,
@@ -1608,6 +1673,7 @@ def main():
                             else:
                                 note("[sidecar] 二遍结果渲染为空,本句沿用流式结果")
                     rw_out, rw_ms, _ = rewriter.finish_rewrite(last_out)
+                    rewriter.record_context(rw_out)
                     with _emit_lock:
                         turn_guard["done"] = True
                         _emit_locked({"type": "final", "text": rw_out, "raw": last_raw,
@@ -1615,9 +1681,21 @@ def main():
                                       "twopass": tp_used, "twopass_ms": round(tp_ms, 1),
                                       "rewrite_mode": rewriter.mode, "rewrite_ms": round(rw_ms, 1)})
                     reset_stream()
+                elif cmd == "learn":
+                    learned = []
+                    if live.get("auto_learn"):
+                        prefs = personal_preferences(a.personal_words)
+                        learned = learner.learn_from_pair(
+                            str(msg.get("before") or ""),
+                            str(msg.get("after") or ""),
+                            source=str(msg.get("source") or "user_edit"),
+                            protected_terms=prefs[2],
+                            manual_sources=[s for s, _ in prefs[1]],
+                        )
+                    emit({"type": "learn_ack", "learned": len(learned)})
                 elif cmd == "render":
                     t0 = time.perf_counter()
-                    prefs = personal_preferences(a.personal_words)
+                    prefs = _load_prefs()
                     out = render_text(msg.get("text") or "", punct, use_itn,
                                       live["punct_mode"], live["merge_terms"], live["fix_case"],
                                       final=True, corrections=compile_corrections(prefs),
@@ -1639,6 +1717,8 @@ def main():
                         live["fix_case"] = bool(v) if v is not None else True
                     elif k == "ctx_bias":
                         live["ctx_bias"] = bool(v) if v is not None else True
+                    elif k == "auto_learn":
+                        live["auto_learn"] = bool(v) if v is not None else True
                     elif k == "rewrite_mode":
                         rewriter.set_mode(str(v) if v is not None else "off")
                     emit({"type": "set_ack", "key": k, "ok": True})

@@ -21,6 +21,8 @@ REPO = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
 
 import asr_sidecar as asr
+import auto_learn as al
+import itn
 import pinyin_fuzzy as pf
 import semantic_rewrite as sr
 
@@ -190,6 +192,81 @@ class StreamingRewriteAsyncTests(unittest.TestCase):
         finally:
             rw.close()
             srv.close()
+
+    def test_finish_rewrite_is_nonblocking_and_learns_in_background(self):
+        learned = []
+        ev = threading.Event()
+        seen_ctx = []
+
+        def slow_handle(_path, body):
+            seen_ctx.append(body["messages"][0]["content"])
+            text = body["messages"][-1]["content"]
+            time.sleep(0.35)
+            return 200, {"choices": [{"message": {"content": text.replace("上品", "上屏")}}]}
+
+        srv = _MockLLMServer(slow_handle)
+        rw = sr.SemanticRewriter(
+            mode="cloud",
+            cloud_url=srv.openai_url,
+            cloud_model="slow-ctx",
+            cloud_api_key="test-token",
+            on_learned=lambda s, d, mode, prot: (learned.append((s, d, mode)), ev.set()),
+        )
+        try:
+            rw.record_context("我们在调试语音输入法上屏速度。")
+            rw.reset_turn()
+            # Uncached trailing clause must NOT stall release!
+            t0 = time.perf_counter()
+            out, _ms, changed = rw.finish_rewrite("但是上品很慢")
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertEqual(out, "但是上品很慢")
+            self.assertFalse(changed)
+            self.assertLess(dt_ms, 100.0, f"expected non-blocking release, took {dt_ms:.1f}ms")
+            # Background learn_only job still finishes with rolling context and triggers on_learned!
+            self.assertTrue(ev.wait(timeout=2.0), "expected background learn_only callback")
+            self.assertIn("语音输入法上屏速度", seen_ctx[0])
+            self.assertEqual(learned[0][0], "但是上品很慢")
+            self.assertEqual(learned[0][1], "但是上屏很慢")
+        finally:
+            rw.close()
+            srv.close()
+
+    def test_auto_learn_flywheel_and_itn_approx_ranges(self):
+        # Stutter dedup fix (SequenceMatcher leading-char delete)
+        self.assertEqual(
+            pf.filter_rewrite("能不能搞全全自动闭环？", "能不能搞全自动闭环？", allow_ascii_swap=True),
+            "能不能搞全自动闭环？",
+        )
+        # Approximate Chinese ranges must never turn into positional digits
+        for s in ("两三秒", "三四个", "五六个人", "一两分钟", "十二三秒", "两三千个", "八九十个"):
+            self.assertEqual(itn.normalize(s), s)
+        self.assertEqual(itn.normalize("二十三秒"), "23秒")
+
+        with tempfile.TemporaryDirectory() as td:
+            jpath = os.path.join(td, al.FILE_NAME)
+            learner = al.AutoLearner(jpath)
+            # Single-char grammar swap must NEVER be learned
+            self.assertEqual(learner.learn_from_pair("频繁的在打错字", "频繁地再打错字", source="cloud"), [])
+            # Protected term must NEVER be learned
+            self.assertEqual(
+                learner.learn_from_pair("但是上品很慢", "但是上屏很慢", source="user_edit", protected_terms=("上品",)),
+                [],
+            )
+            # Cloud 2-char fix requires 2 hits before auto-promotion
+            learner.learn_from_pair("但是上品很慢", "但是上屏很慢", source="cloud")
+            self.assertEqual(learner.active_rules(), ([], []))
+            learner.learn_from_pair("才会上品啊", "才会上屏啊", source="cloud")
+            repls, targets = learner.active_rules()
+            self.assertIn(("上品", "上屏"), repls)
+            self.assertIn("上屏", targets)
+            # User manual edit promotes immediately and survives reload
+            learner.learn_from_pair("详细的合言", "详细的核验", source="user_edit")
+            reloaded = al.AutoLearner(jpath)
+            r2, _ = reloaded.active_rules()
+            self.assertIn(("合言", "核验"), r2)
+            # Manual personal-words override always beats auto-learned
+            merged = reloaded.merge_into_preferences(([], [("上品", "商品")], [], ["商品"]))
+            self.assertEqual(dict(merged[1])["上品"], "商品")
 
     def test_pause_triggered_tail_polish_and_anthropic_format(self):
         def handle(_path, body):

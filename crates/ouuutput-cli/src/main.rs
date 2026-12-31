@@ -483,6 +483,7 @@ struct Cfg {
     rewrite_cloud_key_env: String,
     rewrite_cloud_key_cmd: String,
     rewrite_cloud_api_key: String,
+    auto_learn: bool,
 }
 
 impl Cfg {
@@ -583,6 +584,9 @@ impl Cfg {
         if !self.rewrite_cloud_key_cmd.is_empty() {
             v.push("--rewrite-cloud-key-cmd".to_string());
             v.push(self.rewrite_cloud_key_cmd.clone());
+        }
+        if !self.auto_learn {
+            v.push("--no-auto-learn".to_string());
         }
         v
     }
@@ -740,7 +744,7 @@ fn cfg(a: &Args) -> Result<Cfg> {
             .unwrap_or_else(|| "models/rewrite/chinese-text-correction-1.5b.Q4_K_M.gguf".to_string()),
     );
     let rewrite_local_server = find_rewrite_server(&root, a.s("rewrite_local_server", "--rewrite-local-server"));
-    let rewrite_local_threads = a.u("rewrite_local_threads", "--rewrite-local-threads", 8)? as u32;
+    let rewrite_local_threads = a.u("rewrite_local_threads", "--rewrite-local-threads", 4)? as u32;
     let rewrite_cloud_url = a.s("rewrite_cloud_url", "--rewrite-cloud-url").unwrap_or_default().trim().to_string();
     let rewrite_cloud_model = a.s("rewrite_cloud_model", "--rewrite-cloud-model").unwrap_or_default().trim().to_string();
     let rewrite_cloud_key_env = a
@@ -814,6 +818,7 @@ fn cfg(a: &Args) -> Result<Cfg> {
         rewrite_cloud_key_env,
         rewrite_cloud_key_cmd,
         rewrite_cloud_api_key,
+        auto_learn: a.b("auto_learn", "--auto-learn", "--no-auto-learn", true),
         ctx_bias,
         personal_words: None,
         // 上下文偏置的临时热词文件：默认放仓库根下 .ctx_hotwords.txt，由 run 主循环写。
@@ -2338,8 +2343,12 @@ fn tail_tick(
         }
     }
     let now = Instant::now();
-    let quiet_ok = t.quiet >= o.tail.quiet_ms as f64;
-    if now >= t.until_max || (now >= t.until_min && quiet_ok) {
+    let is_tiny = o.cfg.asr_engine == "tinyasr";
+    let eff_min_ms = if is_tiny { o.tail.min_ms.min(90) } else { o.tail.min_ms };
+    let eff_quiet_ms = if is_tiny { o.tail.quiet_ms.min(130) } else { o.tail.quiet_ms };
+    let eff_until_min = t.start + Duration::from_millis(eff_min_ms as u64);
+    let quiet_ok = t.quiet >= eff_quiet_ms as f64;
+    if now >= t.until_max || (now >= eff_until_min && quiet_ok) {
         finish_with_pad(side, o, t, text_idle_ms);
         return true;
     }
@@ -2430,6 +2439,8 @@ fn worker(
     let mut policy = String::new();
     let mut recovered: Option<(Instant, String, bool)> = None;
     let mut last_sent: Option<(Instant, isize, inject::KeyMode, usize, u64)> = None;
+    let mut pending_snap: Option<(isize, String, u64, Instant)> = None;
+    let mut pending_edit: Option<(isize, String, String, u64)> = None;
     // 收尾硬上限(用户第一诉求):**松手就是说完**,最多再等模型 `final_wait_ms`,
     // 到点就用"当前最好的一版"定稿,不许无限等。
     //
@@ -2634,6 +2645,19 @@ fn worker(
                 println!("[ouuutput] {status}");
             }
         }
+        if !o.dry && o.cfg.auto_learn && stage == Stage::Idle {
+            if pending_snap.as_ref().is_some_and(|(_, _, _, at)| Instant::now() >= *at) {
+                if let Some((ehwnd, del_txt, eepoch, _)) = pending_snap.take() {
+                    if hotkey::user_epoch() == eepoch {
+                        if let Some(before_txt) = caretctx::read_text_for(ehwnd) {
+                            if before_txt.contains(&del_txt) {
+                                pending_edit = Some((ehwnd, del_txt, before_txt, eepoch));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let idle_wait = !recording && tail.is_none() && stage == Stage::Idle;
         let ev = if idle_wait {
             match rx.recv_timeout(Duration::from_millis(20)) {
@@ -2700,6 +2724,22 @@ fn worker(
                 if start {
                     // Snapshot before closing A: A keeps the old target and context.
                     let pressed = if o.dry { 0 } else { inject::focused_window() };
+                    // 上一句如果投递进了原生 Edit/RichEdit 且期间用户动手改过字，
+                    // 非阻塞 diff 一次（30ms 超时、无 UIA、跳过密码框）自动喂给 auto-learned.json。
+                    if !o.dry && o.cfg.auto_learn {
+                        if let Some((ehwnd, delivered, before_txt, eepoch)) = pending_edit.take() {
+                            if hotkey::user_epoch() != eepoch {
+                                if let Some(after_txt) = caretctx::read_text_for(ehwnd) {
+                                    if let Some(edited) = caretctx::extract_edited_segment(&before_txt, &delivered, &after_txt) {
+                                        let _ = side.send_learn(&delivered, &edited, "user_edit");
+                                        if let Some(l) = &o.log {
+                                            l.line(&format!("L user_edit len={}->{}", delivered.chars().count(), edited.chars().count()));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if tail.is_some() {
                         for fr in drain_mic(&cap) {
                             send_frame(&mut side, &mut corpus, &fr, &mut side_fails);
@@ -3262,7 +3302,20 @@ fn worker(
             let uncertain = wr.mode() == inject::KeyMode::Tsf;
             let failed = handle_msg(m.clone(), &mut wr, &ui);
             if is_final_finish {
+                let delivered_snap = if !failed && !wr.stopped() && !o.dry && !practice_utterance {
+                    let s = wr.injected().trim().to_string();
+                    (!s.is_empty()).then_some(s)
+                } else {
+                    None
+                };
                 complete_delivery(&mut delivery,&wr,&ui,&o,guard_hwnd,failed,&mut recovered);
+                pending_snap = if o.cfg.auto_learn {
+                    delivered_snap.map(|del_txt| {
+                        (guard_hwnd, del_txt, hotkey::user_epoch(), Instant::now() + Duration::from_millis(120))
+                    })
+                } else {
+                    None
+                };
             }
             // 上下文偏置：定稿时记下这句的**原文**（不是渲染后的文本 ——
             // 渲染层做过标点/空格整形，拿来抽术语反而更脏）。要在 handle_msg 之前取。

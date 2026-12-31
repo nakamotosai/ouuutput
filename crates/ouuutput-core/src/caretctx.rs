@@ -92,6 +92,21 @@ mod win {
         (ok != 0).then_some(out)
     }
 
+    pub fn read_window_text(hwnd: isize) -> Option<String> {
+        let class = crate::inject::target_class(hwnd);
+        if hwnd == 0 || !supports_context(&class) {
+            return None;
+        }
+        // 不读取原生密码编辑框的内容。
+        if unsafe { GetWindowLongW(hwnd, -16) } & 0x20 != 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; MAX_READ_CHARS + 1];
+        let got = unsafe { send_timeout(hwnd, WM_GETTEXT, buf.len(), buf.as_mut_ptr() as isize) }?;
+        let n = got.min(MAX_READ_CHARS);
+        Some(String::from_utf16_lossy(&buf[..n]))
+    }
+
     pub fn left_context(hwnd: isize) -> LeftContext {
         let class = crate::inject::target_class(hwnd);
         if hwnd == 0 || !supports_context(&class) {
@@ -134,6 +149,60 @@ pub fn left_context_for(_hwnd: isize) -> LeftContext {
     LeftContext::Unknown
 }
 
+/// 非阻塞读取原生 Edit / RichEdit 的文本（30ms 超时，绝不读密码框、绝不走 UIA COM）。
+/// 非原生控件（如 Electron/Chrome/WeChat）返回 None。
+#[cfg(windows)]
+pub fn read_text_for(hwnd: isize) -> Option<String> {
+    win::read_window_text(hwnd)
+}
+
+#[cfg(not(windows))]
+pub fn read_text_for(_hwnd: isize) -> Option<String> {
+    None
+}
+
+/// 从两次原生编辑框快照中提取用户对 `delivered` 做的局部修改。
+/// 使用共同前后缀定位改动区间，避免无关段落污染学习结果。
+pub fn extract_edited_segment(before: &str, delivered: &str, after: &str) -> Option<String> {
+    let del = delivered.trim();
+    if del.chars().count() < 2 || before == after || after.is_empty() {
+        return None;
+    }
+    let b_pos = before.find(del)?;
+    let prefix: String = before[..b_pos]
+        .chars()
+        .rev()
+        .take(12)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let suffix: String = before[b_pos + del.len()..].chars().take(12).collect();
+
+    let start = if prefix.is_empty() {
+        0
+    } else {
+        after.find(&prefix).map(|i| i + prefix.len())?
+    };
+    let tail = &after[start..];
+    let end_rel = if suffix.is_empty() {
+        tail.len()
+    } else {
+        tail.find(&suffix)?
+    };
+    let edited = tail[..end_rel].trim();
+    if edited.is_empty() || edited == del {
+        return None;
+    }
+    let d_len = del.chars().count();
+    let e_len = edited.chars().count();
+    // 排除用户整段删除或大段粘贴改写的情况
+    if e_len < d_len.saturating_sub(4).max(2) || e_len > d_len + 8 {
+        return None;
+    }
+    Some(edited.to_string())
+}
+
 pub fn left_context() -> LeftContext {
     left_context_for(crate::inject::focused_window())
 }
@@ -168,5 +237,21 @@ mod tests {
         // 保守方向：读不出来也要补，宁多勿缺
         assert!(LeftContext::HasText.wants_leading_space());
         assert!(LeftContext::Unknown.wants_leading_space());
+    }
+
+    #[test]
+    fn extracts_local_manual_edit_around_anchors() {
+        let before = "前面一点文字，这个上品很慢，后面还有内容。";
+        let after = "前面一点文字，这个上屏很慢，后面还有内容。";
+        assert_eq!(
+            extract_edited_segment(before, "这个上品很慢", after).as_deref(),
+            Some("这个上屏很慢")
+        );
+        // Unchanged text or huge rewrite must return None.
+        assert_eq!(extract_edited_segment(before, "这个上品很慢", before), None);
+        assert_eq!(
+            extract_edited_segment(before, "这个上品很慢", "前面一点文字，，后面还有内容。"),
+            None
+        );
     }
 }

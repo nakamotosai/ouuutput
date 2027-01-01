@@ -566,6 +566,25 @@ def main():
         f"text={r12.get('text')!r} bs={r12.get('backspaces')} learns={len(learn12)}",
     )
 
+    # 13) Tier 2 >8-char sentence with sentence-initial typo passes ratio check via edit distance
+    head_script = "w:250;p:自觉跳动;w:150;f:自觉跳动，你Claude都黑呀。:finish;w:400"
+    post_head = {
+        "自觉跳动，你Claude都黑呀。": {
+            "text": "字节跳动，你Claude 都黑呀。",
+            "cloud_spans": [[0, 2], [12, 13]],
+            "status": "ok",
+        }
+    }
+    r13 = run_case(ouuutput, wav, "t2-head", "custom", "", head_script, post_head, post_delay_ms=120, settle_s=5.0)
+    check(
+        "Tier 2 long sentence with sentence-initial typo patches instead of ratio-blocking",
+        r13["ok"]
+        and r13["text"] == "字节跳动，你Claude 都黑呀。"
+        and r13["backspaces"] == 16
+        and "tier=tier2 status=patched" in r13["log"],
+        f"text={r13.get('text')!r} bs={r13.get('backspaces')} has_log={'tier=tier2 status=patched' in r13.get('log', '')}",
+    )
+
     print("\n" + ("ALL PASS" if not fails else f"FAILED: {', '.join(fails)}"))
     return 1 if fails else 0
 

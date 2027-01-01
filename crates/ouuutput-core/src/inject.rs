@@ -765,10 +765,51 @@ pub fn has_unsafe_backspace_char(s: &str) -> bool {
     })
 }
 
+fn char_edit_distance(a: &[char], b: &[char]) -> usize {
+    let mut start = 0;
+    while start < a.len() && start < b.len() && a[start] == b[start] {
+        start += 1;
+    }
+    let mut a_end = a.len();
+    let mut b_end = b.len();
+    while a_end > start && b_end > start && a[a_end - 1] == b[b_end - 1] {
+        a_end -= 1;
+        b_end -= 1;
+    }
+    let s = &a[start..a_end];
+    let t = &b[start..b_end];
+    if s.is_empty() {
+        return t.len();
+    }
+    if t.is_empty() {
+        return s.len();
+    }
+    if s.len().saturating_mul(t.len()) > 16_384 {
+        return s.len().max(t.len());
+    }
+    let (short, long) = if s.len() <= t.len() { (s, t) } else { (t, s) };
+    let mut prev: Vec<usize> = (0..=short.len()).collect();
+    let mut curr: Vec<usize> = vec![0; short.len() + 1];
+    for &lc in long {
+        curr[0] = prev[0] + 1;
+        for (j, &sc) in short.iter().enumerate() {
+            let cost = usize::from(lc != sc);
+            curr[j + 1] = (curr[j] + 1)
+                .min(prev[j + 1] + 1)
+                .min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[short.len()]
+}
+
 /// 校验 Tier 2 退格预算与安全字符边界。
+/// `max_bs` 约束实际盲退格总字数；`max_ratio` 约束实际改动比例（字符级编辑距离 ÷ 原句字数），
+/// 避免句子超过 8 字时仅改句首一两字却因公共前缀归零而被误判为「改动 100%」。
 pub fn check_tier2_budget(
     base_injected: &str,
     deleted: &str,
+    inserted: &str,
     max_bs: usize,
     max_ratio: f64,
 ) -> std::result::Result<(), &'static str> {
@@ -780,8 +821,17 @@ pub fn check_tier2_budget(
         return Err("cancelled_budget");
     }
     let base_chars = base_injected.chars().count();
-    if base_chars > 8 && (del_chars as f64 / base_chars as f64) > max_ratio {
-        return Err("cancelled_budget");
+    if base_chars > 8 {
+        let ins_chars = inserted.chars().count();
+        // Exact Levenshtein lower bound rejects wild expansions in O(1) without allocating DP buffers.
+        if (del_chars.abs_diff(ins_chars) as f64 / base_chars as f64) > max_ratio {
+            return Err("cancelled_budget");
+        }
+        let del_vec: Vec<char> = deleted.chars().collect();
+        let ins_vec: Vec<char> = inserted.chars().collect();
+        if (char_edit_distance(&del_vec, &ins_vec) as f64 / base_chars as f64) > max_ratio {
+            return Err("cancelled_budget");
+        }
     }
     Ok(())
 }
@@ -1447,23 +1497,47 @@ mod tests {
 
     #[test]
     fn tier2_budget_and_unsafe_char_guards() {
-        assert!(check_tier2_budget("因为我们是流逝输出。", "流逝输出。", 18, 0.60).is_ok());
+        assert!(check_tier2_budget("因为我们是流逝输出。", "流逝输出。", "流式输出。", 18, 0.60).is_ok());
         // Short utterance (<= 8 chars) exempts ratio check, only subject to max_bs.
-        assert!(check_tier2_budget("流逝输出测试", "流逝输出测试", 18, 0.60).is_ok());
-        // Long utterance (> 8 chars) enforces ratio cap.
+        assert!(check_tier2_budget("流逝输出测试", "流逝输出测试", "完全改写文字", 18, 0.60).is_ok());
+        // Sentence-initial typo with a second small edit (>8 chars) must NOT be misclassified as 100% rewrite.
+        assert!(check_tier2_budget(
+            "自觉跳动，你Claude都黑呀。",
+            "自觉跳动，你Claude都黑呀。",
+            "字节跳动，你Claude 都黑呀。",
+            18,
+            0.60
+        )
+        .is_ok());
+        // Hard backspace cap still blocks sentence-initial edits longer than max_bs.
         assert_eq!(
-            check_tier2_budget("一二三四五六七八九十", "四五六七八九十", 18, 0.60),
+            check_tier2_budget(
+                "自觉跳动，你Claude刚才怎么一直没响应。",
+                "自觉跳动，你Claude刚才怎么一直没响应。",
+                "字节跳动，你Claude 刚才怎么一直没响应。",
+                18,
+                0.60
+            ),
             Err("cancelled_budget")
         );
-        // Exceeding max_bs fails.
+        // Long utterance (> 8 chars) still rejects high edit-distance rewrites and big deletions.
         assert_eq!(
-            check_tier2_budget("一二三四五六七八九十", "一二三四五", 4, 0.90),
+            check_tier2_budget("一二三四五六七八九十", "四五六七八九十", "", 18, 0.60),
+            Err("cancelled_budget")
+        );
+        assert_eq!(
+            check_tier2_budget("一二三四五六七八九十", "一二三四五六七八九十", "甲乙丙丁戊己庚辛壬癸", 18, 0.60),
+            Err("cancelled_budget")
+        );
+        // Exceeding max_bs fails even when edit distance is small.
+        assert_eq!(
+            check_tier2_budget("一二三四五六七八九十", "一二三四五", "乙二三四五", 4, 0.90),
             Err("cancelled_budget")
         );
         // Non-BMP emoji, ZWJ, variation selector, and newline are blocked.
-        assert_eq!(check_tier2_budget("测试😀", "😀", 18, 0.60), Err("cancelled_special_char"));
-        assert_eq!(check_tier2_budget("测试\u{200D}a", "\u{200D}a", 18, 0.60), Err("cancelled_special_char"));
-        assert_eq!(check_tier2_budget("测试\n行", "\n行", 18, 0.60), Err("cancelled_special_char"));
+        assert_eq!(check_tier2_budget("测试😀", "😀", "笑", 18, 0.60), Err("cancelled_special_char"));
+        assert_eq!(check_tier2_budget("测试\u{200D}a", "\u{200D}a", "b", 18, 0.60), Err("cancelled_special_char"));
+        assert_eq!(check_tier2_budget("测试\n行", "\n行", "行", 18, 0.60), Err("cancelled_special_char"));
     }
 
     #[test]

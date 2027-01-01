@@ -241,6 +241,7 @@ pub(super) fn revert_last_rewrite(
             if let Err(reason) = inject::check_tier2_budget(
                 &r.rewritten_injected,
                 deleted,
+                inserted,
                 o.cfg.post_rewrite_max_bs.saturating_add(8),
                 (o.cfg.post_rewrite_max_ratio + 0.15).min(1.0),
             ) {
@@ -387,7 +388,7 @@ pub(super) fn apply_post_rewrite(
 
     let mut fallback_hud = |tier: &str, status: &str| {
         *recovered = Some((Instant::now(), msg.text.clone(), true, Some(pending.post_id)));
-        let (line, shifted) = format_ai_suggestion(&msg.text, &msg.cloud_spans);
+        let (line, shifted) = format_ai_suggestion_for_status(&msg.text, &msg.cloud_spans, status);
         show_post_rewrite_hud(
             o,
             &line,
@@ -578,6 +579,7 @@ pub(super) fn apply_post_rewrite(
             if let Err(reason) = inject::check_tier2_budget(
                 &pending.base_injected,
                 deleted,
+                inserted,
                 o.cfg.post_rewrite_max_bs,
                 o.cfg.post_rewrite_max_ratio,
             ) {

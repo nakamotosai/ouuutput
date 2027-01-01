@@ -1672,11 +1672,26 @@ fn replay_sidecar_settings(side: &mut Sidecar, cfg: &Cfg, streaming: bool) {
     );
 }
 
-fn format_ai_suggestion(text: &str, spans: &[(usize, usize)]) -> (String, Vec<(usize, usize)>) {
-    let prefix = "AI 建议 · ";
+fn format_ai_suggestion_for_status(
+    text: &str,
+    spans: &[(usize, usize)],
+    status: &str,
+) -> (String, Vec<(usize, usize)>) {
+    let prefix = match status {
+        "cancelled_budget" => "AI 建议（超出改写上限）· ",
+        "cancelled_special_char" => "AI 建议（含特殊字符）· ",
+        "verify_failed" => "AI 建议（内容已变）· ",
+        "hud_only" => "AI 建议（仅提示）· ",
+        _ => "AI 建议 · ",
+    };
     let shift = prefix.chars().count();
     let shifted = spans.iter().map(|&(s, e)| (s + shift, e + shift)).collect();
     (format!("{prefix}{text}"), shifted)
+}
+
+#[cfg(test)]
+fn format_ai_suggestion(text: &str, spans: &[(usize, usize)]) -> (String, Vec<(usize, usize)>) {
+    format_ai_suggestion_for_status(text, spans, "")
 }
 
 fn show_post_rewrite_hud(

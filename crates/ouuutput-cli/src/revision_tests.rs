@@ -200,6 +200,13 @@ fn post_rewrite_config_parsing_and_streaming_override() {
     let chars: Vec<char> = line.chars().collect();
     let hi: String = chars[spans[0].0..spans[0].1].iter().collect();
     assert_eq!(hi, "流式输出");
+
+    let (budget_line, budget_spans) =
+        format_ai_suggestion_for_status("自觉跳动，你Claude都黑呀。", &[(0, 2)], "cancelled_budget");
+    assert_eq!(budget_line, "AI 建议（超出改写上限）· 自觉跳动，你Claude都黑呀。");
+    let bchars: Vec<char> = budget_line.chars().collect();
+    let bhi: String = bchars[budget_spans[0].0..budget_spans[0].1].iter().collect();
+    assert_eq!(bhi, "自觉");
 }
 
 fn headless_cfg_args() -> Vec<String> {

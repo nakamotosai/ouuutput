@@ -89,8 +89,8 @@ pub fn write_hotwords(path: &Path, terms: &[String]) -> std::io::Result<()> {
 #[derive(Default)]
 pub struct SendHistory {
     /// 最近若干句的**原文**（不是渲染后文本 —— 偏置要的是"用户用了哪些词"，
-    /// 渲染层做过标点/空格整形，反而会污染术语抽取）。
-    recent: Vec<String>,
+    /// 渲染层做过标点/空格整形，反而会污染术语抽取），按可选 `post_id` 绑定。
+    recent: Vec<(Option<u64>, String)>,
 }
 
 /// 保留最近几句。太少偏置不足，太多会把热词表冲稀（这次的词才是最有用的）。
@@ -103,14 +103,32 @@ impl SendHistory {
 
     /// 记一句已定稿的原文。
     pub fn push(&mut self, raw: &str) {
+        self.push_with_id(None, raw);
+    }
+
+    /// 记一句绑定 `post_id` 的已定稿原文，便于贴后云端改写成功时精确更新。
+    pub fn push_with_id(&mut self, post_id: Option<u64>, raw: &str) {
         let t = raw.trim();
         if t.is_empty() {
             return;
         }
-        self.recent.push(t.to_string());
+        self.recent.push((post_id, t.to_string()));
         while self.recent.len() > HISTORY_UTTERANCES {
             self.recent.remove(0);
         }
+    }
+
+    /// 若历史中存在绑定到 `post_id` 的条目，将最近匹配项替换为改写后文本。
+    pub fn replace_last(&mut self, post_id: u64, new_text: &str) -> bool {
+        let t = new_text.trim();
+        if t.is_empty() {
+            return false;
+        }
+        if let Some(entry) = self.recent.iter_mut().rev().find(|(id, _)| *id == Some(post_id)) {
+            entry.1 = t.to_string();
+            return true;
+        }
+        false
     }
 
     /// 连续喂了 `n` 句空结果 → 说明用户在别的窗口干活，历史已经过时，清掉。
@@ -129,7 +147,12 @@ impl SendHistory {
 
     /// 从历史里抽出偏置词（最近的句子权重高：放在前面，`extract_terms` 会去重且按长度排）。
     pub fn terms(&self) -> Vec<String> {
-        let joined = self.recent.join(" ");
+        let joined: String = self
+            .recent
+            .iter()
+            .map(|(_, s)| s.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
         extract_terms(&joined)
     }
 }
@@ -200,5 +223,16 @@ mod tests {
         let t = h.terms();
         assert!(t.iter().any(|x| x == "sherpa-onnx"), "got {t:?}");
         assert!(t.iter().any(|x| x == "0.2.1"), "got {t:?}");
+    }
+
+    #[test]
+    fn history_replace_last_updates_bound_post_id_only() {
+        let mut h = SendHistory::new();
+        h.push_with_id(Some(10), "我在测试旧词");
+        h.push_with_id(Some(11), "我在测试吉特哈布");
+        assert!(!h.replace_last(999, "我在测试 GitHub"));
+        assert!(h.replace_last(11, "我在测试 GitHub"));
+        let t = h.terms();
+        assert!(t.iter().any(|x| x == "GitHub"), "got {t:?}");
     }
 }

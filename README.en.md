@@ -1,11 +1,11 @@
 # ouuutput — low-latency, fully local voice input for Windows
 
 `ouuutput` turns speech into text at the caret of whatever window you are typing in.
-> [Windows x64 v0.4.13](https://github.com/nakamotosai/ouuutput/releases/tag/v0.4.13): standard technical numeric/letter tokens (3D, 1080p, 4K, MP4, 3.5GB) are recognized in both directions and standardized; explicitly entered correct terms remain literal outputs; registered compounds inherit existing separator-delimited component aliases, without repeatedly typing the same mistakes. Conflicting target casing or spacing requires an explicit edit. Multiple aliases and protected phrases remain editable. Live revisions render inside the always-on-top floating HUD alongside the ambient Halo/Orb/Ring animation, then deliver the final sentence in one shot without cross-process UIA gating. Ship the CLI and the Python sidecar together. See [delivery behavior and tests](docs/REVISION-SAFETY.md).
+> [Windows x64 v0.4.14](https://github.com/nakamotosai/ouuutput/releases/tag/v0.4.14): adds optional streaming semantic rewrite (`off` / `local` / `cloud`), TinyASR engine toggle, `auto_learn` correction loop, amber vs. coral-red HUD highlights for local vs. cloud rewrites, and tiered post-paste async cloud rewrite (`post_rewrite = auto` — instant local paste on key release followed by verified Edit/RichEdit replacement or bounded desktop patch, falling back silently to HUD suggestions only on terminals and guarded windows, with strict zero-network zero-trace protection in password and `post_rewrite_private` apps). See [delivery behavior and tests](docs/REVISION-SAFETY.md).
 
 Hold a hotkey, speak, release — words appear as you talk, with automatic punctuation
-and digit normalization. Speech recognition and punctuation run entirely on your CPU;
-**nothing is sent over the network at runtime**.
+and digit normalization. Speech recognition and punctuation run entirely on your CPU by default;
+**nothing is sent over the network unless you explicitly configure optional cloud rewrite (`rewrite_mode = cloud`)**.
 
 - Platform: Windows 10 / 11 **x64** only
 - License: **MIT**

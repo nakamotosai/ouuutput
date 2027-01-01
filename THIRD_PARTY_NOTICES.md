@@ -19,7 +19,6 @@
 | [`cpal`](https://crates.io/crates/cpal) | 0.15.3 | Apache-2.0 | WASAPI 采集 |
 | [`serde_json`](https://crates.io/crates/serde_json) | 1.0.154 | MIT OR Apache-2.0 | 与 sidecar 的 JSON over stdio |
 | [`windows`](https://crates.io/crates/windows) | 0.54.0 | MIT OR Apache-2.0 | Win32 / Direct2D / DirectWrite 绑定 |
-| [`unicode-segmentation`](https://crates.io/crates/unicode-segmentation) | 1.13.3 | MIT OR Apache-2.0 | 字素簇边界与安全改写 |
 
 除 dasp_sample 按 Apache-2.0 使用外，双许可依赖选择 MIT。其他 Rust 传递依赖详见便携包 `licenses/Rust-components.txt`。
 

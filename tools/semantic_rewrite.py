@@ -17,10 +17,10 @@ Design invariants:
 from __future__ import annotations
 
 import collections
+import difflib
 import http.client
 import json
 import os
-import queue
 import re
 import shlex
 import socket
@@ -69,6 +69,21 @@ def _lex_len(s: str) -> int:
     return len(_CJK_OR_ALNUM_RE.findall(s))
 
 
+def diff_rewritten_spans(base: str, rewritten: str) -> list[list[int]]:
+    """Return merged [start, end) char spans in `rewritten` that differ from `base`."""
+    if not base or not rewritten or base == rewritten:
+        return []
+    sm = difflib.SequenceMatcher(None, base, rewritten, autojunk=False)
+    spans: list[list[int]] = []
+    for tag, _i1, _i2, j1, j2 in sm.get_opcodes():
+        if tag in ("replace", "insert") and j2 > j1:
+            if spans and j1 <= spans[-1][1]:
+                spans[-1][1] = max(spans[-1][1], j2)
+            else:
+                spans.append([j1, j2])
+    return spans
+
+
 def _pick_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -96,8 +111,16 @@ def find_local_paths(model_path: str = "", server_path: str = "") -> tuple[str, 
     return mdl, srv
 
 
+class _HttpStatusError(RuntimeError):
+    """HTTP >= 400 error carrying only status code (never response body text)."""
+
+    def __init__(self, status: int):
+        self.status = int(status)
+        super().__init__(f"HTTP {self.status}")
+
+
 class _KeepAliveClient:
-    """Thread-owned persistent HTTP/HTTPS client with one transparent reconnect retry."""
+    """Thread-owned persistent HTTP/HTTPS client with bounded total deadline."""
 
     def __init__(self, url: str, timeout: float):
         self.url = url
@@ -115,6 +138,19 @@ class _KeepAliveClient:
             except Exception:
                 pass
             self.conn = None
+
+    @staticmethod
+    def _apply_deadline(conn: http.client.HTTPConnection, deadline: float) -> float:
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            raise TimeoutError("deadline exceeded")
+        conn.timeout = rem
+        if conn.sock is not None:
+            try:
+                conn.sock.settimeout(rem)
+            except Exception:
+                pass
+        return rem
 
     def _ensure_conn(self, timeout: float):
         if self.conn is not None:
@@ -139,28 +175,47 @@ class _KeepAliveClient:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req_headers = {"Content-Type": "application/json", "Connection": "keep-alive"}
         req_headers.update(headers)
-        t = self.timeout if timeout is None else timeout
+        t = float(self.timeout if timeout is None else timeout)
+        deadline = time.monotonic() + max(0.05, t)
         last_err: Exception | None = None
         for attempt in range(2):
             try:
-                conn = self._ensure_conn(t)
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    raise TimeoutError("deadline exceeded")
+                conn = self._ensure_conn(rem)
+                self._apply_deadline(conn, deadline)
                 conn.request("POST", self.path, body=body, headers=req_headers)
+                self._apply_deadline(conn, deadline)
                 resp = conn.getresponse()
+                self._apply_deadline(conn, deadline)
                 raw = resp.read()
                 if resp.status >= 400:
-                    raise RuntimeError(f"HTTP {resp.status}: {raw[:200].decode('utf-8', 'replace')}")
+                    raise _HttpStatusError(resp.status)
                 return json.loads(raw.decode("utf-8"))
             except Exception as exc:
                 last_err = exc
                 self.close()
-                if attempt == 0 and isinstance(exc, (http.client.HTTPException, OSError)):
+                if isinstance(exc, (TimeoutError, socket.timeout)):
+                    raise
+                is_disconnect = isinstance(
+                    exc,
+                    (
+                        http.client.RemoteDisconnected,
+                        http.client.BadStatusLine,
+                        ConnectionResetError,
+                        ConnectionAbortedError,
+                        BrokenPipeError,
+                    ),
+                )
+                if attempt == 0 and is_disconnect and (deadline - time.monotonic()) > 0.3:
                     continue
                 raise
         raise last_err or RuntimeError("request failed")
 
 
 class SemanticRewriter:
-    """Streaming clause-level rewriter with hot-switchable off/local/cloud backends."""
+    """Streaming clause-level and post-commit whole-utterance semantic rewriter."""
 
     def __init__(
         self,
@@ -176,12 +231,15 @@ class SemanticRewriter:
         note_fn=None,
         on_update=None,
         on_learned=None,
+        post_rewrite: str = "off",
+        on_post_rewrite=None,
     ):
         self._note = note_fn or (lambda msg: print(msg, file=sys.stderr, flush=True))
         self._on_update = on_update
         self._on_learned = on_learned
+        self._on_post_rewrite = on_post_rewrite
         self._lock = threading.Lock()
-        self._done_cv = threading.Condition(self._lock)
+        self._cv = threading.Condition(self._lock)
 
         self._local_model = local_model
         self._local_server = local_server
@@ -193,13 +251,19 @@ class SemanticRewriter:
         self._cloud_api_key_cfg = cloud_api_key.strip()
         self._cloud_key_cached = ""
         self._cloud_key_fetched_at = 0.0
+        self._cloud_gen = 0
 
         self._mode = self._norm_mode(mode)
+        self._post_rewrite = self._norm_post_rewrite(post_rewrite)
         self._turn_id = 0
+        self._turn_sensitive = False
+        self._post_seq = 0
+        self._active_post_id = 0
         self._finished = False
         self._personal_targets: tuple[str, ...] = ()
         self._targets_sig = ""
         self._protected_terms: tuple[str, ...] = ()
+        self._ctx_key = ""
         self._recent_context: collections.deque[str] = collections.deque(maxlen=3)
         self._cache: collections.OrderedDict[tuple[str, str, str], str] = collections.OrderedDict()
         self._inflight: set[tuple[str, str, str]] = set()
@@ -207,6 +271,7 @@ class SemanticRewriter:
         self._last_clause_submit_text = ""
         self._last_pause_submit_at = 0.0
         self._backoff_until = 0.0
+        self._consecutive_timeouts = 0
         self._last_warn_sig = ""
         self._last_warn_at = 0.0
 
@@ -217,7 +282,8 @@ class SemanticRewriter:
         self._local_boot_lock = threading.Lock()
         self._stopping = False
 
-        self._jobs: queue.Queue = queue.Queue()
+        self._jobs: collections.deque = collections.deque()
+        self._post_queue: collections.deque = collections.deque()
         self._worker = threading.Thread(target=self._run_worker, name="ouuutput-rewriter", daemon=True)
         self._worker.start()
 
@@ -228,6 +294,31 @@ class SemanticRewriter:
     def _norm_mode(mode: str) -> str:
         m = (mode or "off").strip().lower()
         return m if m in ("off", "local", "cloud") else "off"
+
+    @staticmethod
+    def _norm_post_rewrite(mode: str) -> str:
+        m = (mode or "off").strip().lower()
+        if m in ("off", "hud", "auto"):
+            return m
+        return "hud"
+
+    def _post_cloud_active_locked(self) -> bool:
+        return self._mode == "cloud" and self._post_rewrite != "off"
+
+    @property
+    def post_rewrite(self) -> str:
+        with self._lock:
+            return self._post_rewrite
+
+    @property
+    def is_post_cloud_active(self) -> bool:
+        with self._lock:
+            return self._post_cloud_active_locked()
+
+    @property
+    def is_sensitive_turn(self) -> bool:
+        with self._lock:
+            return self._turn_sensitive
 
     def _warn(self, sig: str, msg: str):
         now = time.monotonic()
@@ -251,8 +342,14 @@ class SemanticRewriter:
             prev = self._mode
             self._mode = new_mode
             self._backoff_until = 0.0
+            self._consecutive_timeouts = 0
             self._inflight.clear()
-            self._done_cv.notify_all()
+            self._jobs.clear()
+            self._post_queue.clear()
+            self._post_seq += 1
+            self._recent_context.clear()
+            self._ctx_key = ""
+            self._cv.notify_all()
         if new_mode == "local" and prev != "local":
             self._schedule_warmup()
         elif new_mode != "local" and prev == "local":
@@ -260,14 +357,29 @@ class SemanticRewriter:
             threading.Thread(target=self._stop_local_server, daemon=True).start()
         return new_mode
 
+    def set_post_rewrite(self, mode: str) -> str:
+        new_pr = self._norm_post_rewrite(mode)
+        with self._lock:
+            self._post_rewrite = new_pr
+            self._backoff_until = 0.0
+            self._consecutive_timeouts = 0
+            self._inflight.clear()
+            self._jobs.clear()
+            self._post_queue.clear()
+            self._post_seq += 1
+            self._recent_context.clear()
+            self._ctx_key = ""
+            self._cv.notify_all()
+        return new_pr
+
     def configure_cloud(self, url: str = "", model: str = "", key_env: str = "", key_cmd: str = "", api_key: str = ""):
         with self._lock:
+            changed_conn = False
             if url:
-                if url.strip() != self._cloud_url:
-                    if self._cloud_client:
-                        self._cloud_client.close()
-                        self._cloud_client = None
-                self._cloud_url = url.strip()
+                u = url.strip()
+                if u != self._cloud_url:
+                    changed_conn = True
+                self._cloud_url = u
             if model:
                 self._cloud_model = model.strip()
             if key_env:
@@ -277,22 +389,39 @@ class SemanticRewriter:
                 self._cloud_key_cached = ""
             if api_key:
                 self._cloud_api_key_cfg = api_key.strip()
+            if changed_conn:
+                self._cloud_gen += 1
             self._backoff_until = 0.0
+            self._consecutive_timeouts = 0
+            self._cv.notify_all()
 
-    def record_context(self, text: str):
+    def record_context(self, text: str, ctx_key: str | None = None):
         t = (text or "").strip()
         if t and len(t) >= 2:
             with self._lock:
+                if self._turn_sensitive:
+                    return
+                if ctx_key is not None and ctx_key != self._ctx_key:
+                    self._recent_context.clear()
+                    self._ctx_key = ctx_key
                 self._recent_context.append(t[-120:])
 
     def _context_text_locked(self) -> str:
         joined = " ".join(self._recent_context).strip()
         return joined[-180:] if len(joined) > 180 else joined
 
-    def reset_turn(self, personal_targets: tuple[str, ...] = (), protected_terms: tuple[str, ...] = ()) -> int:
+    def reset_turn(
+        self,
+        personal_targets: tuple[str, ...] = (),
+        protected_terms: tuple[str, ...] = (),
+        sensitive: bool = False,
+    ) -> int:
         sig = "|".join(personal_targets[:40])
         with self._lock:
             self._turn_id += 1
+            self._turn_sensitive = bool(sensitive)
+            self._post_seq += 1
+            self._post_queue.clear()
             self._finished = False
             self._personal_targets = tuple(personal_targets)
             self._protected_terms = tuple(protected_terms)
@@ -300,11 +429,60 @@ class SemanticRewriter:
             self._latest_raw = ""
             self._last_clause_submit_text = ""
             self._last_pause_submit_at = 0.0
-            self._done_cv.notify_all()
+            self._cv.notify_all()
             return self._turn_id
 
+    def cancel_post_rewrite(self, post_id: int = 0):
+        pid = int(post_id or 0)
+        with self._lock:
+            if pid == 0 or pid == self._active_post_id:
+                self._post_seq += 1
+                self._post_queue.clear()
+                self._cv.notify_all()
+
+    def enqueue_post_rewrite(
+        self,
+        post_id: int,
+        text: str,
+        ctx_key: str = "",
+        personal_targets: tuple[str, ...] = (),
+        protected_terms: tuple[str, ...] = (),
+        normalize_fn=None,
+        exact_hit: bool = False,
+    ) -> int:
+        base = text or ""
+        ck = (ctx_key or "").strip()
+        with self._lock:
+            if self._turn_sensitive or not self._post_cloud_active_locked():
+                return 0
+            self._post_seq += 1
+            seq = self._post_seq
+            self._active_post_id = int(post_id)
+            self._post_queue.clear()
+            if ck != self._ctx_key:
+                self._recent_context.clear()
+                self._ctx_key = ck
+            ctx_text = self._context_text_locked()
+            t_ctx = base.strip()
+            if not exact_hit and t_ctx and 4 <= _lex_len(base) <= 160:
+                self._recent_context.append(t_ctx[-120:])
+            self._post_queue.append((
+                seq,
+                int(post_id),
+                base,
+                ctx_text,
+                tuple(personal_targets),
+                tuple(protected_terms),
+                normalize_fn,
+                bool(exact_hit),
+            ))
+            self._cv.notify_all()
+            return seq
+
     def _schedule_warmup(self):
-        self._jobs.put(("warmup", None))
+        with self._lock:
+            self._jobs.append(("warmup", None))
+            self._cv.notify_all()
 
     def _cache_key(self, mode: str, text: str, sig: str) -> tuple[str, str, str]:
         return (mode, sig, text)
@@ -340,7 +518,7 @@ class SemanticRewriter:
             return text
         with self._lock:
             mode = self._mode
-            if mode == "off":
+            if mode == "off" or self._turn_sensitive or self._post_cloud_active_locked():
                 return text
             sig = self._targets_sig
             self._latest_raw = text
@@ -361,7 +539,13 @@ class SemanticRewriter:
         now = time.monotonic()
         with self._lock:
             mode = self._mode
-            if mode == "off" or self._finished or now < self._backoff_until:
+            if (
+                mode == "off"
+                or self._turn_sensitive
+                or self._post_cloud_active_locked()
+                or self._finished
+                or now < self._backoff_until
+            ):
                 return
             turn_id = self._turn_id
             sig = self._targets_sig
@@ -369,6 +553,7 @@ class SemanticRewriter:
             protected = self._protected_terms
             self._latest_raw = text
             clauses, tail = split_clauses(text)
+            enqueued = False
 
             for cl in clauses:
                 if _lex_len(cl) < 2:
@@ -376,7 +561,8 @@ class SemanticRewriter:
                 k = self._cache_key(mode, cl, sig)
                 if k not in self._cache and k not in self._inflight:
                     self._inflight.add(k)
-                    self._jobs.put(("rewrite", (turn_id, mode, cl, sig, targets, protected, False)))
+                    self._jobs.append(("rewrite", (turn_id, mode, cl, sig, targets, protected, False)))
+                    enqueued = True
 
             # Live pause polish: if the user pauses mid-utterance for >=350ms,
             # rewrite the active tail in the background before they release the key.
@@ -391,11 +577,15 @@ class SemanticRewriter:
                     self._inflight.add(k)
                     self._last_clause_submit_text = tail
                     self._last_pause_submit_at = now
-                    self._jobs.put(("rewrite", (turn_id, mode, tail, sig, targets, protected, False)))
+                    self._jobs.append(("rewrite", (turn_id, mode, tail, sig, targets, protected, False)))
+                    enqueued = True
+            if enqueued:
+                self._cv.notify_all()
 
     def finish_rewrite(self, text: str, timeout_ms: int | None = None) -> tuple[str, float, bool]:
         """Never stall key release for a brand-new LLM call.
 
+        - In post-rewrite cloud mode, returns immediately with untouched local text.
         - Applies all already-cached clauses immediately (0ms).
         - If a clause rewrite is already in-flight from mid-utterance, waits up to
           a short grace window (default: 180ms local / 300ms cloud).
@@ -407,7 +597,12 @@ class SemanticRewriter:
         t0 = time.perf_counter()
         with self._lock:
             mode = self._mode
-            if mode == "off" or time.monotonic() < self._backoff_until:
+            if (
+                mode == "off"
+                or self._turn_sensitive
+                or self._post_cloud_active_locked()
+                or time.monotonic() < self._backoff_until
+            ):
                 self._finished = True
                 return text, 0.0, False
             turn_id = self._turn_id
@@ -422,6 +617,7 @@ class SemanticRewriter:
             if tail:
                 segments.append(tail)
             inflight_keys: list[tuple[str, str, str]] = []
+            enqueued = False
             for seg in segments:
                 if _lex_len(seg) < (2 if len(segments) > 1 else 4):
                     continue
@@ -432,7 +628,10 @@ class SemanticRewriter:
                     inflight_keys.append(k)
                 elif self._on_learned is not None:
                     self._inflight.add(k)
-                    self._jobs.put(("rewrite", (turn_id, mode, seg, sig, targets, protected, True)))
+                    self._jobs.append(("rewrite", (turn_id, mode, seg, sig, targets, protected, True)))
+                    enqueued = True
+            if enqueued:
+                self._cv.notify_all()
 
             if inflight_keys:
                 if timeout_ms is None:
@@ -445,7 +644,7 @@ class SemanticRewriter:
                         rem = deadline - time.monotonic()
                         if rem <= 0:
                             break
-                        self._done_cv.wait(timeout=rem)
+                        self._cv.wait(timeout=rem)
 
             out_parts = []
             changed = False
@@ -459,104 +658,255 @@ class SemanticRewriter:
                     out_parts.append(seg)
             return "".join(out_parts), (time.perf_counter() - t0) * 1000.0, changed
 
-    def _run_worker(self):
-        while not self._stopping:
-            try:
-                kind, payload = self._jobs.get(timeout=0.5)
-            except queue.Empty:
-                continue
-            if kind == "stop":
-                break
-            if kind == "warmup":
-                with self._lock:
-                    want_local = self._mode == "local"
-                if want_local:
-                    self._ensure_local_server()
-                continue
-            if kind != "rewrite":
-                continue
+    def _sync_worker_cloud_client(self, local_gen: int) -> int:
+        with self._lock:
+            target_gen = self._cloud_gen
+        if target_gen != local_gen:
+            if self._cloud_client is not None:
+                self._cloud_client.close()
+                self._cloud_client = None
+            return target_gen
+        return local_gen
 
-            turn_id, mode, seg, sig, targets, protected, learn_only = payload
-            k = self._cache_key(mode, seg, sig)
+    def _emit_post_result(self, seq: int, post_id: int, base: str, text_out: str, spans: list[list[int]], changed: bool, status: str, ms: float):
+        cb = self._on_post_rewrite
+        if cb is None:
+            return
+        with self._lock:
+            if self._stopping or seq != self._post_seq:
+                return
+        try:
+            cb({
+                "type": "post_rewrite",
+                "post_id": post_id,
+                "base": base,
+                "text": text_out,
+                "cloud_spans": spans,
+                "changed": bool(changed),
+                "status": status,
+                "ms": round(ms, 1),
+            })
+        except Exception:
+            pass
 
+    def _run_post_rewrite(self, payload, local_cloud_gen: int) -> int:
+        seq, post_id, base, ctx_text, targets, protected, normalize_fn, exact_hit = payload
+        with self._lock:
+            if self._stopping or seq != self._post_seq:
+                return local_cloud_gen
+            cur_mode = self._mode
+            cur_pr = self._post_rewrite
+            backoff = self._backoff_until
+        if cur_mode != "cloud" or cur_pr == "off":
+            self._emit_post_result(seq, post_id, base, base, [], False, "skipped", 0.0)
+            return local_cloud_gen
+        if exact_hit or not base or _lex_len(base) < 4 or len(base) > 160:
+            self._emit_post_result(seq, post_id, base, base, [], False, "skipped", 0.0)
+            return local_cloud_gen
+        if time.monotonic() < backoff:
+            self._emit_post_result(seq, post_id, base, base, [], False, "backoff", 0.0)
+            return local_cloud_gen
+
+        local_cloud_gen = self._sync_worker_cloud_client(local_cloud_gen)
+        t0 = time.perf_counter()
+        max_toks = min(640, max(64, len(base) * 3 + 32))
+        try:
+            status_tag, raw_out = self._call_cloud_ex(base, targets, ctx_text, max_tokens=max_toks)
+        except _HttpStatusError as exc:
+            self._warn(f"rewrite:cloud:http:{exc.status}", f"[rewrite] cloud 暂不可用，本句自动回退原稿: HTTP {exc.status}")
             with self._lock:
-                cur_mode = self._mode
-                cur_turn = self._turn_id
-                ctx_text = self._context_text_locked()
-                is_stale = (mode != cur_mode) or (not learn_only and turn_id != cur_turn)
-                if is_stale:
-                    self._inflight.discard(k)
-                    self._done_cv.notify_all()
+                self._backoff_until = time.monotonic() + 5.0
+            self._emit_post_result(seq, post_id, base, base, [], False, "error", (time.perf_counter() - t0) * 1000.0)
+            return local_cloud_gen
+        except (TimeoutError, socket.timeout) as exc:
+            self._warn(f"rewrite:cloud:{type(exc).__name__}", f"[rewrite] cloud 请求超时，本句回退原稿: {type(exc).__name__}")
+            with self._lock:
+                self._consecutive_timeouts += 1
+                if self._consecutive_timeouts >= 2:
+                    self._backoff_until = time.monotonic() + 5.0
+            self._emit_post_result(seq, post_id, base, base, [], False, "error", (time.perf_counter() - t0) * 1000.0)
+            return local_cloud_gen
+        except Exception as exc:
+            self._warn(f"rewrite:cloud:{type(exc).__name__}", f"[rewrite] cloud 暂不可用，本句自动回退原稿: {type(exc).__name__}")
+            with self._lock:
+                self._backoff_until = time.monotonic() + 5.0
+            self._emit_post_result(seq, post_id, base, base, [], False, "error", (time.perf_counter() - t0) * 1000.0)
+            return local_cloud_gen
+
+        ms = (time.perf_counter() - t0) * 1000.0
+        if status_tag == "nokey":
+            self._emit_post_result(seq, post_id, base, base, [], False, "nokey", ms)
+            return local_cloud_gen
+        if status_tag != "ok" or raw_out is None:
+            self._emit_post_result(seq, post_id, base, base, [], False, "skipped" if status_tag == "nocfg" else "error", ms)
+            return local_cloud_gen
+
+        with self._lock:
+            self._consecutive_timeouts = 0
+            if self._stopping or seq != self._post_seq:
+                return local_cloud_gen
+
+        prot_spans = self._protected_spans(base, protected)
+        rewritten = pinyin_fuzzy.filter_rewrite(
+            base,
+            raw_out,
+            allow_ascii_swap=True,
+            personal_targets=targets,
+            protected_spans=prot_spans,
+            max_cjk_changed=12,
+            reject_multiline=True,
+        )
+        if normalize_fn is not None and rewritten != base:
+            try:
+                rewritten = normalize_fn(base, rewritten) or base
+            except Exception:
+                rewritten = base
+        changed = bool(rewritten and rewritten != base)
+        if not changed:
+            rewritten = base
+        spans = diff_rewritten_spans(base, rewritten) if changed else []
+        self._emit_post_result(
+            seq,
+            post_id,
+            base,
+            rewritten,
+            spans,
+            changed,
+            "ok" if changed else "unchanged",
+            (time.perf_counter() - t0) * 1000.0,
+        )
+        return local_cloud_gen
+
+    def _run_worker(self):
+        local_cloud_gen = -1
+        try:
+            while True:
+                with self._cv:
+                    while not self._stopping and not self._post_queue and not self._jobs:
+                        self._cv.wait()
+                    if self._stopping:
+                        break
+                    if self._post_queue:
+                        kind, payload = "post_rewrite", self._post_queue.popleft()
+                    else:
+                        kind, payload = self._jobs.popleft()
+
+                if kind == "post_rewrite":
+                    local_cloud_gen = self._run_post_rewrite(payload, local_cloud_gen)
+                    continue
+                if kind == "warmup":
+                    with self._lock:
+                        want_local = self._mode == "local"
+                    if want_local:
+                        self._ensure_local_server()
+                    continue
+                if kind != "rewrite":
                     continue
 
-            rewritten = seg
-            ok = False
-            try:
-                if mode == "local":
-                    raw_out = self._call_local(seg)
-                    if raw_out is not None:
-                        spans = self._protected_spans(seg, protected)
-                        rewritten = pinyin_fuzzy.filter_rewrite(
-                            seg, raw_out,
-                            allow_ascii_swap=False,
-                            personal_targets=targets,
-                            protected_spans=spans,
-                        )
-                        ok = True
-                elif mode == "cloud":
-                    raw_out = self._call_cloud(seg, targets, ctx_text)
-                    if raw_out is not None:
-                        spans = self._protected_spans(seg, protected)
-                        rewritten = pinyin_fuzzy.filter_rewrite(
-                            seg, raw_out,
-                            allow_ascii_swap=True,
-                            personal_targets=targets,
-                            protected_spans=spans,
-                        )
-                        ok = True
-            except Exception as exc:
-                self._warn(f"rewrite:{mode}:{type(exc).__name__}", f"[rewrite] {mode} 暂不可用，本句自动回退原稿: {exc}")
+                turn_id, mode, seg, sig, targets, protected, learn_only = payload
+                k = self._cache_key(mode, seg, sig)
+
                 with self._lock:
-                    self._backoff_until = time.monotonic() + 5.0
+                    cur_mode = self._mode
+                    cur_turn = self._turn_id
+                    ctx_text = self._context_text_locked()
+                    is_stale = (
+                        (mode != cur_mode)
+                        or self._turn_sensitive
+                        or (mode == "cloud" and self._post_rewrite != "off")
+                        or (not learn_only and turn_id != cur_turn)
+                    )
+                    if is_stale:
+                        self._inflight.discard(k)
+                        self._cv.notify_all()
+                        continue
 
-            notify_text = None
-            notify_raw = ""
-            with self._lock:
-                if ok:
-                    self._put_cache(k, rewritten)
-                self._inflight.discard(k)
-                self._done_cv.notify_all()
-                if (
-                    ok
-                    and not learn_only
-                    and rewritten != seg
-                    and mode == self._mode
-                    and turn_id == self._turn_id
-                    and not self._finished
-                    and self._latest_raw
-                ):
-                    notify_raw = self._latest_raw
-                    clauses, tail = split_clauses(notify_raw)
-                    parts = []
-                    for cl in clauses:
-                        v = self._cache.get(self._cache_key(mode, cl, self._targets_sig))
-                        parts.append(v if v is not None else cl)
-                    if tail:
-                        tv = self._cache.get(self._cache_key(mode, tail, self._targets_sig))
-                        parts.append(tv if tv is not None else tail)
-                    notify_text = "".join(parts)
-
-            if ok and rewritten != seg and self._on_learned is not None:
+                rewritten = seg
+                ok = False
                 try:
-                    self._on_learned(seg, rewritten, mode, protected)
-                except Exception:
-                    pass
+                    if mode == "local":
+                        raw_out = self._call_local(seg)
+                        if raw_out is not None:
+                            spans = self._protected_spans(seg, protected)
+                            rewritten = pinyin_fuzzy.filter_rewrite(
+                                seg, raw_out,
+                                allow_ascii_swap=False,
+                                personal_targets=targets,
+                                protected_spans=spans,
+                            )
+                            ok = True
+                    elif mode == "cloud":
+                        local_cloud_gen = self._sync_worker_cloud_client(local_cloud_gen)
+                        status_tag, raw_out = self._call_cloud_ex(seg, targets, ctx_text)
+                        if status_tag == "ok" and raw_out is not None:
+                            spans = self._protected_spans(seg, protected)
+                            rewritten = pinyin_fuzzy.filter_rewrite(
+                                seg, raw_out,
+                                allow_ascii_swap=True,
+                                personal_targets=targets,
+                                protected_spans=spans,
+                            )
+                            ok = True
+                except _HttpStatusError as exc:
+                    self._warn(f"rewrite:{mode}:http:{exc.status}", f"[rewrite] {mode} 暂不可用，本句自动回退原稿: HTTP {exc.status}")
+                    with self._lock:
+                        self._backoff_until = time.monotonic() + 5.0
+                except (TimeoutError, socket.timeout) as exc:
+                    self._warn(f"rewrite:{mode}:{type(exc).__name__}", f"[rewrite] {mode} 请求超时，本句自动回退原稿: {type(exc).__name__}")
+                    with self._lock:
+                        self._consecutive_timeouts += 1
+                        if self._consecutive_timeouts >= 2:
+                            self._backoff_until = time.monotonic() + 5.0
+                except Exception as exc:
+                    self._warn(f"rewrite:{mode}:{type(exc).__name__}", f"[rewrite] {mode} 暂不可用，本句自动回退原稿: {type(exc).__name__}")
+                    with self._lock:
+                        self._backoff_until = time.monotonic() + 5.0
 
-            if notify_text and self._on_update is not None:
-                try:
-                    self._on_update(turn_id, notify_raw, notify_text)
-                except Exception:
-                    pass
+                notify_text = None
+                notify_raw = ""
+                with self._lock:
+                    if ok:
+                        self._consecutive_timeouts = 0
+                        self._put_cache(k, rewritten)
+                    self._inflight.discard(k)
+                    self._cv.notify_all()
+                    if (
+                        ok
+                        and not learn_only
+                        and rewritten != seg
+                        and mode == self._mode
+                        and not self._turn_sensitive
+                        and not (mode == "cloud" and self._post_rewrite != "off")
+                        and turn_id == self._turn_id
+                        and not self._finished
+                        and self._latest_raw
+                    ):
+                        notify_raw = self._latest_raw
+                        clauses, tail = split_clauses(notify_raw)
+                        parts = []
+                        for cl in clauses:
+                            v = self._cache.get(self._cache_key(mode, cl, self._targets_sig))
+                            parts.append(v if v is not None else cl)
+                        if tail:
+                            tv = self._cache.get(self._cache_key(mode, tail, self._targets_sig))
+                            parts.append(tv if tv is not None else tail)
+                        notify_text = "".join(parts)
+
+                if ok and rewritten != seg and self._on_learned is not None:
+                    try:
+                        self._on_learned(seg, rewritten, mode, protected)
+                    except Exception:
+                        pass
+
+                if notify_text and self._on_update is not None:
+                    try:
+                        self._on_update(turn_id, notify_raw, notify_text)
+                    except Exception:
+                        pass
+        finally:
+            if self._cloud_client is not None:
+                self._cloud_client.close()
+                self._cloud_client = None
 
     # ------------------------------------------------------------------ local CPU GGUF
     def _ensure_local_server(self) -> bool:
@@ -674,16 +1024,22 @@ class SemanticRewriter:
 
     # ------------------------------------------------------------------ cloud fast API
     def _resolve_cloud_key(self) -> str:
-        if self._cloud_api_key_cfg:
-            return self._cloud_api_key_cfg
-        env_v = os.environ.get(self._cloud_key_env, "").strip()
+        with self._lock:
+            api_cfg = self._cloud_api_key_cfg
+            key_env = self._cloud_key_env
+            key_cmd = self._cloud_key_cmd
+            cached = self._cloud_key_cached
+            fetched_at = self._cloud_key_fetched_at
+        if api_cfg:
+            return api_cfg
+        env_v = os.environ.get(key_env, "").strip()
         if env_v:
             return env_v
-        if self._cloud_key_cached and time.monotonic() - self._cloud_key_fetched_at < 300.0:
-            return self._cloud_key_cached
-        if self._cloud_key_cmd:
+        if cached and time.monotonic() - fetched_at < 300.0:
+            return cached
+        if key_cmd:
             try:
-                args = shlex.split(self._cloud_key_cmd, posix=False)
+                args = shlex.split(key_cmd, posix=False)
                 out = subprocess.check_output(
                     args,
                     text=True,
@@ -692,23 +1048,36 @@ class SemanticRewriter:
                     creationflags=NO_WINDOW,
                 ).strip()
                 if out:
-                    self._cloud_key_cached = out
-                    self._cloud_key_fetched_at = time.monotonic()
+                    with self._lock:
+                        self._cloud_key_cached = out
+                        self._cloud_key_fetched_at = time.monotonic()
                     return out
             except Exception as exc:
-                self._warn("cloud:keycmd", f"[rewrite] 读取云端密钥命令失败: {exc}")
+                self._warn("cloud:keycmd", f"[rewrite] 读取云端密钥命令失败: {type(exc).__name__}")
         return ""
 
-    def _call_cloud(self, clause: str, targets: tuple[str, ...], ctx_text: str = "") -> str | None:
-        if not self._cloud_url or not self._cloud_model:
+    def _call_cloud_ex(
+        self,
+        clause: str,
+        targets: tuple[str, ...],
+        ctx_text: str = "",
+        max_tokens: int | None = None,
+    ) -> tuple[str, str | None]:
+        with self._lock:
+            cloud_url = self._cloud_url
+            cloud_model = self._cloud_model
+            cloud_key_env = self._cloud_key_env
+        if not cloud_url or not cloud_model:
             self._warn("cloud:nocfg", "[rewrite] 未配置 rewrite_cloud_url / rewrite_cloud_model，云端纠错暂未启用")
-            return None
+            return "nocfg", None
         key = self._resolve_cloud_key()
         if not key:
-            self._warn("cloud:nokey", f"[rewrite] 未找到云端 API 密钥（环境变量 {self._cloud_key_env} 或配置项）")
-            return None
-        if self._cloud_client is None:
-            self._cloud_client = _KeepAliveClient(self._cloud_url, timeout=2.5)
+            self._warn("cloud:nokey", f"[rewrite] 未找到云端 API 密钥（环境变量 {cloud_key_env} 或配置项）")
+            return "nokey", None
+        if self._cloud_client is None or self._cloud_client.url != cloud_url:
+            if self._cloud_client is not None:
+                self._cloud_client.close()
+            self._cloud_client = _KeepAliveClient(cloud_url, timeout=2.5)
 
         sys_prompt = CLOUD_SYSTEM_PROMPT
         if ctx_text:
@@ -717,11 +1086,12 @@ class SemanticRewriter:
         if hint_terms:
             sys_prompt += "\n用户常用词表（命中同音时优先采用）：" + "、".join(hint_terms)
 
-        is_anthropic = self._cloud_url.rstrip("/").endswith("/messages")
+        mt = min(140, max(48, len(clause) * 3 + 20)) if max_tokens is None else int(max_tokens)
+        is_anthropic = cloud_url.rstrip("/").endswith("/messages")
         if is_anthropic:
             payload = {
-                "model": self._cloud_model,
-                "max_tokens": min(140, max(48, len(clause) * 3 + 20)),
+                "model": cloud_model,
+                "max_tokens": mt,
                 "temperature": 0.0,
                 "system": sys_prompt,
                 "messages": [{"role": "user", "content": clause}],
@@ -729,38 +1099,44 @@ class SemanticRewriter:
             headers = {"x-api-key": key, "anthropic-version": "2023-06-01"}
         else:
             payload = {
-                "model": self._cloud_model,
-                "max_tokens": min(140, max(48, len(clause) * 3 + 20)),
+                "model": cloud_model,
+                "max_tokens": mt,
                 "temperature": 0.0,
                 "messages": [
                     {"role": "system", "content": sys_prompt},
                     {"role": "user", "content": clause},
                 ],
             }
-            if "qwen" in self._cloud_model.lower():
+            if "qwen" in cloud_model.lower():
                 payload["reasoning_effort"] = "none"
             headers = {"Authorization": f"Bearer {key}", "User-Agent": "ouuutput/1.0"}
 
         data = self._cloud_client.post_json(payload, headers, timeout=2.5)
         if is_anthropic:
             blocks = data.get("content") or []
-            return "".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
+            return "ok", "".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
         choices = data.get("choices") or []
         if not choices:
-            return None
-        return ((choices[0].get("message") or {}).get("content") or "").strip()
+            return "ok", None
+        return "ok", ((choices[0].get("message") or {}).get("content") or "").strip()
+
+    def _call_cloud(self, clause: str, targets: tuple[str, ...], ctx_text: str = "") -> str | None:
+        status, txt = self._call_cloud_ex(clause, targets, ctx_text)
+        return txt if status == "ok" else None
 
     def close(self):
-        self._stopping = True
         with self._lock:
+            self._stopping = True
             self._finished = True
-            self._done_cv.notify_all()
-        self._jobs.put(("stop", None))
+            self._post_seq += 1
+            self._jobs.clear()
+            self._post_queue.clear()
+            self._cv.notify_all()
         try:
-            self._worker.join(timeout=1.5)
+            self._worker.join(timeout=3.2)
         except Exception:
             pass
-        if self._cloud_client is not None:
+        if not self._worker.is_alive() and self._cloud_client is not None:
             self._cloud_client.close()
             self._cloud_client = None
         self._stop_local_server()

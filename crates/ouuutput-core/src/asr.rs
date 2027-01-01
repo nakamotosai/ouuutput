@@ -41,14 +41,25 @@ pub enum Msg {
         text: String,
         raw: String,
         ms: f64,
+        cloud_spans: Vec<(usize, usize)>,
     },
     Final {
         text: String,
         raw: String,
         reason: String,
+        cloud_spans: Vec<(usize, usize)>,
     },
     Rendered {
         text: String,
+        ms: f64,
+    },
+    PostRewrite {
+        post_id: u64,
+        base: String,
+        text: String,
+        cloud_spans: Vec<(usize, usize)>,
+        changed: bool,
+        status: String,
         ms: f64,
     },
     ResetAck,
@@ -64,6 +75,21 @@ fn parse(line: &str) -> Option<Msg> {
     let n = |f: &str| v.get(f).and_then(|x| x.as_f64()).unwrap_or(0.0);
     let u = |f: &str| v.get(f).and_then(|x| x.as_u64()).unwrap_or(0) as usize;
     let b = |f: &str| v.get(f).and_then(|x| x.as_bool()).unwrap_or(false);
+    let spans = |f: &str| -> Vec<(usize, usize)> {
+        v.get(f)
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let pair = item.as_array()?;
+                        let s = pair.first()?.as_u64()? as usize;
+                        let e = pair.get(1)?.as_u64()? as usize;
+                        (e > s).then_some((s, e))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     let body = match k {
         "ready" => Msg::Ready {
             sequenced: u("revision_protocol") >= 2,
@@ -77,14 +103,25 @@ fn parse(line: &str) -> Option<Msg> {
             text: s("text"),
             raw: s("raw"),
             ms: n("ms"),
+            cloud_spans: spans("cloud_spans"),
         },
         "final" => Msg::Final {
             text: s("text"),
             raw: s("raw"),
             reason: s("reason"),
+            cloud_spans: spans("cloud_spans"),
         },
         "rendered" => Msg::Rendered {
             text: s("text"),
+            ms: n("ms"),
+        },
+        "post_rewrite" => Msg::PostRewrite {
+            post_id: v.get("post_id").and_then(|x| x.as_u64()).unwrap_or(0),
+            base: s("base"),
+            text: s("text"),
+            cloud_spans: spans("cloud_spans"),
+            changed: b("changed"),
+            status: s("status"),
             ms: n("ms"),
         },
         "reset" => Msg::ResetAck,
@@ -264,9 +301,19 @@ impl Sidecar {
         self.send(serde_json::json!({ "cmd": "finish" }))
     }
 
-    pub fn begin_turn(&mut self, id:u64) -> Result<Turn> {
-        if self.sequenced { self.send(serde_json::json!({"cmd":"reset","turn":id}))?; }
-        Ok(Turn::start(id,self.sequenced))
+    pub fn begin_turn(&mut self, id: u64) -> Result<Turn> {
+        self.begin_turn_with_sensitivity(id, false)
+    }
+
+    pub fn begin_turn_with_sensitivity(&mut self, id: u64, sensitive: bool) -> Result<Turn> {
+        if self.sequenced {
+            self.send(serde_json::json!({
+                "cmd": "reset",
+                "turn": id,
+                "sensitive": sensitive
+            }))?;
+        }
+        Ok(Turn::start(id, self.sequenced))
     }
 
     pub fn reset(&mut self) -> Result<()> {
@@ -290,6 +337,24 @@ impl Sidecar {
             "before": before,
             "after": after,
             "source": source,
+        }))
+    }
+
+    /// 本地定稿交付确认后，向 sidecar 发起整句云端贴后改写。
+    pub fn rewrite_after_commit(&mut self, post_id: u64, text: &str, ctx_key: &str) -> Result<()> {
+        self.send(serde_json::json!({
+            "cmd": "rewrite_after_commit",
+            "post_id": post_id,
+            "text": text,
+            "ctx_key": ctx_key,
+        }))
+    }
+
+    /// 取消在飞或排队中的贴后云端改写（post_id = 0 表示取消当前任意任务）。
+    pub fn cancel_post_rewrite(&mut self, post_id: u64) -> Result<()> {
+        self.send(serde_json::json!({
+            "cmd": "cancel_post_rewrite",
+            "post_id": post_id,
         }))
     }
 
@@ -388,6 +453,32 @@ mod tests {
             return; // 没有 python:跳过
         };
         assert!(s.is_alive(), "刚起来的子进程就被判死 —— 看门狗会误杀每一条会话");
+    }
+
+    #[test]
+    fn parse_post_rewrite_is_never_packet_wrapped() {
+        let line = r#"{"type":"post_rewrite","post_id":42,"base":"因为流逝输出","text":"因为流式输出","cloud_spans":[[3,4]],"changed":true,"status":"ok","ms":812.5}"#;
+        let msg = parse(line).expect("post_rewrite should parse");
+        match msg {
+            Msg::PostRewrite {
+                post_id,
+                base,
+                text,
+                cloud_spans,
+                changed,
+                status,
+                ms,
+            } => {
+                assert_eq!(post_id, 42);
+                assert_eq!(base, "因为流逝输出");
+                assert_eq!(text, "因为流式输出");
+                assert_eq!(cloud_spans, vec![(3, 4)]);
+                assert!(changed);
+                assert_eq!(status, "ok");
+                assert!((ms - 812.5).abs() < 1e-6);
+            }
+            other => panic!("expected PostRewrite, got {other:?}"),
+        }
     }
 }
 /// V2 assigns identity at keydown, not when a result happens to arrive.
@@ -522,5 +613,23 @@ mod turn_tests {
         let out = turn.accept_batch([packet(7, 0, 1, ""), fin], true);
         assert_eq!(out.len(), 1);
         assert!(matches!(&out[0],Msg::Final{text,..} if text=="早上好"));
+    }
+
+    #[test]
+    fn parse_cloud_spans_parses_and_filters_invalid_ranges() {
+        let with_spans = parse(
+            r#"{"type":"partial","text":"你好世界","raw":"你好世界","ms":1.0,"cloud_spans":[[1,3],[3,3],[4,2]]}"#,
+        )
+        .unwrap();
+        match with_spans {
+            Msg::Partial { cloud_spans, .. } => assert_eq!(cloud_spans, vec![(1, 3)]),
+            other => panic!("unexpected msg: {other:?}"),
+        }
+
+        let without_spans = parse(r#"{"type":"final","reason":"finish","text":"早上好"}"#).unwrap();
+        match without_spans {
+            Msg::Final { cloud_spans, .. } => assert!(cloud_spans.is_empty()),
+            other => panic!("unexpected msg: {other:?}"),
+        }
     }
 }

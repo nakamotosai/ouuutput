@@ -37,7 +37,10 @@ _CONFUSABLE_GROUPS = (
     frozenset("联连"),
 )
 _FILLERS = frozenset("啊嗯哦呃呢吧嘛呀的")
+_NEGATION_CHARS = frozenset("不没非勿莫别无")
 _PUNCT_OR_SPACE = frozenset("，。？！、；：,.?!;:'\"“”‘’（）()【】[] \t\r\n—…·")
+_PUNCT_OR_SPACE_NO_NL = frozenset(c for c in _PUNCT_OR_SPACE if c not in "\r\n")
+_ASCII_WORD_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._+-")
 
 
 def _load_table() -> dict[str, tuple[str, ...]]:
@@ -282,9 +285,11 @@ def apply_fuzzy_hotwords(
     return "".join(out)
 
 
-def _strip_wrapper(raw: str) -> str:
+def _strip_wrapper(raw: str, reject_multiline: bool = False) -> str:
     s = _THINK_RE.sub("", raw or "").strip()
-    if "\n" in s:
+    if "\n" in s or "\r" in s:
+        if reject_multiline:
+            return ""
         lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
         s = lines[0] if lines else ""
     s = _PREFIX_RE.sub("", s).strip()
@@ -306,7 +311,7 @@ def _numbers_and_symbols(s: str) -> str:
 
 
 def _is_punct_or_space_only(s: str) -> bool:
-    return all(c in _PUNCT_OR_SPACE for c in s)
+    return all(c in _PUNCT_OR_SPACE_NO_NL for c in s)
 
 
 def _all_cjk(s: str) -> bool:
@@ -315,6 +320,87 @@ def _all_cjk(s: str) -> bool:
 
 def _overlaps(a: int, b: int, spans: tuple[tuple[int, int], ...] | list[tuple[int, int]]) -> bool:
     return any(sa < b and a < sb for sa, sb in spans)
+
+
+def _question_marks(s: str) -> list[str]:
+    return [c for c in s if c in "?？"]
+
+
+def _is_embedded_tech_punct(s: str, idx: int) -> bool:
+    ch = s[idx]
+    prev_c = s[idx - 1] if idx > 0 else ""
+    next_c = s[idx + 1] if idx + 1 < len(s) else ""
+    prev_alnum = bool(prev_c) and prev_c.isascii() and prev_c.isalnum()
+    next_alnum = bool(next_c) and next_c.isascii() and next_c.isalnum()
+    if ch == ".":
+        if prev_alnum and next_alnum:
+            return True
+        if (not prev_c or prev_c.isspace()) and bool(next_c) and next_c.isascii() and next_c.isalpha():
+            return True
+        return False
+    if ch == ":":
+        if prev_alnum and (next_alnum or next_c in "/\\"):
+            return True
+        return False
+    if ch == ",":
+        return bool(prev_c) and prev_c.isdigit() and bool(next_c) and next_c.isdigit()
+    if ch == "!":
+        return next_c == "="
+    return False
+
+
+def revert_unwanted_halfwidth_punct(
+    base: str,
+    cand: str,
+    protected_spans: tuple[tuple[int, int], ...] | list[tuple[int, int]] = (),
+) -> str:
+    """In `punct_mode=space`, strip newly introduced halfwidth `,.;:!` in CJK prose
+    while keeping legitimate protected/technical tokens (e.g. `CLAUDE.md`, `3.14`, `http://`)."""
+    if not cand or cand == base:
+        return cand
+    sm = difflib.SequenceMatcher(None, base, cand, autojunk=False)
+    out_chars: list[str] = []
+    changed = False
+    for tag, _i1, _i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            out_chars.append(cand[j1:j2])
+            continue
+        if tag == "delete":
+            continue
+        for j in range(j1, j2):
+            ch = cand[j]
+            if (
+                ch in ",.;:!"
+                and not (protected_spans and _overlaps(j, j + 1, protected_spans))
+                and not _is_embedded_tech_punct(cand, j)
+            ):
+                changed = True
+                if out_chars and not out_chars[-1].endswith(" "):
+                    out_chars.append(" ")
+            else:
+                out_chars.append(ch)
+    if not changed:
+        return cand
+    res = re.sub(r" {2,}", " ", "".join(out_chars)).strip()
+    return res or base
+
+
+def count_cjk_diff(src: str, dst: str) -> int:
+    """Count total CJK characters modified across replace, delete, and insert opcodes."""
+    sm = difflib.SequenceMatcher(None, src, dst, autojunk=False)
+    total = 0
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            continue
+        s_cjk = sum(1 for c in src[i1:i2] if is_cjk(c))
+        d_cjk = sum(1 for c in dst[j1:j2] if is_cjk(c))
+        if tag == "replace":
+            total += max(s_cjk, d_cjk)
+        elif tag == "delete":
+            total += s_cjk
+        elif tag == "insert":
+            total += d_cjk
+    return total
 
 
 def _clean_cjk_char_span(src_s: str, dst_s: str, target_set: set[str], allow_near_single: bool = False) -> str:
@@ -326,6 +412,8 @@ def _clean_cjk_char_span(src_s: str, dst_s: str, target_set: set[str], allow_nea
     for a, b in zip(src_s, dst_s):
         if a == b:
             continue
+        if (a in _NEGATION_CHARS) != (b in _NEGATION_CHARS):
+            return src_s
         if not is_char_homophone(a, b, allow_near=allow_near):
             return src_s
     return dst_s
@@ -337,12 +425,16 @@ def filter_rewrite(
     allow_ascii_swap: bool = False,
     personal_targets: tuple[str, ...] | list[str] = (),
     protected_spans: tuple[tuple[int, int], ...] | list[tuple[int, int]] = (),
+    max_cjk_changed: int | None = None,
+    reject_multiline: bool = True,
 ) -> str:
     """Validate an LLM rewrite span-by-span and roll back unsafe/non-homophone edits."""
     if not src or not candidate:
         return src
-    dst = _strip_wrapper(candidate)
+    dst = _strip_wrapper(candidate, reject_multiline=reject_multiline)
     if not dst or dst == src:
+        return src
+    if any(c in "\r\n" for c in dst):
         return src
 
     # Reject obvious model meta-replies / refusals not present in source.
@@ -375,8 +467,19 @@ def filter_rewrite(
         if protected_spans and _overlaps(i1, i2 if i2 > i1 else i1 + 1, protected_spans):
             merged.append(s_seg)
             continue
-        if _is_punct_or_space_only(s_seg) and _is_punct_or_space_only(d_seg):
-            merged.append(d_seg)
+        if (s_seg or d_seg) and _is_punct_or_space_only(s_seg) and _is_punct_or_space_only(d_seg):
+            q_same = _question_marks(s_seg) == _question_marks(d_seg)
+            splits_ascii = (
+                (tag == "insert" and 0 < i1 < len(src)
+                 and src[i1 - 1] in _ASCII_WORD_CHARS and src[i1] in _ASCII_WORD_CHARS)
+                or (tag in ("replace", "delete") and 0 < i1 and i2 < len(src)
+                    and src[i1 - 1] in _ASCII_WORD_CHARS and src[i2] in _ASCII_WORD_CHARS
+                    and all(c in _ASCII_WORD_CHARS for c in s_seg))
+            )
+            if q_same and not splits_ascii:
+                merged.append(d_seg)
+            else:
+                merged.append(s_seg)
             continue
         if tag == "replace" and _all_cjk(s_seg) and _all_cjk(d_seg):
             if len(s_seg) == len(d_seg):
@@ -400,21 +503,30 @@ def filter_rewrite(
             merged.append(d_seg)
             cjk_changed += len(s_seg)
             continue
-        if tag == "delete" and len(s_seg) == 1 and s_seg in _FILLERS:
+        if tag == "delete" and len(s_seg) == 1 and s_seg in _FILLERS and s_seg not in _NEGATION_CHARS:
+            cjk_changed += 1 if is_cjk(s_seg) else 0
             merged.append("")
             continue
-        if tag == "delete" and s_seg and len(s_seg) <= 2:
+        if tag == "delete" and s_seg and len(s_seg) <= 2 and not any(c in _NEGATION_CHARS for c in s_seg):
             if (i1 > 0 and src[i1 - len(s_seg):i1] == s_seg) or src[i2:i2 + len(s_seg)] == s_seg:
+                cjk_changed += sum(1 for c in s_seg if is_cjk(c))
                 merged.append("")
                 continue
-        if tag == "insert" and len(d_seg) == 1 and d_seg in "的地得在再":
+        if tag == "insert" and len(d_seg) == 1 and d_seg in "的地得在再" and d_seg not in _NEGATION_CHARS:
+            cjk_changed += 1 if is_cjk(d_seg) else 0
             merged.append(d_seg)
             continue
         # Everything else is rolled back to the original ASR text.
         merged.append(s_seg)
 
     out = "".join(merged)
+    if any(c in "\r\n" for c in out):
+        return src
+    if _question_marks(src) != _question_marks(out):
+        return src
     if _numbers_and_symbols(src) != _numbers_and_symbols(out):
+        return src
+    if max_cjk_changed is not None and cjk_changed > max_cjk_changed:
         return src
     if cjk_total >= 4 and cjk_changed > max(3, int(cjk_total * 0.45)):
         return src

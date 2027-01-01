@@ -3,11 +3,11 @@ resolver = "2"
 members = ["crates/ouuutput-core", "crates/ouuutput-cli", "crates/ouuutput-tsf-host", "crates/ouuutput-tsf"]
 
 [workspace.package]
-version = "0.4.13"
+version = "0.4.14"
 edition = "2021"
 rust-version = "1.91"
 license = "MIT"
-description = "Offline Windows voice input method: streaming local ASR, global hotkey hook, and SendInput text injection."
+description = "Local-first Windows voice input method (offline by default, optional semantic rewrite): streaming local ASR, global hotkey hook, and text injection."
 readme = "README.md"
 keywords = ["asr", "speech-to-text", "ime", "voice-input", "offline"]
 categories = ["command-line-utilities", "multimedia::audio", "os::windows-apis"]

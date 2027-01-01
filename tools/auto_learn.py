@@ -97,6 +97,8 @@ def extract_candidates(
             changed_pairs = [(a, b) for a, b in zip(s_seg, d_seg) if a != b]
             if not changed_pairs or all(a in _GRAMMAR_CHARS and b in _GRAMMAR_CHARS for a, b in changed_pairs):
                 continue
+            if any((a in pinyin_fuzzy._NEGATION_CHARS) != (b in pinyin_fuzzy._NEGATION_CHARS) for a, b in changed_pairs):
+                continue
             allow_near = len(s_seg) >= 2
             if not all(pinyin_fuzzy.is_char_homophone(a, b, allow_near=allow_near) for a, b in zip(s_seg, d_seg)):
                 continue
@@ -113,6 +115,8 @@ def _is_promoted(entry: dict) -> bool:
     d = str(entry.get("dst") or "")
     if entry.get("user_verified") or src_kind == "user_edit":
         return cnt >= 1
+    if src_kind == "cloud_post":
+        return cnt >= 2
     if src_kind == "cloud" and len(s) >= 4 and len(s) == len(d) and _all_cjk(s) and _all_cjk(d):
         return cnt >= 1
     return cnt >= 2

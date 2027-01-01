@@ -152,6 +152,9 @@ const HUD_FADE_IN_SECS: f32 = 0.16;
 const HUD_TENTATIVE_HOLD_SECS: f32 = 0.38;
 const HUD_COOL_SECS: f32 = 0.30;
 const HUD_SETTLED_SECS: f32 = HUD_TENTATIVE_HOLD_SECS + HUD_COOL_SECS;
+const HUD_CLOUD_HOLD_SECS: f32 = 1.25;
+const HUD_CLOUD_COOL_SECS: f32 = 0.55;
+const HUD_CLOUD_SETTLED_SECS: f32 = HUD_CLOUD_HOLD_SECS + HUD_CLOUD_COOL_SECS;
 /// 估宽用：ASCII 字符宽 / 中日韩字符宽（设计像素）。
 const BAR_CHAR_ASCII: i32 = 10;
 const BAR_CHAR_CJK: i32 = 18;
@@ -769,6 +772,7 @@ struct State {
     text: String,
     /// 叠加在 Halo / Orb / Ring 动画上的实时 HUD 字幕（与 `mode` 互不覆盖）。
     hud_text: String,
+    hud_cloud_spans: Vec<(usize, usize)>,
     hud_final: bool,
     hud_seq: u64,
     seq: u64,
@@ -1098,6 +1102,7 @@ impl Overlay {
             s.status.clear();
             s.text = text.to_string();
             s.hud_text.clear();
+            s.hud_cloud_spans.clear();
             s.hud_seq += 1;
             s.at = None;
             s.seq += 1;
@@ -1127,6 +1132,7 @@ impl Overlay {
             s.status.clear();
             s.text.clear();
             s.hud_text.clear();
+            s.hud_cloud_spans.clear();
             s.hud_seq += 1;
             s.at = None;
             s.orb_holding = true;
@@ -1157,6 +1163,7 @@ impl Overlay {
             s.status.clear();
             s.text.clear();
             s.hud_text.clear();
+            s.hud_cloud_spans.clear();
             s.hud_seq += 1;
             s.at = None;
             s.orb_holding = true;
@@ -1183,6 +1190,7 @@ impl Overlay {
             s.status.clear();
             s.text.clear();
             s.hud_text.clear();
+            s.hud_cloud_spans.clear();
             s.hud_seq += 1;
             s.at = None;
             s.orb_holding = false;
@@ -1206,6 +1214,7 @@ impl Overlay {
             s.status.clear();
             s.text.clear();
             s.hud_text.clear();
+            s.hud_cloud_spans.clear();
             s.hud_seq += 1;
             s.at = None;
             s.orb_holding = false;
@@ -1252,6 +1261,7 @@ impl Overlay {
             s.status.clear();
             s.text.clear();
             s.hud_text.clear();
+            s.hud_cloud_spans.clear();
             s.hud_seq += 1;
             s.at = None;
             s.edge_target = 1.0;
@@ -1287,6 +1297,7 @@ impl Overlay {
             s.status.clear();
             s.text.clear();
             s.hud_text.clear();
+            s.hud_cloud_spans.clear();
             s.hud_seq += 1;
             s.at = None;
             s.edge_target = 1.0;
@@ -1301,6 +1312,11 @@ impl Overlay {
 
     /// 在当前动画（流光光晕 / 声波 / 白环）之上叠加显示实时修订 HUD 字幕，不打断动画模式。
     pub fn set_hud_text(&self, text: &str) {
+        self.set_hud_text_with_cloud(text, &[]);
+    }
+
+    /// 同 `set_hud_text`，并标出本次由云端 AI 语义改写的字符区间（在 HUD 中以红色高亮区分）。
+    pub fn set_hud_text_with_cloud(&self, text: &str, cloud_spans: &[(usize, usize)]) {
         if !self.enabled {
             return;
         }
@@ -1308,10 +1324,12 @@ impl Overlay {
             if s.mode == Mode::Bar {
                 s.text = text.to_string();
                 s.hud_text.clear();
+                s.hud_cloud_spans.clear();
                 s.hud_final = false;
                 s.visible = !text.is_empty();
             } else {
                 s.hud_text = text.to_string();
+                s.hud_cloud_spans = cloud_spans.to_vec();
                 s.hud_final = false;
                 if !text.is_empty() {
                     s.visible = true;
@@ -1322,8 +1340,13 @@ impl Overlay {
         }
     }
 
-    /// 标记 HUD 为定稿态：全部文字立即转白定格并收起呼吸游标。
+    /// 标记 HUD 为定稿态：全部普通文字立即转白定格并收起呼吸游标。
     pub fn set_hud_final(&self, text: &str) {
+        self.set_hud_final_with_cloud(text, &[]);
+    }
+
+    /// 同 `set_hud_final`，并保留本句云端 AI 改写字符的红色高亮标记。
+    pub fn set_hud_final_with_cloud(&self, text: &str, cloud_spans: &[(usize, usize)]) {
         if !self.enabled {
             return;
         }
@@ -1331,10 +1354,12 @@ impl Overlay {
             if s.mode == Mode::Bar {
                 s.text = text.to_string();
                 s.hud_text.clear();
+                s.hud_cloud_spans.clear();
                 s.hud_final = true;
                 s.visible = !text.is_empty();
             } else {
                 s.hud_text = text.to_string();
+                s.hud_cloud_spans = cloud_spans.to_vec();
                 s.hud_final = true;
                 if !text.is_empty() {
                     s.visible = true;
@@ -1351,8 +1376,9 @@ impl Overlay {
             return;
         }
         if let Ok(mut s) = state().lock() {
-            if !s.hud_text.is_empty() || s.hud_final {
+            if !s.hud_text.is_empty() || s.hud_final || !s.hud_cloud_spans.is_empty() {
                 s.hud_text.clear();
+                s.hud_cloud_spans.clear();
                 s.hud_final = false;
                 s.hud_seq += 1;
                 s.seq += 1;
@@ -1417,6 +1443,7 @@ impl Overlay {
         if let Ok(mut s) = state().lock() {
             s.visible = false;
             s.hud_text.clear();
+            s.hud_cloud_spans.clear();
             s.hud_seq += 1;
             s.orb_alpha = 0.0;
             s.orb_env = 0.0;
@@ -1739,7 +1766,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
 ///
 /// 🔴 窗口**尺寸恒定 = 整屏**,而且只在第一次 ShowWindow,之后永不 hide/show。
 unsafe fn sync(hwnd: isize) {
-    let (visible, seq, mode, status, text, hud_text, hud_final, at) = match state().lock() {
+    let (visible, seq, mode, status, text, hud_text, hud_cloud_spans, hud_final, at) = match state().lock() {
         Ok(s) => (
             s.visible,
             s.seq,
@@ -1747,6 +1774,7 @@ unsafe fn sync(hwnd: isize) {
             s.status.clone(),
             s.text.clone(),
             s.hud_text.clone(),
+            s.hud_cloud_spans.clone(),
             s.hud_final,
             s.at,
         ),
@@ -1846,13 +1874,13 @@ unsafe fn sync(hwnd: isize) {
     };
 
     let (hud_animating, hud_w_dp, hud_h_dp, hud_visible, hud_alpha) = if mode != Mode::Bar {
-        let shown = if !hud_text.is_empty() {
-            hud_tail_text(&hud_text)
+        let (shown, shown_spans) = if !hud_text.is_empty() {
+            hud_tail_text_and_spans(&hud_text, &hud_cloud_spans)
         } else {
-            std::borrow::Cow::Borrowed("")
+            (std::borrow::Cow::Borrowed(""), Vec::new())
         };
         let (anim, wdp, hdp, vis) = HUD_ANIM.with(|ha| {
-            ha.borrow_mut().tick(&shown, hud_final, std::time::Instant::now())
+            ha.borrow_mut().tick(&shown, &shown_spans, hud_final, std::time::Instant::now())
         });
         let a = HUD_ANIM.with(|ha| ha.borrow().alpha);
         (anim, wdp, hdp, vis, a)
@@ -2104,6 +2132,28 @@ fn hud_tail_text(text: &str) -> std::borrow::Cow<'_, str> {
         let tail: String = text.chars().skip(count - MAX_HUD_CHARS).collect();
         std::borrow::Cow::Owned(format!("…{tail}"))
     }
+}
+
+fn hud_tail_text_and_spans<'a>(
+    text: &'a str,
+    cloud_spans: &[(usize, usize)],
+) -> (std::borrow::Cow<'a, str>, Vec<(usize, usize)>) {
+    const MAX_HUD_CHARS: usize = 260;
+    let count = text.chars().count();
+    if count <= MAX_HUD_CHARS {
+        return (std::borrow::Cow::Borrowed(text), cloud_spans.to_vec());
+    }
+    let skip = count - MAX_HUD_CHARS;
+    let tail: String = text.chars().skip(skip).collect();
+    let shifted = cloud_spans
+        .iter()
+        .filter_map(|&(s, e)| {
+            let cs = s.max(skip);
+            let ce = e.max(skip);
+            (ce > cs).then_some((cs - skip + 1, ce - skip + 1))
+        })
+        .collect();
+    (std::borrow::Cow::Owned(format!("…{tail}")), shifted)
 }
 
 /// 悬浮声波 / 白环尺寸（设计像素按大中小预设缩放）。
@@ -2839,13 +2889,21 @@ fn d2d_paint_bar(hdc: isize, canvas: &Rect, clear: &[Rect], rc: &Rect, offset: (
     });
 }
 
-/// 动态稳态分色游标（Scheme B 智能版）：不固定死字数，按每个字符真实的“新增/被改写时长”
-/// 驱动琥珀暖光 → 纯白稳态的平滑过渡；松手定稿后全部瞬间转白并收起呼吸竖线。
+/// 动态稳态分色游标（Scheme B 智能版）：按每个字符真实的“新增/被改写时长”
+/// 驱动普通新字/本地改写「琥珀暖光 → 纯白稳态」以及云端 AI 改写「鲜红高亮 → 柔珊瑚红」的平滑过渡；
+/// 松手定稿后普通字瞬间转白，云端 AI 改写字符保持红色定格提示，随后随 HUD 一起收起。
 #[derive(Clone, Copy)]
 struct HudChar {
     ch: char,
     born: std::time::Instant,
     revised: std::time::Instant,
+    is_cloud: bool,
+    cloud_revised: Option<std::time::Instant>,
+}
+
+#[inline]
+fn in_cloud_spans(idx: usize, spans: &[(usize, usize)]) -> bool {
+    spans.iter().any(|&(s, e)| idx >= s && idx < e)
 }
 
 struct HudAnimState {
@@ -2887,7 +2945,13 @@ impl HudAnimState {
     }
 
     /// 推进一拍流式 HUD 状态，返回 `(是否还需 60fps 重绘, 本帧渲染矩形宽度dp, 高度dp, 是否可见)`。
-    fn tick(&mut self, incoming: &str, is_final: bool, now: std::time::Instant) -> (bool, f32, f32, bool) {
+    fn tick(
+        &mut self,
+        incoming: &str,
+        cloud_spans: &[(usize, usize)],
+        is_final: bool,
+        now: std::time::Instant,
+    ) -> (bool, f32, f32, bool) {
         let dt = now.duration_since(self.last_tick).as_secs_f32().clamp(0.004, 0.08);
         self.last_tick = now;
 
@@ -2947,8 +3011,9 @@ impl HudAnimState {
                 .unwrap_or(now);
             let overlap = self.displayed.len().min(target_chars.len());
             for i in 0..overlap {
+                let cloud = in_cloud_spans(i, cloud_spans);
                 if self.displayed[i].ch != target_chars[i] {
-                    // Preserve `born` so revised words cross-fade smoothly in place while lighting amber.
+                    // Preserve `born` so revised words cross-fade smoothly in place while lighting amber or cloud red.
                     let born = if is_final {
                         settled_stamp
                     } else {
@@ -2958,11 +3023,28 @@ impl HudAnimState {
                     self.displayed[i] = HudChar {
                         ch: target_chars[i],
                         born,
-                        revised: if is_final { settled_stamp } else { now },
+                        revised: if cloud {
+                            now
+                        } else if is_final {
+                            settled_stamp
+                        } else {
+                            now
+                        },
+                        is_cloud: cloud,
+                        cloud_revised: cloud.then_some(now),
                     };
-                } else if is_final {
-                    self.displayed[i].born = settled_stamp;
-                    self.displayed[i].revised = settled_stamp;
+                } else {
+                    if cloud && !self.displayed[i].is_cloud {
+                        self.displayed[i].is_cloud = true;
+                        self.displayed[i].cloud_revised = Some(now);
+                    } else if !cloud && self.displayed[i].is_cloud && !is_final {
+                        self.displayed[i].is_cloud = false;
+                        self.displayed[i].cloud_revised = None;
+                    }
+                    if is_final && !self.displayed[i].is_cloud {
+                        self.displayed[i].born = settled_stamp;
+                        self.displayed[i].revised = settled_stamp;
+                    }
                 }
             }
             if target_chars.len() < self.displayed.len() {
@@ -2995,8 +3077,15 @@ impl HudAnimState {
                 if emit > 0 {
                     let start = self.displayed.len();
                     let stamp = if is_final { settled_stamp } else { now };
-                    for &ch in &target_chars[start..start + emit] {
-                        self.displayed.push(HudChar { ch, born: stamp, revised: stamp });
+                    for (offset, &ch) in target_chars[start..start + emit].iter().enumerate() {
+                        let cloud = in_cloud_spans(start + offset, cloud_spans);
+                        self.displayed.push(HudChar {
+                            ch,
+                            born: stamp,
+                            revised: if cloud { now } else { stamp },
+                            is_cloud: cloud,
+                            cloud_revised: cloud.then_some(now),
+                        });
                     }
                     self.last_pace = now;
                 }
@@ -3005,11 +3094,12 @@ impl HudAnimState {
             }
             has_backlog = target_chars.len() > self.displayed.len();
             any_anim_char = !is_final
-                && self
-                    .displayed
-                    .iter()
-                    .any(|c| now.duration_since(c.revised).as_secs_f32() < HUD_SETTLED_SECS
-                        || now.duration_since(c.born).as_secs_f32() < HUD_FADE_IN_SECS);
+                && self.displayed.iter().any(|c| {
+                    now.duration_since(c.revised).as_secs_f32() < HUD_SETTLED_SECS
+                        || now.duration_since(c.born).as_secs_f32() < HUD_FADE_IN_SECS
+                        || c.cloud_revised
+                            .is_some_and(|cr| now.duration_since(cr).as_secs_f32() < HUD_CLOUD_SETTLED_SECS)
+                });
 
             // 宽度只增不缩（本句内稳住左对齐起点，彻底消灭逗号/纠错带来的整句左右抖动）。
             let est_text_w: f32 = self
@@ -3057,15 +3147,39 @@ impl HudAnimState {
         (self.animating, self.cur_w_dp, self.cur_h_dp, visible)
     }
 
-    /// 返回当前时刻某个字符应当呈现的颜色（RGBA），从暖琥珀平滑冷却为纯白稳态。
+    /// 返回当前时刻某个字符应当呈现的颜色（RGBA）：
+    /// - 普通字符：暖琥珀 (245,198,106) 平滑冷却为暖白 (246,242,234)，定稿瞬间变白；
+    /// - 云端 AI 改写字符：鲜珊瑚红 (255,82,62) 保持 1.25s 后缓冷至柔红，定稿阶段保持鲜红。
     fn char_color(dc: &HudChar, is_final: bool, now: std::time::Instant) -> (f32, f32, f32, f32) {
         if is_final {
+            if dc.is_cloud {
+                return (255.0 / 255.0, 82.0 / 255.0, 62.0 / 255.0, 0.98);
+            }
             return (246.0 / 255.0, 242.0 / 255.0, 234.0 / 255.0, 0.96);
         }
         let born_age = now.duration_since(dc.born).as_secs_f32();
         let fade_p = (born_age / HUD_FADE_IN_SECS).clamp(0.0, 1.0);
         let fade_ease = 1.0 - (1.0 - fade_p).powi(3);
         let alpha = 0.12 + 0.84 * fade_ease;
+
+        if dc.is_cloud {
+            let cr_age = now
+                .duration_since(dc.cloud_revised.unwrap_or(dc.revised))
+                .as_secs_f32();
+            let heat = if cr_age <= HUD_CLOUD_HOLD_SECS {
+                1.0
+            } else if cr_age >= HUD_CLOUD_SETTLED_SECS {
+                0.58
+            } else {
+                let cool_p = (cr_age - HUD_CLOUD_HOLD_SECS) / HUD_CLOUD_COOL_SECS;
+                0.58 + 0.42 * (1.0 - cool_p).powi(2)
+            };
+            // Settled warm-white (246, 242, 234) <-> cloud rewrite coral-red (255, 82, 62)
+            let r = (246.0 + (255.0 - 246.0) * heat) / 255.0;
+            let g = (242.0 + (82.0 - 242.0) * heat) / 255.0;
+            let b = (234.0 + (62.0 - 234.0) * heat) / 255.0;
+            return (r, g, b, alpha.max(0.92 * fade_ease));
+        }
 
         let rev_age = now.duration_since(dc.revised).as_secs_f32();
         let warm = if rev_age <= HUD_TENTATIVE_HOLD_SECS {
@@ -5712,11 +5826,21 @@ mod tests {
     fn hud_anim_streams_smoothly_keeps_width_and_fades_out() {
         let mut hs = HudAnimState::new();
         let t0 = std::time::Instant::now();
-        let (anim1, w1, _, vis1) = hs.tick("你好世界这是一个很长的测试句子用来验证逐字淡入和宽度稳定", false, t0);
+        let (anim1, w1, _, vis1) = hs.tick(
+            "你好世界这是一个很长的测试句子用来验证逐字淡入和宽度稳定",
+            &[],
+            false,
+            t0,
+        );
         assert!(anim1 && vis1);
         assert!(hs.displayed.len() < 26, "should pace instead of dumping entire burst");
         let t1 = t0 + Duration::from_millis(60);
-        let (_, w2, _, _) = hs.tick("你好世界这是一个很长的测试句子用来验证逐字淡入和宽度稳定", false, t1);
+        let (_, w2, _, _) = hs.tick(
+            "你好世界这是一个很长的测试句子用来验证逐字淡入和宽度稳定",
+            &[],
+            false,
+            t1,
+        );
         assert!(w2 >= w1, "width must expand smoothly");
         // Newly added characters start warm amber; after settling >= 0.7s they turn crisp white.
         let c_fresh = HudAnimState::char_color(&hs.displayed[0], false, t0 + Duration::from_millis(10));
@@ -5724,26 +5848,74 @@ mod tests {
         let c_settled = HudAnimState::char_color(&hs.displayed[0], false, t0 + Duration::from_millis(900));
         assert!(c_settled.2 > 0.88, "untouched char should cool to white, got {c_settled:?}");
         // Short revision must NOT shrink card width mid-utterance (prevents horizontal jump)
-        let (_, w3, _, _) = hs.tick("你好", false, t1 + Duration::from_millis(30));
+        let (_, w3, _, _) = hs.tick("你好", &[], false, t1 + Duration::from_millis(30));
         assert!(w3 >= w2, "width must not shrink mid-utterance: {w3} < {w2}");
-        // Final immediately locks all chars white and emits any remaining backlog
-        let (_, _, _, vis_fin) = hs.tick("你好完成", true, t1 + Duration::from_millis(40));
+        // Final immediately locks non-cloud chars white and emits any remaining backlog
+        let (_, _, _, vis_fin) = hs.tick("你好完成", &[], true, t1 + Duration::from_millis(40));
         assert!(vis_fin && hs.is_final && hs.displayed.len() == 4);
         let c_fin = HudAnimState::char_color(&hs.displayed[3], true, t1 + Duration::from_millis(40));
         assert!(c_fin.2 > 0.88, "final char must turn white immediately, got {c_fin:?}");
         // Clear triggers fade-out while staying briefly visible, then settles to idle
-        let (anim_fade, _, _, vis_fade) = hs.tick("", false, t1 + Duration::from_millis(60));
+        let (anim_fade, _, _, vis_fade) = hs.tick("", &[], false, t1 + Duration::from_millis(60));
         assert!(anim_fade && vis_fade);
         assert!(hs.fading_out);
         let mut t = t1 + Duration::from_millis(80);
         for _ in 0..40 {
-            let (a, _, _, v) = hs.tick("", false, t);
+            let (a, _, _, v) = hs.tick("", &[], false, t);
             if !a && !v {
                 return;
             }
             t += Duration::from_millis(40);
         }
         panic!("HudAnimState did not settle to hidden idle after fade-out");
+    }
+
+    #[test]
+    fn hud_anim_cloud_spans_render_red_while_streaming_and_final() {
+        let mut hs = HudAnimState::new();
+        let t0 = std::time::Instant::now();
+        // Stream initial ASR text without cloud rewrite
+        hs.tick("今天天汽很好", &[], false, t0);
+        let mut t = t0;
+        for _ in 0..8 {
+            t += Duration::from_millis(30);
+            hs.tick("今天天汽很好", &[], false, t);
+        }
+        assert_eq!(hs.displayed.len(), 6);
+
+        let local_fresh = HudAnimState::char_color(&hs.displayed[0], false, t0 + Duration::from_millis(40));
+        assert!(local_fresh.1 > 0.65 && local_fresh.2 < 0.65, "normal char starts amber: {local_fresh:?}");
+        let local_settled = HudAnimState::char_color(&hs.displayed[0], false, t0 + Duration::from_millis(1050));
+        assert!(local_settled.2 > 0.88, "normal char settles white: {local_settled:?}");
+
+        // Cloud AI rewrites in place (char 3 changed + chars 2..4 marked as cloud span)
+        let t_cloud = t0 + Duration::from_millis(1100);
+        hs.tick("今天天气很好", &[(2, 4)], false, t_cloud);
+        let cloud_live = HudAnimState::char_color(&hs.displayed[3], false, t_cloud + Duration::from_millis(100));
+        assert!(
+            cloud_live.0 > 0.95 && cloud_live.1 < 0.45 && cloud_live.2 < 0.40,
+            "cloud rewrite char must glow coral-red while speaking: {cloud_live:?}"
+        );
+        let cloud_cooled = HudAnimState::char_color(&hs.displayed[3], false, t_cloud + Duration::from_millis(2500));
+        assert!(
+            cloud_cooled.0 > 0.95 && cloud_cooled.0 - cloud_cooled.2 > 0.35,
+            "cloud rewrite char keeps distinct coral-red tint until release: {cloud_cooled:?}"
+        );
+
+        let t_fin = t_cloud + Duration::from_millis(2600);
+        hs.tick("今天天气很好", &[(2, 4)], true, t_fin);
+        let final_normal = HudAnimState::char_color(&hs.displayed[0], true, t_fin);
+        let final_cloud = HudAnimState::char_color(&hs.displayed[3], true, t_fin);
+        assert!(final_normal.2 > 0.88, "final normal char turns white: {final_normal:?}");
+        assert!(
+            final_cloud.0 > 0.95 && final_cloud.1 < 0.40 && final_cloud.2 < 0.35,
+            "final cloud char stays bright coral-red: {final_cloud:?}"
+        );
+
+        let long_text: String = std::iter::repeat('字').take(270).collect();
+        let (trimmed, shifted) = hud_tail_text_and_spans(&long_text, &[(15, 20), (5, 12)]);
+        assert_eq!(trimmed.chars().count(), 261);
+        assert_eq!(shifted, vec![(6, 11), (1, 3)]);
     }
 
     #[test]

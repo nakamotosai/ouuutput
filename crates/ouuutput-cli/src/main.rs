@@ -433,6 +433,52 @@ impl<'a> Args<'a> {
     }
 }
 
+fn parse_post_rewrite_mode(raw: Option<&str>) -> String {
+    match raw.map(|s| s.trim().to_ascii_lowercase()) {
+        None => "auto".to_string(),
+        Some(s) if s.is_empty() => "auto".to_string(),
+        Some(s) if matches!(s.as_str(), "auto" | "hud" | "off") => s,
+        Some(other) => {
+            eprintln!("[ouuutput] ⚠ 未知配置 post_rewrite={other}，安全回退为 hud（仅 HUD 建议）");
+            "hud".to_string()
+        }
+    }
+}
+
+fn parse_lenient_usize(key: &str, raw: Option<&str>, dflt: usize, lo: usize, hi: usize) -> usize {
+    let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return dflt.clamp(lo, hi);
+    };
+    match v.parse::<usize>() {
+        Ok(n) => n.clamp(lo, hi),
+        Err(_) => {
+            eprintln!("[ouuutput] ⚠ 配置项 {key}={v} 不是有效正整数，回退默认值 {dflt}");
+            dflt.clamp(lo, hi)
+        }
+    }
+}
+
+fn parse_lenient_f64(key: &str, raw: Option<&str>, dflt: f64, lo: f64, hi: f64) -> f64 {
+    let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return dflt.clamp(lo, hi);
+    };
+    match v.parse::<f64>() {
+        Ok(n) if n.is_finite() => n.clamp(lo, hi),
+        _ => {
+            eprintln!("[ouuutput] ⚠ 配置项 {key}={v} 不是有效有限数字，回退默认值 {dflt}");
+            dflt.clamp(lo, hi)
+        }
+    }
+}
+
+fn parse_exe_list(raw: Option<&str>) -> Vec<String> {
+    raw.unwrap_or("")
+        .split([',', ';'])
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 struct Cfg {
     python: PathBuf,
     script: PathBuf,
@@ -484,10 +530,29 @@ struct Cfg {
     rewrite_cloud_key_cmd: String,
     rewrite_cloud_api_key: String,
     auto_learn: bool,
+    /// 贴后云端改写模式：auto | hud | off
+    post_rewrite: String,
+    post_rewrite_max_bs: usize,
+    post_rewrite_max_ratio: f64,
+    post_rewrite_window_ms: u64,
+    post_rewrite_exclude: Vec<String>,
+    post_rewrite_private: Vec<String>,
 }
 
 impl Cfg {
-    fn asr_args(&self) -> Vec<String> {
+    fn effective_post_rewrite(&self, streaming: bool) -> &str {
+        if streaming {
+            "off"
+        } else {
+            self.post_rewrite.as_str()
+        }
+    }
+
+    fn cloud_ready(&self) -> bool {
+        !self.rewrite_cloud_url.trim().is_empty() && !self.rewrite_cloud_model.trim().is_empty()
+    }
+
+    fn asr_args(&self, streaming: bool) -> Vec<String> {
         let is_tiny = self.asr_engine == "tinyasr";
         let threads = if is_tiny { self.threads.max(6) } else { self.threads };
         let mut v = vec![
@@ -559,6 +624,8 @@ impl Cfg {
         v.push(self.rule3.to_string());
         v.push("--rewrite-mode".to_string());
         v.push(self.rewrite_mode.clone());
+        v.push("--post-rewrite".to_string());
+        v.push(self.effective_post_rewrite(streaming).to_string());
         if !self.rewrite_local_model.as_os_str().is_empty() {
             v.push("--rewrite-local-model".to_string());
             v.push(self.rewrite_local_model.display().to_string());
@@ -591,13 +658,18 @@ impl Cfg {
         v
     }
 
-    fn spawn(&self) -> Result<Sidecar> {
+    fn spawn(&self, streaming: bool) -> Result<Sidecar> {
         let extra: Vec<(&str, &str)> = if !self.rewrite_cloud_api_key.is_empty() {
             vec![(self.rewrite_cloud_key_env.as_str(), self.rewrite_cloud_api_key.as_str())]
         } else {
             Vec::new()
         };
-        let mut s = Sidecar::spawn_with_env(&self.python, &self.script, &self.asr_args(), &extra)?;
+        let mut s = Sidecar::spawn_with_env(
+            &self.python,
+            &self.script,
+            &self.asr_args(streaming),
+            &extra,
+        )?;
         s.wait_ready(Duration::from_secs(300))?;
         Ok(s)
     }
@@ -775,6 +847,33 @@ fn cfg(a: &Args) -> Result<Cfg> {
         rewrite_mode = "off".to_string();
     }
 
+    let post_rewrite = parse_post_rewrite_mode(a.s("post_rewrite", "--post-rewrite").as_deref());
+    let post_rewrite_max_bs = parse_lenient_usize(
+        "post_rewrite_max_bs",
+        a.s("post_rewrite_max_bs", "--post-rewrite-max-bs").as_deref(),
+        18,
+        1,
+        64,
+    );
+    let post_rewrite_max_ratio = parse_lenient_f64(
+        "post_rewrite_max_ratio",
+        a.s("post_rewrite_max_ratio", "--post-rewrite-max-ratio").as_deref(),
+        0.60,
+        0.10,
+        1.00,
+    );
+    let post_rewrite_window_ms = parse_lenient_usize(
+        "post_rewrite_window_ms",
+        a.s("post_rewrite_window_ms", "--post-rewrite-window-ms").as_deref(),
+        3000,
+        500,
+        8000,
+    ) as u64;
+    let post_rewrite_exclude =
+        parse_exe_list(a.s("post_rewrite_exclude", "--post-rewrite-exclude").as_deref());
+    let post_rewrite_private =
+        parse_exe_list(a.s("post_rewrite_private", "--post-rewrite-private").as_deref());
+
     Ok(Cfg {
         python,
         script,
@@ -819,6 +918,12 @@ fn cfg(a: &Args) -> Result<Cfg> {
         rewrite_cloud_key_cmd,
         rewrite_cloud_api_key,
         auto_learn: a.b("auto_learn", "--auto-learn", "--no-auto-learn", true),
+        post_rewrite,
+        post_rewrite_max_bs,
+        post_rewrite_max_ratio,
+        post_rewrite_window_ms,
+        post_rewrite_exclude,
+        post_rewrite_private,
         ctx_bias,
         personal_words: None,
         // 上下文偏置的临时热词文件：默认放仓库根下 .ctx_hotwords.txt，由 run 主循环写。
@@ -1268,6 +1373,8 @@ struct Ui<'a> {
     user_ok: bool,
     /// 本句开始时向导处于「第 4 步试说」模式：整句（含迟到的尾部与定稿）只进向导试说框，绝不注入外部应用。
     practice: bool,
+    /// 目标为密码框或隐私名单进程（或配置隐私名单但无法识别进程名）：零留痕（不落日志/控制台/剪贴板/恢复稿）。
+    sensitive: bool,
 }
 
 /// 换句时清理局部状态。中断时须先 abandon，不能把旧的组合串提交给新窗口。
@@ -1337,7 +1444,7 @@ fn handle_msg(m: Msg, wr: &mut inject::StreamWriter, ui: &Ui) -> bool {
     if !ui.focus_ok || !ui.user_ok || (practice && !ui.practice) {
         wr.abandon();
     }
-    let preview = |s: &str| {
+    let preview = |s: &str, cloud_spans: &[(usize, usize)]| {
         if !overlay_enabled() || !ui.focus_ok || !ui.user_ok {
             return;
         }
@@ -1345,32 +1452,58 @@ fn handle_msg(m: Msg, wr: &mut inject::StreamWriter, ui: &Ui) -> bool {
             if overlay_mode() == 1 {
                 o.show_bar(s);
             } else {
-                o.set_hud_text(s);
+                o.set_hud_text_with_cloud(s, cloud_spans);
             }
         }
     };
     let result = match m {
-        Msg::Partial { text, raw, ms: rms } => {
+        Msg::Partial {
+            text,
+            raw,
+            ms: rms,
+            cloud_spans,
+        } => {
             if practice {
                 onboarding::push_speech(false, &text);
                 return false;
             }
             if let Some(l) = ui.log {
-                l.line(&format!("P {ms:6}ms  {text}   [raw] {raw}  ({rms:.1}ms)"));
+                if ui.sensitive {
+                    l.line(&format!("P {ms:6}ms  [sensitive redacted]  ({rms:.1}ms)"));
+                } else if cloud_spans.is_empty() {
+                    l.line(&format!("P {ms:6}ms  {text}   [raw] {raw}  ({rms:.1}ms)"));
+                } else {
+                    l.line(&format!(
+                        "P {ms:6}ms  {text}   [raw] {raw}  [cloud={cloud_spans:?}]  ({rms:.1}ms)"
+                    ));
+                }
             }
             let result = wr.update(&text);
             if wr.preview() || overlay_mode() == 1 {
-                preview(&text);
+                preview(&text, &cloud_spans);
             }
             result
         }
-        Msg::Final { text, raw, reason } => {
+        Msg::Final {
+            text,
+            raw,
+            reason,
+            cloud_spans,
+        } => {
             if practice {
                 onboarding::push_speech(true, &text);
                 return false;
             }
             if let Some(l) = ui.log {
-                l.line(&format!("F {ms:6}ms  ({reason})  {text}   [raw] {raw}"));
+                if ui.sensitive {
+                    l.line(&format!("F {ms:6}ms  ({reason})  [sensitive redacted len={}]", text.chars().count()));
+                } else if cloud_spans.is_empty() {
+                    l.line(&format!("F {ms:6}ms  ({reason})  {text}   [raw] {raw}"));
+                } else {
+                    l.line(&format!(
+                        "F {ms:6}ms  ({reason})  {text}   [raw] {raw}  [cloud={cloud_spans:?}]"
+                    ));
+                }
             }
             let max = ui.max_bs.saturating_mul(4);
             let result = if text.is_empty() {
@@ -1392,7 +1525,11 @@ fn handle_msg(m: Msg, wr: &mut inject::StreamWriter, ui: &Ui) -> bool {
                 } else {
                     "保留之前提交的版本"
                 };
-                println!("[ouuutput] {status} ({reason}): {}", clip(&text, 40));
+                if ui.sensitive {
+                    println!("[ouuutput] {status} ({reason}): [sensitive redacted]");
+                } else {
+                    println!("[ouuutput] {status} ({reason}): {}", clip(&text, 40));
+                }
             }
             result
         }
@@ -1414,6 +1551,77 @@ fn handle_msg(m: Msg, wr: &mut inject::StreamWriter, ui: &Ui) -> bool {
     }
 }
 
+struct DeliveryReceipt {
+    written: bool,
+    base_hud: String,
+    base_injected: String,
+    prefix: String,
+    trailing_space: bool,
+    mode: inject::KeyMode,
+}
+
+fn is_sensitive_target(hwnd: isize, cfg: &Cfg) -> bool {
+    if hwnd == 0 {
+        return !cfg.post_rewrite_private.is_empty();
+    }
+    if inject::is_password_control(hwnd) {
+        return true;
+    }
+    if !cfg.post_rewrite_private.is_empty() {
+        let exe = inject::target_exe(hwnd);
+        // 配置了隐私名单时若无法取得进程名（提权/受保护进程），保守 Fail-Closed 禁联网禁留痕。
+        if exe.trim().is_empty() {
+            return true;
+        }
+        return inject::exe_matches_list(&exe, &cfg.post_rewrite_private);
+    }
+    false
+}
+
+fn replay_sidecar_settings(side: &mut Sidecar, cfg: &Cfg, streaming: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mode = if PUNCT_SPACE.load(Relaxed) { "space" } else { "keep" };
+    let _ = side.send_set("punct_mode", mode.into());
+    let _ = side.send_set("fix_case", FIX_CASE.load(Relaxed).into());
+    let _ = side.send_set("merge_terms", MERGE_TERMS.load(Relaxed).into());
+    let _ = side.send_set("silence_sec", SILENCE_SEC.load(Relaxed).into());
+    let _ = side.send_set("ctx_bias", CTX_BIAS.load(Relaxed).into());
+    let _ = side.send_set("rewrite_mode", cfg.rewrite_mode.clone().into());
+    let _ = side.send_set(
+        "post_rewrite",
+        cfg.effective_post_rewrite(streaming).to_string().into(),
+    );
+}
+
+fn format_ai_suggestion(text: &str, spans: &[(usize, usize)]) -> (String, Vec<(usize, usize)>) {
+    let prefix = "AI 建议 · ";
+    let shift = prefix.chars().count();
+    let shifted = spans.iter().map(|&(s, e)| (s + shift, e + shift)).collect();
+    (format!("{prefix}{text}"), shifted)
+}
+
+fn show_post_rewrite_hud(
+    o: &RunOpts,
+    line: &str,
+    spans: &[(usize, usize)],
+    hold_ms: u64,
+    toast_if_no_overlay: Option<&str>,
+) {
+    if overlay_enabled() {
+        if let Some(hud) = ov_get() {
+            if overlay_mode() == 1 {
+                hud.show_bar(line);
+                hud.hide_after(hold_ms);
+            } else {
+                hud.set_hud_final_with_cloud(line, spans);
+                hud.clear_hud_after(hold_ms);
+            }
+        }
+    } else if let Some(msg) = toast_if_no_overlay {
+        notify_writer(o, msg);
+    }
+}
+
 /// Only the hotkey path owns the clipboard. CLI replay, practice, a cap and
 /// an empty utterance cannot enter the write branch. A lost acknowledgement
 /// must never cause a replay or a second paste.
@@ -1424,12 +1632,14 @@ fn complete_delivery(
     o: &RunOpts,
     hwnd: isize,
     failed: bool,
-    recovered: &mut Option<(Instant, String, bool)>,
-) {
+    sensitive: bool,
+    post_id: Option<u64>,
+    recovered: &mut Option<(Instant, String, bool, Option<u64>)>,
+) -> Option<DeliveryReceipt> {
     if ui.dry || ui.practice || onboarding::capture_mode() != ObCapture::Off {
-        return;
+        return None;
     }
-    let Some(text) = d.take_terminal() else {
+    let Some((text, cloud_spans)) = d.take_terminal_with_spans() else {
         if d.release {
             if overlay_mode() == 1 {
                 ov_hide(&o.overlay);
@@ -1437,18 +1647,23 @@ fn complete_delivery(
                 hud.clear_hud();
             }
         }
-        return;
+        return None;
     };
     let written = !failed
         && !wr.stopped()
         && (!d.release || wr.injected().trim() == text.trim());
-    // 始终保留 120 秒内存恢复稿供托盘「复制识别稿」随时取回；
-    // 正常已上屏时不覆盖用户系统剪贴板，仅在未上屏（切焦/手工打断/投递失败）时自动写入剪贴板兜底。
-    *recovered = Some((Instant::now(), text.clone(), true));
-    let copied = if !written && d.can_copy {
-        tray::copy_recovered(&text).is_ok()
-    } else {
+    // 敏感目标（密码框 / post_rewrite_private）零留痕：不落内存 recovered、不自动写剪贴板。
+    let copied = if sensitive {
         false
+    } else {
+        // 始终保留 120 秒内存恢复稿供托盘「复制识别稿」随时取回；
+        // 正常已上屏时不覆盖用户系统剪贴板，仅在未上屏（切焦/手工打断/投递失败）时自动写入剪贴板兜底。
+        *recovered = Some((Instant::now(), text.clone(), true, post_id));
+        if !written && d.can_copy {
+            tray::copy_recovered(&text).is_ok()
+        } else {
+            false
+        }
     };
     if let Some(l) = &o.log {
         let code = if written {
@@ -1460,28 +1675,46 @@ fn complete_delivery(
         } else {
             "err"
         };
-        l.line(&format!("D output={code} copied={copied}"));
+        l.line(&format!("D output={code} copied={copied} sensitive={sensitive}"));
     }
     let label = delivery::status(written, failed || (!d.release && wr.stopped()), copied);
     if overlay_enabled() {
         if let Some(hud) = ov_get() {
-            let line = if label.is_empty() {
-                text.clone()
+            let (line, final_spans) = if label.is_empty() {
+                (text.clone(), cloud_spans)
             } else {
-                format!("{label}  {text}")
+                let prefix = format!("{label}  ");
+                let shift = prefix.chars().count();
+                let shifted = cloud_spans
+                    .into_iter()
+                    .map(|(s, e)| (s + shift, e + shift))
+                    .collect();
+                (format!("{prefix}{text}"), shifted)
             };
-            let hold = if written { 650 } else { 3200 };
+            let hold = if written {
+                if final_spans.is_empty() { 650 } else { 1450 }
+            } else {
+                3200
+            };
             if overlay_mode() == 1 {
                 hud.show_bar(&line);
                 hud.hide_after(hold);
             } else {
-                hud.set_hud_final(&line);
+                hud.set_hud_final_with_cloud(&line, &final_spans);
                 hud.clear_hud_after(hold);
             }
         }
     } else if !written {
         notify_writer(o, label);
     }
+    Some(DeliveryReceipt {
+        written,
+        base_hud: text,
+        base_injected: wr.injected().to_string(),
+        prefix: wr.prefix().to_string(),
+        trailing_space: wr.trailing_space(),
+        mode: wr.mode(),
+    })
 }
 
 fn notify_writer(o: &RunOpts, text: &str) {
@@ -1541,7 +1774,7 @@ fn close_previous(
     turn: &mut ouuutput_core::asr::Turn,
     wr: &mut inject::StreamWriter,
     ui: &Ui,
-    mut best: Option<(String, String)>,
+    mut best: Option<(String, String, Vec<(usize, usize)>)>,
     capped: bool,
     delivery: &mut Delivery,
 ) -> Option<(String, String, bool)> {
@@ -1557,17 +1790,37 @@ fn close_previous(
             continue;
         };
         match message {
-            Msg::Partial { text, raw, .. } if !capped && !text.is_empty() => {
-                best = Some((text, raw))
+            Msg::Partial {
+                text,
+                raw,
+                cloud_spans,
+                ..
+            } if !capped && !text.is_empty() => {
+                best = Some((text, raw, cloud_spans));
             }
-            Msg::Final { text, raw, reason } if reason == "endpoint" && delivery.release => {
-                delivery.next(Msg::Final {text,raw,reason});
+            Msg::Final {
+                text,
+                raw,
+                reason,
+                cloud_spans,
+            } if reason == "endpoint" && delivery.release => {
+                delivery.next(Msg::Final {
+                    text,
+                    raw,
+                    reason,
+                    cloud_spans,
+                });
                 best = None;
             }
-            Msg::Final { text, raw, reason } => {
+            Msg::Final {
+                text,
+                raw,
+                reason,
+                cloud_spans,
+            } => {
                 finished = reason == "finish";
                 if !text.is_empty() {
-                    best = Some((text, raw));
+                    best = Some((text, raw, cloud_spans));
                 }
                 break;
             }
@@ -1579,20 +1832,48 @@ fn close_previous(
         }
     }
     if finished {
-        let (text,raw)=best.unwrap_or_default();
-        if let Some(Msg::Final {text,raw,reason})=delivery.next(Msg::Final{text,raw,reason:"finish".into()}) {
-            handle_msg(Msg::Final{text:text.clone(),raw:raw.clone(),reason},wr,ui);
-            return Some((text,raw,true));
+        let (text, raw, cloud_spans) = best.unwrap_or_default();
+        if let Some(Msg::Final {
+            text,
+            raw,
+            reason,
+            ..
+        }) = delivery.next(Msg::Final {
+            text,
+            raw,
+            reason: "finish".into(),
+            cloud_spans,
+        }) {
+            handle_msg(
+                Msg::Final {
+                    text: text.clone(),
+                    raw: raw.clone(),
+                    reason,
+                    cloud_spans: Vec::new(),
+                },
+                wr,
+                ui,
+            );
+            return Some((text, raw, true));
         }
         return None;
     }
     // A forced handoff is not a final. Never apply this draft to the new target.
-    if let Some((text, raw)) = &best {
+    if let Some((text, raw, cloud_spans)) = &best {
         if !delivery.release {
-            handle_msg(Msg::Final{text:text.clone(),raw:raw.clone(),reason:"cap".into()},wr,ui);
+            handle_msg(
+                Msg::Final {
+                    text: text.clone(),
+                    raw: raw.clone(),
+                    reason: "cap".into(),
+                    cloud_spans: cloud_spans.clone(),
+                },
+                wr,
+                ui,
+            );
         }
     }
-    best.map(|(text, raw)| (delivery.preview(&text), raw, false))
+    best.map(|(text, raw, _)| (delivery.preview(&text), raw, false))
 }
 // ------------------------------------------------------------------ replay
 fn cmd_replay(args: &[String], a: &Args) -> Result<()> {
@@ -1606,7 +1887,7 @@ fn cmd_replay(args: &[String], a: &Args) -> Result<()> {
     let streaming = a.b("stream", "--stream", "--no-stream", true);
     let max_bs = a.u("max_backspace", "--max-backspace", 8)?;
 
-    let mut side = c.spawn()?;
+    let mut side = c.spawn(streaming)?;
     let samples =
         wav::read_as_pcm16_mono_16k(&path).with_context(|| format!("读取 WAV 失败: {path}"))?;
     println!(
@@ -1622,8 +1903,9 @@ fn cmd_replay(args: &[String], a: &Args) -> Result<()> {
     );
 
     let mut wr = inject::StreamWriter::new(max_bs, streaming);
-    let mut turn = side.begin_turn(1)?;
     let hwnd = if dry { 0 } else { inject::focused_window() };
+    let replay_sensitive = !dry && is_sensitive_target(hwnd, &c);
+    let mut turn = side.begin_turn_with_sensitivity(1, replay_sensitive)?;
     let epoch = hotkey::user_epoch();
     if !dry {
         anyhow::ensure!(side.sequenced, "旧侧车仅支持 --dry-run 回放");
@@ -1639,6 +1921,7 @@ fn cmd_replay(args: &[String], a: &Args) -> Result<()> {
         focus_ok: true,
         user_ok: true,
         practice: false,
+        sensitive: replay_sensitive,
     };
     let mut consume = |m: Msg| -> Result<bool> {
         let finish = matches!(&m,Msg::Final{reason,..} if reason=="finish");
@@ -1681,7 +1964,7 @@ fn cmd_replay(args: &[String], a: &Args) -> Result<()> {
         "[replay] 完成：上屏 {} 字，退格 {} 次，最终屏幕内容 = \"{}\"",
         wr.typed_chars,
         wr.backspaces,
-        wr.injected()
+        if replay_sensitive { "[sensitive redacted]" } else { wr.injected() }
     );
     Ok(())
 }
@@ -1708,7 +1991,7 @@ fn cmd_render(args: &[String], a: &Args) -> Result<()> {
         text.join(" ")
     };
     let c = cfg(a)?;
-    let mut side = c.spawn()?;
+    let mut side = c.spawn(false)?;
     println!(
         "[render] 模型={} 标点={} ITN={}",
         side.model,
@@ -1900,7 +2183,9 @@ fn cmd_config(a: &Args, root: &Path) -> Result<()> {
             false => "常驻预热",
         }
     );
-    println!("sidecar   : {}", c.asr_args().join(" "));
+    let streaming = a.b("stream", "--stream", "--no-stream", false);
+    println!("贴后改写  : {} (max_bs={}, ratio={:.2}, window={}ms)", c.effective_post_rewrite(streaming), c.post_rewrite_max_bs, c.post_rewrite_max_ratio, c.post_rewrite_window_ms);
+    println!("sidecar   : {}", c.asr_args(streaming).join(" "));
     Ok(())
 }
 
@@ -2419,6 +2704,377 @@ fn report_tail(
     );
 }
 
+#[derive(Debug, Clone)]
+struct PostRewriteMsg {
+    post_id: u64,
+    base: String,
+    text: String,
+    cloud_spans: Vec<(usize, usize)>,
+    changed: bool,
+    status: String,
+    ms: f64,
+}
+
+struct PendingPostRewrite {
+    post_id: u64,
+    hwnd: isize,
+    mode: inject::KeyMode,
+    base_hud: String,
+    base_injected: String,
+    prefix: String,
+    trailing_space: bool,
+    user_epoch: u64,
+    key_epoch: u64,
+    trigger_epoch: u64,
+    expected_sel_end: Option<u32>,
+    not_before: Instant,
+    expires_at: Instant,
+    deferred_msg: Option<PostRewriteMsg>,
+}
+
+struct PendingLearn {
+    post_id: u64,
+    before: String,
+    after: String,
+    commit_at: Instant,
+}
+
+fn flush_pending_learn(
+    pending_learn: &mut Option<PendingLearn>,
+    side: &mut Sidecar,
+    o: &RunOpts,
+    side_dead: bool,
+    force: bool,
+) {
+    if side_dead || o.dry || !o.cfg.auto_learn {
+        if side_dead {
+            *pending_learn = None;
+        }
+        return;
+    }
+    let ready = pending_learn
+        .as_ref()
+        .is_some_and(|pl| force || Instant::now() >= pl.commit_at);
+    if !ready {
+        return;
+    }
+    if let Some(pl) = pending_learn.take() {
+        let _ = side.send_learn(&pl.before, &pl.after, "cloud_post");
+        if let Some(l) = &o.log {
+            l.line(&format!(
+                "L cloud_post post_id={} len={}->{}",
+                pl.post_id,
+                pl.before.chars().count(),
+                pl.after.chars().count()
+            ));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_post_rewrite(
+    pending: PendingPostRewrite,
+    msg: PostRewriteMsg,
+    o: &RunOpts,
+    stage: Stage,
+    recording: bool,
+    tail_active: bool,
+    recovered: &mut Option<(Instant, String, bool, Option<u64>)>,
+    last_sent: &mut Option<(Instant, isize, inject::KeyMode, usize, u64, Option<u64>)>,
+    last_gap: &mut Option<(isize, u64)>,
+    pending_snap: &mut Option<(isize, String, u64, Instant, Option<u64>)>,
+    pending_edit: &mut Option<(isize, String, String, u64, Option<u64>)>,
+    history: &mut context::SendHistory,
+    pending_learn: &mut Option<PendingLearn>,
+) {
+    let log_meta = |tier: &str, status: &str, bs: usize, ins: usize| {
+        if let Some(l) = &o.log {
+            l.line(&format!(
+                "P post_id={} tier={} status={} bs={} ins={} ms={:.1} spans={:?}",
+                pending.post_id, tier, status, bs, ins, msg.ms, msg.cloud_spans
+            ));
+        }
+    };
+
+    if o.dry || stage != Stage::Idle || tail_active || recording || onboarding::capture_mode() != ObCapture::Off {
+        log_meta("none", "cancelled_interrupted", 0, 0);
+        return;
+    }
+    if Instant::now() > pending.expires_at {
+        log_meta("none", "cancelled_timeout", 0, 0);
+        return;
+    }
+    if inject::focused_window() != pending.hwnd {
+        log_meta("none", "cancelled_focus", 0, 0);
+        return;
+    }
+    if hotkey::user_epoch() != pending.user_epoch
+        || hotkey::key_epoch() != pending.key_epoch
+        || hotkey::trigger_epoch() != pending.trigger_epoch
+        || inject::modifiers_down()
+    {
+        log_meta("none", "cancelled_user", 0, 0);
+        return;
+    }
+    if is_sensitive_target(pending.hwnd, &o.cfg) {
+        log_meta("none", "cancelled_sensitive", 0, 0);
+        return;
+    }
+
+    let target_injected = inject::format_injection(
+        &pending.prefix,
+        pending.trailing_space,
+        &msg.text,
+        true,
+    );
+    if !inject::valid_text(&pending.base_injected) || !inject::valid_text(&target_injected) {
+        log_meta("none", "verify_failed", 0, 0);
+        return;
+    }
+    if target_injected == pending.base_injected {
+        log_meta("none", "unchanged", 0, 0);
+        return;
+    }
+
+    let mut fallback_hud = |tier: &str, status: &str| {
+        *recovered = Some((Instant::now(), msg.text.clone(), true, Some(pending.post_id)));
+        let (line, shifted) = format_ai_suggestion(&msg.text, &msg.cloud_spans);
+        show_post_rewrite_hud(
+            o,
+            &line,
+            &shifted,
+            2200,
+            Some("AI 建议已放入托盘可复制"),
+        );
+        log_meta(tier, status, 0, 0);
+    };
+
+    let mark_uncertain = |tier: &str,
+                          bs: usize,
+                          ins: usize,
+                          recovered: &mut Option<(Instant, String, bool, Option<u64>)>,
+                          last_sent: &mut Option<(Instant, isize, inject::KeyMode, usize, u64, Option<u64>)>,
+                          last_gap: &mut Option<(isize, u64)>,
+                          pending_snap: &mut Option<(isize, String, u64, Instant, Option<u64>)>,
+                          pending_edit: &mut Option<(isize, String, String, u64, Option<u64>)>| {
+        *last_sent = None;
+        *last_gap = None;
+        *pending_snap = None;
+        *pending_edit = None;
+        *recovered = Some((Instant::now(), msg.text.clone(), true, Some(pending.post_id)));
+        show_post_rewrite_hud(
+            o,
+            "改写未确认完成，新稿已在托盘",
+            &[],
+            2400,
+            Some("改写未确认完成，新稿已在托盘"),
+        );
+        log_meta(tier, "uncertain", bs, ins);
+    };
+
+    let on_patched = |tier: &str,
+                      is_tier1: bool,
+                      bs: usize,
+                      ins: usize,
+                      recovered: &mut Option<(Instant, String, bool, Option<u64>)>,
+                      last_sent: &mut Option<(Instant, isize, inject::KeyMode, usize, u64, Option<u64>)>,
+                      last_gap: &mut Option<(isize, u64)>,
+                      pending_snap: &mut Option<(isize, String, u64, Instant, Option<u64>)>,
+                      pending_edit: &mut Option<(isize, String, String, u64, Option<u64>)>,
+                      history: &mut context::SendHistory,
+                      pending_learn: &mut Option<PendingLearn>| {
+        let trimmed = msg.text.trim().to_string();
+        if let Some((_, del_txt, _, _, pid)) = pending_snap.as_mut() {
+            if *pid == Some(pending.post_id) {
+                if is_tier1 {
+                    *del_txt = trimmed.clone();
+                } else {
+                    *pending_snap = None;
+                }
+            }
+        }
+        if let Some((ehwnd, delivered, before_txt, _, pid)) = pending_edit.as_mut() {
+            if *pid == Some(pending.post_id) {
+                if is_tier1 {
+                    if let Some(snap) = caretctx::read_text_and_sel_for(*ehwnd) {
+                        if !trimmed.is_empty() && snap.text.matches(&trimmed).count() == 1 {
+                            *delivered = trimmed.clone();
+                            *before_txt = snap.text;
+                        } else {
+                            *pending_edit = None;
+                        }
+                    } else {
+                        *pending_edit = None;
+                    }
+                } else {
+                    *pending_edit = None;
+                }
+            }
+        }
+        if let Some((_, _, _, chars, _, pid)) = last_sent.as_mut() {
+            if *pid == Some(pending.post_id) {
+                *chars = target_injected.chars().count();
+            }
+        }
+        *last_gap = target_injected
+            .ends_with(char::is_whitespace)
+            .then_some((pending.hwnd, pending.user_epoch));
+        *recovered = Some((Instant::now(), msg.text.clone(), true, Some(pending.post_id)));
+        let _ = history.replace_last(pending.post_id, &msg.text);
+        if o.cfg.auto_learn {
+            *pending_learn = Some(PendingLearn {
+                post_id: pending.post_id,
+                before: pending.base_hud.clone(),
+                after: msg.text.clone(),
+                commit_at: Instant::now() + Duration::from_secs(8),
+            });
+        }
+        show_post_rewrite_hud(o, &msg.text, &msg.cloud_spans, 1450, None);
+        log_meta(tier, "patched", bs, ins);
+        println!(
+            "[ouuutput] 云端贴后改写完成 ({tier}): {}",
+            clip(&msg.text, 40)
+        );
+    };
+
+    let eff_mode = o.cfg.effective_post_rewrite(o.streaming);
+    let tier = inject::classify_post_rewrite_hwnd(
+        eff_mode,
+        pending.mode,
+        pending.hwnd,
+        &o.cfg.post_rewrite_exclude,
+    );
+
+    match tier {
+        inject::PostRewriteTier::Tier3HudOnly => {
+            fallback_hud("tier3", "hud_only");
+        }
+        inject::PostRewriteTier::Tier1Verified => {
+            if inject::focused_window() != pending.hwnd
+                || hotkey::user_epoch() != pending.user_epoch
+                || hotkey::key_epoch() != pending.key_epoch
+                || hotkey::trigger_epoch() != pending.trigger_epoch
+                || inject::modifiers_down()
+            {
+                log_meta("tier1", "cancelled_user", 0, 0);
+                return;
+            }
+            let cut = inject::common_prefix(&pending.base_injected, &target_injected);
+            let bs = pending.base_injected[cut..].chars().count();
+            let ins = target_injected[cut..].chars().count();
+            match caretctx::replace_edit_range(
+                pending.hwnd,
+                &pending.base_injected,
+                &target_injected,
+                pending.expected_sel_end,
+            ) {
+                caretctx::EditPatchOutcome::Patched => {
+                    on_patched(
+                        "tier1",
+                        true,
+                        bs,
+                        ins,
+                        recovered,
+                        last_sent,
+                        last_gap,
+                        pending_snap,
+                        pending_edit,
+                        history,
+                        pending_learn,
+                    );
+                }
+                caretctx::EditPatchOutcome::VerifyFailed => {
+                    fallback_hud("tier1", "verify_failed");
+                }
+                caretctx::EditPatchOutcome::Uncertain => {
+                    mark_uncertain(
+                        "tier1",
+                        bs,
+                        ins,
+                        recovered,
+                        last_sent,
+                        last_gap,
+                        pending_snap,
+                        pending_edit,
+                    );
+                }
+            }
+        }
+        inject::PostRewriteTier::Tier2Blind => {
+            let cut = inject::common_prefix(&pending.base_injected, &target_injected);
+            let deleted = &pending.base_injected[cut..];
+            let inserted = &target_injected[cut..];
+            let bs = deleted.chars().count();
+            let ins = inserted.chars().count();
+            if let Err(reason) = inject::check_tier2_budget(
+                &pending.base_injected,
+                deleted,
+                o.cfg.post_rewrite_max_bs,
+                o.cfg.post_rewrite_max_ratio,
+            ) {
+                fallback_hud("tier2", reason);
+                return;
+            }
+            if hotkey::trigger_epoch() != pending.trigger_epoch {
+                log_meta("tier2", "cancelled_user", 0, 0);
+                return;
+            }
+            let res = match pending.mode {
+                inject::KeyMode::Keys => inject::send_replace_keys(
+                    pending.hwnd,
+                    pending.user_epoch,
+                    pending.key_epoch,
+                    bs,
+                    inserted,
+                ),
+                inject::KeyMode::WmChar(h) => inject::post_replace_wmchar(
+                    h,
+                    pending.user_epoch,
+                    pending.key_epoch,
+                    bs,
+                    inserted,
+                ),
+                _ => {
+                    fallback_hud("tier3", "hud_only");
+                    return;
+                }
+            };
+            match res {
+                inject::PostPatchOutcome::Patched => {
+                    on_patched(
+                        "tier2",
+                        false,
+                        bs,
+                        ins,
+                        recovered,
+                        last_sent,
+                        last_gap,
+                        pending_snap,
+                        pending_edit,
+                        history,
+                        pending_learn,
+                    );
+                }
+                inject::PostPatchOutcome::CancelledBeforeWrite => {
+                    log_meta("tier2", "cancelled_user", 0, 0);
+                }
+                inject::PostPatchOutcome::Uncertain => {
+                    mark_uncertain(
+                        "tier2",
+                        bs,
+                        ins,
+                        recovered,
+                        last_sent,
+                        last_gap,
+                        pending_snap,
+                        pending_edit,
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn worker(
     rx: mpsc::Receiver<hotkey::HookEvent>,
     mut side: Sidecar,
@@ -2437,10 +3093,15 @@ fn worker(
     let mut turn = ouuutput_core::asr::Turn::default();
     let mut press_epoch = 0u64;
     let mut policy = String::new();
-    let mut recovered: Option<(Instant, String, bool)> = None;
-    let mut last_sent: Option<(Instant, isize, inject::KeyMode, usize, u64)> = None;
-    let mut pending_snap: Option<(isize, String, u64, Instant)> = None;
-    let mut pending_edit: Option<(isize, String, String, u64)> = None;
+    let mut recovered: Option<(Instant, String, bool, Option<u64>)> = None;
+    let mut last_sent: Option<(Instant, isize, inject::KeyMode, usize, u64, Option<u64>)> = None;
+    let mut pending_snap: Option<(isize, String, u64, Instant, Option<u64>)> = None;
+    let mut pending_edit: Option<(isize, String, String, u64, Option<u64>)> = None;
+    let mut pending_post: Option<PendingPostRewrite> = None;
+    let mut pending_learn: Option<PendingLearn> = None;
+    let mut next_post_id: u64 = 1;
+    let mut utterance_pre_sel: Option<u32> = None;
+    let mut last_delivered_target: Option<(isize, Instant)> = None;
     // 收尾硬上限(用户第一诉求):**松手就是说完**,最多再等模型 `final_wait_ms`,
     // 到点就用"当前最好的一版"定稿,不许无限等。
     //
@@ -2457,7 +3118,7 @@ fn worker(
     let mut await_since: Option<Instant> = None;
     // 最后一条 streaming partial = "当前最好的一版"。上限到点就拿它定稿。
     // 只留一条、每句清空,不累积。
-    let mut last_partial: Option<(String, String)> = None;
+    let mut last_partial: Option<(String, String, Vec<(usize, usize)>)> = None;
     // 上限已经触发过(别再触发第二次)。
     let mut cap_fired = false;
     // 语料留存(见 crates/ouuutput-core/src/corpus.rs):落在**和会话日志同一个目录**的
@@ -2516,6 +3177,7 @@ fn worker(
     // No text cache. Only a known trailing separator for the same target + physical input epoch.
     let mut last_gap: Option<(isize, u64)> = None;
     let mut practice_utterance = false;
+    let mut turn_sensitive = false;
     // 【诊断】`OUUUTPUT_DIAG_UNDO_AFTER_MS=800`:每句定稿后自动点一次"收回上一句"。
     // 私有桌面上没有托盘可点,回归靠它驱动。
     let mut diag_undo_at: Option<std::time::Instant> = None;
@@ -2566,11 +3228,17 @@ fn worker(
             stage = Stage::Idle;
             tail = None;
             focus_lost = true;
-            if !o.dry && !practice_utterance {
-                if let Some((best, _)) = last_partial.take().filter(|_| delivery.can_copy) {
-                    recovered = Some((Instant::now(), delivery.preview(&best), false));
+            pending_post = None;
+            pending_learn = None;
+            turn_sensitive |= !o.dry && is_sensitive_target(guard_hwnd, &o.cfg);
+            if !o.dry && !practice_utterance && !turn_sensitive {
+                if let Some((best, _, _)) = last_partial.take().filter(|_| delivery.can_copy) {
+                    recovered = Some((Instant::now(), delivery.preview(&best), false, None));
                 }
+            } else {
+                last_partial = None;
             }
+            turn_sensitive = false;
             wr.abandon();
             cap = None;
             ov_hide(&o.overlay);
@@ -2607,11 +3275,63 @@ fn worker(
             last_sent = None;
             last_gap = None;
         }
+        if onboarding::capture_mode() != ObCapture::Off {
+            if let Some(p) = pending_post.take() {
+                if !side_dead {
+                    let _ = side.cancel_post_rewrite(p.post_id);
+                }
+            }
+        }
+        if let Some(p) = pending_post.as_ref() {
+            if hotkey::trigger_epoch() != p.trigger_epoch {
+                if let Some(cancelled) = pending_post.take() {
+                    if !side_dead {
+                        let _ = side.cancel_post_rewrite(cancelled.post_id);
+                    }
+                    if let Some(l) = &o.log {
+                        l.line(&format!(
+                            "P post_id={} tier=none status=cancelled_user bs=0 ins=0 ms=0.0",
+                            cancelled.post_id
+                        ));
+                    }
+                }
+            } else if Instant::now() > p.expires_at {
+                if let Some(expired) = pending_post.take() {
+                    if let Some(l) = &o.log {
+                        l.line(&format!(
+                            "P post_id={} tier=none status=expired bs=0 ins=0 ms=0.0",
+                            expired.post_id
+                        ));
+                    }
+                }
+            } else if p.deferred_msg.is_some() && Instant::now() >= p.not_before {
+                if let Some(mut ready_p) = pending_post.take() {
+                    if let Some(pm) = ready_p.deferred_msg.take() {
+                        apply_post_rewrite(
+                            ready_p,
+                            pm,
+                            &o,
+                            stage,
+                            recording,
+                            tail.is_some(),
+                            &mut recovered,
+                            &mut last_sent,
+                            &mut last_gap,
+                            &mut pending_snap,
+                            &mut pending_edit,
+                            &mut history,
+                            &mut pending_learn,
+                        );
+                    }
+                }
+            }
+        }
+        flush_pending_learn(&mut pending_learn, &mut side, &o, side_dead, false);
         if WORDS_REQUEST.swap(false, std::sync::atomic::Ordering::SeqCst) && !o.dry {
             if stage == Stage::Idle && onboarding::capture_mode() == ObCapture::Off {
                 let recent = recovered.as_ref()
-                    .filter(|(_, _, complete)| *complete)
-                    .map(|(_, s, _)| s.chars().take(160).collect());
+                    .filter(|(_, _, complete, _)| *complete)
+                    .map(|(_, s, _, _)| s.chars().take(160).collect());
                 ouuutput_core::vocabulary::open(find_root().join(ouuutput_core::vocabulary::FILE), recent);
             } else {
                 notify_writer(&o, "请在识别结束后再打开自定义热词");
@@ -2620,7 +3340,7 @@ fn worker(
         if COPY_REQUEST.swap(false, std::sync::atomic::Ordering::SeqCst) && !o.dry {
             let status = match recovered.as_ref() {
                 _ if stage != Stage::Idle => "识别尚未结束，请稍后再试",
-                Some((_, s, _)) if tray::copy_recovered(s).is_ok() => "已复制最近一段识别稿",
+                Some((_, s, _, _)) if tray::copy_recovered(s).is_ok() => "已复制最近一段识别稿",
                 Some(_) => "暂时无法复制，请重试",
                 None => "没有可复制的识别稿（只在内存保留两分钟）",
             };
@@ -2629,15 +3349,36 @@ fn worker(
         let diag_due = diag_undo_at.is_some_and(|t| Instant::now() >= t);
         if UNDO_REQUEST.swap(false, std::sync::atomic::Ordering::SeqCst) || diag_due {
             diag_undo_at = None;
+            // 撤回不递增 KEY_EPOCH/USER_EPOCH，必须在退格前第一时间取消未完成的贴后改写与延迟学习。
+            if let Some(p) = pending_post.take() {
+                if !side_dead {
+                    let _ = side.cancel_post_rewrite(p.post_id);
+                }
+                if let Some(l) = &o.log {
+                    l.line(&format!(
+                        "P post_id={} tier=none status=cancelled_undo bs=0 ins=0 ms=0.0",
+                        p.post_id
+                    ));
+                }
+            }
             if !o.dry && stage == Stage::Idle {
                 let status = match last_sent.take() {
-                    Some((_, hwnd, mode, chars, key_ep))
+                    Some((_, hwnd, mode, chars, key_ep, sent_pid))
                         if chars > 0
                             && !mode.is_compose()
                             && hotkey::key_epoch() == key_ep
                             && inject::undo_chars(mode, chars, hwnd).is_ok() =>
                     {
                         last_gap = None;
+                        if pending_learn.as_ref().is_some_and(|pl| Some(pl.post_id) == sent_pid) {
+                            pending_learn = None;
+                        }
+                        if pending_snap.as_ref().is_some_and(|(_, _, _, _, pid)| *pid == sent_pid) {
+                            pending_snap = None;
+                        }
+                        if pending_edit.as_ref().is_some_and(|(_, _, _, _, pid)| *pid == sent_pid) {
+                            pending_edit = None;
+                        }
                         "已撤回上一句"
                     }
                     _ => "当前焦点已变化或已有手工输入，未撤回；请在编辑器中手动撤回",
@@ -2646,12 +3387,12 @@ fn worker(
             }
         }
         if !o.dry && o.cfg.auto_learn && stage == Stage::Idle {
-            if pending_snap.as_ref().is_some_and(|(_, _, _, at)| Instant::now() >= *at) {
-                if let Some((ehwnd, del_txt, eepoch, _)) = pending_snap.take() {
-                    if hotkey::user_epoch() == eepoch {
+            if pending_snap.as_ref().is_some_and(|(_, _, _, at, _)| Instant::now() >= *at) {
+                if let Some((ehwnd, del_txt, eepoch, _, snap_pid)) = pending_snap.take() {
+                    if hotkey::user_epoch() == eepoch && !is_sensitive_target(ehwnd, &o.cfg) {
                         if let Some(before_txt) = caretctx::read_text_for(ehwnd) {
-                            if before_txt.contains(&del_txt) {
-                                pending_edit = Some((ehwnd, del_txt, before_txt, eepoch));
+                            if before_txt.matches(&del_txt).count() == 1 {
+                                pending_edit = Some((ehwnd, del_txt, before_txt, eepoch, snap_pid));
                             }
                         }
                     }
@@ -2663,13 +3404,19 @@ fn worker(
             match rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(e) => Some(e),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    flush_pending_learn(&mut pending_learn, &mut side, &o, side_dead, true);
+                    return Ok(());
+                }
             }
         } else {
             match rx.try_recv() {
                 Ok(e) => Some(e),
                 Err(mpsc::TryRecvError::Empty) => None,
-                Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    flush_pending_learn(&mut pending_learn, &mut side, &o, side_dead, true);
+                    return Ok(());
+                }
             }
         };
         match ev {
@@ -2685,18 +3432,14 @@ fn worker(
                 }
                 let mut start = if o.toggle { !recording } else { true };
                 if start && side_dead {
-                    match o.cfg.spawn() {
+                    let cur_rw_idx = REWRITE_MODE_IDX
+                        .load(Ordering::Relaxed)
+                        .min(tray::REWRITE_MODE_CONF.len() - 1);
+                    o.cfg.rewrite_mode = tray::REWRITE_MODE_CONF[cur_rw_idx].to_string();
+                    match o.cfg.spawn(o.streaming) {
                         Ok(s) => {
                             side = s;
-                            // 重启只能读到启动参数，重放托盘里最新的运行时选择。
-                            if o.cfg.personal_words.is_some() {
-                                use std::sync::atomic::Ordering::Relaxed;
-                                let mode = if PUNCT_SPACE.load(Relaxed) { "space" } else { "keep" };
-                                let _ = side.send_set("punct_mode", mode.into());
-                                let _ = side.send_set("fix_case", FIX_CASE.load(Relaxed).into());
-                                let _ = side.send_set("merge_terms", MERGE_TERMS.load(Relaxed).into());
-                                let _ = side.send_set("silence_sec", SILENCE_SEC.load(Relaxed).into());
-                            }
+                            replay_sidecar_settings(&mut side, &o.cfg, o.streaming);
                             side_dead = false;
                             side_fails = 0;
                             let line = format!("[ouuutput] ASR sidecar 已重启: {}", side.model);
@@ -2724,11 +3467,17 @@ fn worker(
                 if start {
                     // Snapshot before closing A: A keeps the old target and context.
                     let pressed = if o.dry { 0 } else { inject::focused_window() };
+                    flush_pending_learn(&mut pending_learn, &mut side, &o, side_dead, true);
+                    if let Some(p) = pending_post.take() {
+                        if !side_dead {
+                            let _ = side.cancel_post_rewrite(p.post_id);
+                        }
+                    }
                     // 上一句如果投递进了原生 Edit/RichEdit 且期间用户动手改过字，
-                    // 非阻塞 diff 一次（30ms 超时、无 UIA、跳过密码框）自动喂给 auto-learned.json。
+                    // 非阻塞 diff 一次（无 UIA、跳过密码框、16384 上限）自动喂给 auto-learned.json。
                     if !o.dry && o.cfg.auto_learn {
-                        if let Some((ehwnd, delivered, before_txt, eepoch)) = pending_edit.take() {
-                            if hotkey::user_epoch() != eepoch {
+                        if let Some((ehwnd, delivered, before_txt, eepoch, _)) = pending_edit.take() {
+                            if hotkey::user_epoch() != eepoch && !is_sensitive_target(ehwnd, &o.cfg) {
                                 if let Some(after_txt) = caretctx::read_text_for(ehwnd) {
                                     if let Some(edited) = caretctx::extract_edited_segment(&before_txt, &delivered, &after_txt) {
                                         let _ = side.send_learn(&delivered, &edited, "user_edit");
@@ -2780,6 +3529,9 @@ fn worker(
                         }
                     }
                     if stage == Stage::AwaitFinal {
+                        let prev_sensitive = practice_utterance
+                            || turn_sensitive
+                            || (!o.dry && is_sensitive_target(guard_hwnd, &o.cfg));
                         let old_ui = Ui {
                             log: o.log.as_ref(),
                             dry: o.dry,
@@ -2788,6 +3540,7 @@ fn worker(
                             focus_ok: !focus_lost && guard_hwnd == pressed,
                             user_ok: !user_interrupted && press_epoch == pressed_epoch,
                             practice: practice_utterance,
+                            sensitive: prev_sensitive,
                         };
                         let result = close_previous(
                             &mut side,
@@ -2798,14 +3551,24 @@ fn worker(
                             cap_fired,
                             &mut delivery,
                         );
-                        complete_delivery(&mut delivery,&wr,&old_ui,&o,guard_hwnd,wr.stopped(),&mut recovered);
+                        let _ = complete_delivery(
+                            &mut delivery,
+                            &wr,
+                            &old_ui,
+                            &o,
+                            guard_hwnd,
+                            wr.stopped(),
+                            prev_sensitive,
+                            None,
+                            &mut recovered,
+                        );
                         last_gap = (!wr.stopped() && wr.injected().ends_with(char::is_whitespace))
                             .then_some((guard_hwnd, press_epoch));
-                        if !o.dry && !practice_utterance {
+                        if !o.dry && !practice_utterance && !prev_sensitive {
                             let (text, raw, done) = result.unwrap_or_default();
                             if !text.is_empty() {
                                 if !done && delivery.can_copy {
-                                    recovered = Some((Instant::now(), text.clone(), false));
+                                    recovered = Some((Instant::now(), text.clone(), false, None));
                                 }
                                 if done {
                                     history.push(if raw.is_empty() { &text } else { &raw });
@@ -2823,6 +3586,7 @@ fn worker(
                     reset_writer(&mut wr);
                     diag_undo_at = None;
                     last_sent = None;
+                    utterance_pre_sel = None;
                     // A quick re-press must not discard A's unconfirmed copy.
                     recording = true;
                     guard_hwnd = pressed;
@@ -2851,6 +3615,9 @@ fn worker(
                             practice_utterance,
                             last_gap.take() == Some((guard_hwnd, press_epoch)),
                         );
+                        if !o.dry && !practice_utterance && !wr.mode().is_compose() {
+                            utterance_pre_sel = caretctx::pre_sel_start_for(guard_hwnd);
+                        }
                     }
                     let mut ctx_ready = false;
                     if !o.dry && !practice_utterance {
@@ -2882,12 +3649,15 @@ fn worker(
                     let can_copy = !o.dry && !practice_utterance && side.sequenced;
                     delivery = Delivery::start(wr.final_only() && !o.dry && !practice_utterance,can_copy)
                         .with_space_mode(PUNCT_SPACE.load(std::sync::atomic::Ordering::Relaxed));
-                    turn = match side.begin_turn(utterances as u64 + 1) {
+                    turn_sensitive =
+                        practice_utterance || (!o.dry && is_sensitive_target(guard_hwnd, &o.cfg));
+                    turn = match side.begin_turn_with_sensitivity(utterances as u64 + 1, turn_sensitive) {
                         Ok(turn) => turn,
                         Err(e) => {
                             eprintln!("[asr] 无法开始新句: {e}");
                             recording = false;
                             stage = Stage::Idle;
+                            turn_sensitive = false;
                             wr.abandon();
                             side_fails = SIDE_WRITE_FAIL_LIMIT;
                             continue;
@@ -2902,7 +3672,7 @@ fn worker(
                     cap_fired = false;
                     cap_waited = None;
                     released_at = None;
-                    if !practice_utterance && !o.dry {
+                    if !practice_utterance && !o.dry && !turn_sensitive {
                         corpus.begin();
                     }
                     utterances += 1;
@@ -3153,6 +3923,13 @@ fn worker(
                     _ => "off",
                 };
                 o.cfg.rewrite_mode = norm.to_string();
+                if norm != "cloud" {
+                    if let Some(p) = pending_post.take() {
+                        if !side_dead {
+                            let _ = side.cancel_post_rewrite(p.post_id);
+                        }
+                    }
+                }
                 let _ = side.send_set("rewrite_mode", serde_json::Value::String(norm.to_string()));
                 continue;
             }
@@ -3189,20 +3966,13 @@ fn worker(
                     o.cfg.asr_engine = next_eng.clone();
                     let cur_rw_idx = REWRITE_MODE_IDX.load(Ordering::Relaxed).min(tray::REWRITE_MODE_CONF.len() - 1);
                     o.cfg.rewrite_mode = tray::REWRITE_MODE_CONF[cur_rw_idx].to_string();
-                    match o.cfg.spawn() {
+                    pending_post = None;
+                    match o.cfg.spawn(o.streaming) {
                         Ok(s) => {
                             side = s;
                             side_dead = false;
                             side_fails = 0;
-                            if o.cfg.personal_words.is_some() {
-                                use std::sync::atomic::Ordering::Relaxed;
-                                let mode = if PUNCT_SPACE.load(Relaxed) { "space" } else { "keep" };
-                                let _ = side.send_set("punct_mode", mode.into());
-                                let _ = side.send_set("fix_case", FIX_CASE.load(Relaxed).into());
-                                let _ = side.send_set("merge_terms", MERGE_TERMS.load(Relaxed).into());
-                                let _ = side.send_set("silence_sec", SILENCE_SEC.load(Relaxed).into());
-                                let _ = side.send_set("ctx_bias", CTX_BIAS.load(Relaxed).into());
-                            }
+                            replay_sidecar_settings(&mut side, &o.cfg, o.streaming);
                             let idx = if next_eng == "tinyasr" { 1 } else { 0 };
                             ASR_ENGINE_IDX.store(idx, Ordering::Relaxed);
                             let name = tray::ASR_ENGINE_NAMES[idx];
@@ -3261,7 +4031,31 @@ fn worker(
             }
         }
         side.drain(&mut buf);
-        for m in turn.accept_batch(buf.drain(..), stage == Stage::AwaitFinal) {
+        let mut post_msgs: Vec<PostRewriteMsg> = Vec::new();
+        let mut turn_msgs: Vec<Msg> = Vec::with_capacity(buf.len());
+        for m in buf.drain(..) {
+            match m {
+                Msg::PostRewrite {
+                    post_id,
+                    base,
+                    text,
+                    cloud_spans,
+                    changed,
+                    status,
+                    ms,
+                } => post_msgs.push(PostRewriteMsg {
+                    post_id,
+                    base,
+                    text,
+                    cloud_spans,
+                    changed,
+                    status,
+                    ms,
+                }),
+                other => turn_msgs.push(other),
+            }
+        }
+        for m in turn.accept_batch(turn_msgs, stage == Stage::AwaitFinal) {
             if stage == Stage::Idle {
                 continue;
             }
@@ -3271,10 +4065,16 @@ fn worker(
             // Pause markers are not a user release. Keep one field binding
             // and aggregate all segments, including a trailing empty finish.
             let segment = matches!(&m,Msg::Final {reason,..} if reason=="endpoint");
-            if let Msg::Partial { text, raw, .. } = &m {
+            if let Msg::Partial {
+                text,
+                raw,
+                cloud_spans,
+                ..
+            } = &m
+            {
                 last_text_at = Instant::now();
                 if !text.is_empty() {
-                    last_partial = Some((text.clone(), raw.clone()));
+                    last_partial = Some((text.clone(), raw.clone(), cloud_spans.clone()));
                     last_sent = None;
                 }
             }
@@ -3288,6 +4088,8 @@ fn worker(
             let is_final_finish = matches!(&m, Msg::Final { reason, .. } if reason == "finish");
             let is_final_endpoint = matches!(&m, Msg::Final { reason, .. } if reason == "endpoint");
 
+            turn_sensitive |= !o.dry && is_sensitive_target(guard_hwnd, &o.cfg);
+            let sensitive = practice_utterance || turn_sensitive;
             let ui = Ui {
                 log: o.log.as_ref(),
                 dry: o.dry,
@@ -3296,22 +4098,47 @@ fn worker(
                 focus_ok: !focus_lost,
                 user_ok: !user_interrupted,
                 practice: practice_utterance,
+                sensitive,
             };
             // Deliver before optional disk I/O, never after a slow corpus flush.
             let nonempty_final = matches!(&m,Msg::Final{text,..} if !text.is_empty());
             let uncertain = wr.mode() == inject::KeyMode::Tsf;
             let failed = handle_msg(m.clone(), &mut wr, &ui);
+            let cur_post_id = if is_final_finish {
+                let id = next_post_id;
+                next_post_id = next_post_id.wrapping_add(1).max(1);
+                Some(id)
+            } else {
+                None
+            };
+            let mut finish_receipt: Option<DeliveryReceipt> = None;
             if is_final_finish {
-                let delivered_snap = if !failed && !wr.stopped() && !o.dry && !practice_utterance {
+                let delivered_snap = if !failed && !wr.stopped() && !o.dry && !practice_utterance && !sensitive {
                     let s = wr.injected().trim().to_string();
                     (!s.is_empty()).then_some(s)
                 } else {
                     None
                 };
-                complete_delivery(&mut delivery,&wr,&ui,&o,guard_hwnd,failed,&mut recovered);
-                pending_snap = if o.cfg.auto_learn {
+                finish_receipt = complete_delivery(
+                    &mut delivery,
+                    &wr,
+                    &ui,
+                    &o,
+                    guard_hwnd,
+                    failed,
+                    sensitive,
+                    cur_post_id,
+                    &mut recovered,
+                );
+                pending_snap = if o.cfg.auto_learn && !sensitive {
                     delivered_snap.map(|del_txt| {
-                        (guard_hwnd, del_txt, hotkey::user_epoch(), Instant::now() + Duration::from_millis(120))
+                        (
+                            guard_hwnd,
+                            del_txt,
+                            hotkey::user_epoch(),
+                            Instant::now() + Duration::from_millis(120),
+                            cur_post_id,
+                        )
                     })
                 } else {
                     None
@@ -3321,9 +4148,10 @@ fn worker(
             // 渲染层做过标点/空格整形，拿来抽术语反而更脏）。要在 handle_msg 之前取。
             if !practice_utterance
                 && !o.dry
+                && !sensitive
                 && onboarding::capture_mode() != ObCapture::SpeechPractice
             {
-                if let Msg::Final { text, raw, reason } = &m {
+                if let Msg::Final { text, raw, reason, .. } = &m {
                     // cap 是"先打上屏的那一版",不是这一句的终稿:别让它进上下文偏置历史
                     // (否则同一句会进两次,抽术语时算重)。
                     if reason != "cap" {
@@ -3332,7 +4160,7 @@ fn worker(
                         } else {
                             raw.as_str()
                         };
-                        history.push(rec);
+                        history.push_with_id(cur_post_id, rec);
                     }
                     // 语料:一句一份(音频在 send_frame 那边攒好了,这里收口)。
                     // 只在真定稿(`finish`)时写 —— cap 那次不是终稿,写了就会一句两份。
@@ -3374,15 +4202,18 @@ fn worker(
                 stage = Stage::Idle;
                 wr.abandon();
                 ov_hide(&o.overlay);
-                if !o.dry && !practice_utterance {
-                    if let Some((text, raw)) = last_partial.take().filter(|_| delivery.can_copy) {
-                        recovered = Some((Instant::now(), delivery.preview(&text), false));
+                if !o.dry && !practice_utterance && !sensitive {
+                    if let Some((text, raw, _)) = last_partial.take().filter(|_| delivery.can_copy) {
+                        recovered = Some((Instant::now(), delivery.preview(&text), false, None));
                         let _ = corpus
                             .finish(serde_json::json!({"text":text,"raw":raw,"reason":"error"}));
                     }
                     notify_writer(&o, "识别中止，未重发；可在托盘复制最近识别稿");
+                } else {
+                    last_partial = None;
                 }
                 practice_utterance = false;
+                turn_sensitive = false;
             } else if is_final_finish || is_final_endpoint {
                 if !o.dry
                     && !practice_utterance
@@ -3399,6 +4230,7 @@ fn worker(
                             wr.mode(),
                             chars,
                             hotkey::key_epoch(),
+                            cur_post_id,
                         ));
                     }
                 }
@@ -3418,10 +4250,83 @@ fn worker(
                             practice_utterance,
                             last_gap.take() == Some((guard_hwnd, press_epoch)),
                         );
+                        utterance_pre_sel = None;
                     }
                     cap_fired = false;
                     await_since = None;
                 } else {
+                    let prev_delivery_for_same_hwnd_recent = last_delivered_target
+                        .is_some_and(|(h, at)| h == guard_hwnd && at.elapsed() < Duration::from_millis(100));
+                    if let (Some(pid), Some(rcpt)) = (cur_post_id, finish_receipt.take()) {
+                        if rcpt.written && guard_hwnd != 0 {
+                            last_delivered_target = Some((guard_hwnd, Instant::now()));
+                        }
+                        let post_allowed = !o.dry
+                            && !practice_utterance
+                            && !sensitive
+                            && !failed
+                            && !wr.stopped()
+                            && rcpt.written
+                            && onboarding::capture_mode() == ObCapture::Off
+                            && side.sequenced
+                            && !side_dead
+                            && guard_hwnd != 0
+                            && !o.streaming
+                            && delivery.release
+                            && o.cfg.rewrite_mode == "cloud"
+                            && o.cfg.effective_post_rewrite(o.streaming) != "off"
+                            && o.cfg.cloud_ready()
+                            && !rcpt.base_hud.is_empty();
+                        if post_allowed {
+                            let cls = inject::target_class(guard_hwnd);
+                            let expected_sel_end = if rcpt.mode == inject::KeyMode::Keys
+                                && !prev_delivery_for_same_hwnd_recent
+                                && caretctx::supports_context(&cls)
+                            {
+                                utterance_pre_sel.and_then(|pre| {
+                                    let rich = !cls.eq_ignore_ascii_case("edit");
+                                    let add = caretctx::utf16_len_in_control(&rcpt.base_injected, rich) as u32;
+                                    pre.checked_add(add)
+                                })
+                            } else {
+                                None
+                            };
+                            let now = Instant::now();
+                            let not_before = if matches!(rcpt.mode, inject::KeyMode::WmChar(_)) {
+                                now + Duration::from_millis(60)
+                            } else {
+                                now
+                            };
+                            let expires_at = now + Duration::from_millis(o.cfg.post_rewrite_window_ms);
+                            let ctx_key = format!(
+                                "{:#x}:{}:{}",
+                                guard_hwnd,
+                                inject::target_pid(guard_hwnd),
+                                cls
+                            );
+                            let base_hud_send = rcpt.base_hud.clone();
+                            pending_post = Some(PendingPostRewrite {
+                                post_id: pid,
+                                hwnd: guard_hwnd,
+                                mode: rcpt.mode,
+                                base_hud: rcpt.base_hud,
+                                base_injected: rcpt.base_injected,
+                                prefix: rcpt.prefix,
+                                trailing_space: rcpt.trailing_space,
+                                user_epoch: hotkey::user_epoch(),
+                                key_epoch: hotkey::key_epoch(),
+                                trigger_epoch: hotkey::trigger_epoch(),
+                                expected_sel_end,
+                                not_before,
+                                expires_at,
+                                deferred_msg: None,
+                            });
+                            if let Err(e) = side.rewrite_after_commit(pid, &base_hud_send, &ctx_key) {
+                                pending_post = None;
+                                eprintln!("[asr] 发送 rewrite_after_commit 失败: {e}");
+                            }
+                        }
+                    }
                     wr.abandon();
                     reset_writer(&mut wr);
                     if !o.dry && !practice_utterance && last_sent.is_some() {
@@ -3430,12 +4335,55 @@ fn worker(
                     }
                     stage = Stage::Idle;
                     practice_utterance = false;
+                    turn_sensitive = false;
                 }
+            }
+        }
+        for pm in post_msgs {
+            let matches_pending = pending_post
+                .as_ref()
+                .is_some_and(|p| p.post_id == pm.post_id && p.base_hud == pm.base);
+            if !matches_pending {
+                continue;
+            }
+            if pm.status != "ok" || !pm.changed || pm.text == pm.base {
+                if let Some(p) = pending_post.take() {
+                    if let Some(l) = &o.log {
+                        l.line(&format!(
+                            "P post_id={} tier=none status={} changed=false ms={:.1}",
+                            p.post_id, pm.status, pm.ms
+                        ));
+                    }
+                }
+                continue;
+            }
+            if let Some(p) = pending_post.as_mut() {
+                if Instant::now() < p.not_before {
+                    p.deferred_msg = Some(pm);
+                    continue;
+                }
+            }
+            if let Some(ready_p) = pending_post.take() {
+                apply_post_rewrite(
+                    ready_p,
+                    pm,
+                    &o,
+                    stage,
+                    recording,
+                    tail.is_some(),
+                    &mut recovered,
+                    &mut last_sent,
+                    &mut last_gap,
+                    &mut pending_snap,
+                    &mut pending_edit,
+                    &mut history,
+                    &mut pending_learn,
+                );
             }
         }
         // Only the ASR sidecar produces wire finals. Decide on a provisional
         // handoff after consuming that turn's queued events, not before.
-        if let Some((waited, text, raw)) = cap_due(
+        if let Some((waited, text, raw, cloud_spans)) = cap_due(
             stage,
             cap_fired,
             final_wait_ms,
@@ -3450,6 +4398,8 @@ fn worker(
             }
             cap_fired = true;
             cap_waited = Some(waited);
+            turn_sensitive |= !o.dry && is_sensitive_target(guard_hwnd, &o.cfg);
+            let cap_sensitive = practice_utterance || turn_sensitive;
             let ui = Ui {
                 log: o.log.as_ref(),
                 dry: o.dry,
@@ -3458,15 +4408,17 @@ fn worker(
                 focus_ok: !focus_lost,
                 user_ok: !user_interrupted,
                 practice: practice_utterance,
+                sensitive: cap_sensitive,
             };
-            if !o.dry && !practice_utterance && delivery.can_copy {
-                recovered = Some((Instant::now(), text.clone(), false));
+            if !o.dry && !practice_utterance && delivery.can_copy && !cap_sensitive {
+                recovered = Some((Instant::now(), text.clone(), false, None));
             }
             handle_msg(
                 Msg::Final {
                     text,
                     raw,
                     reason: "cap".into(),
+                    cloud_spans,
                 },
                 &mut wr,
                 &ui,
@@ -3480,17 +4432,17 @@ fn cap_due(
     already: bool,
     limit: u128,
     elapsed: Option<u128>,
-    best: Option<&(String, String)>,
-) -> Option<(u128, String, String)> {
+    best: Option<&(String, String, Vec<(usize, usize)>)>,
+) -> Option<(u128, String, String, Vec<(usize, usize)>)> {
     let waited = elapsed?;
     if stage != Stage::AwaitFinal || already || limit == 0 || waited < limit {
         return None;
     }
-    let (text, raw) = best?;
+    let (text, raw, cloud_spans) = best?;
     if text.is_empty() {
         return None;
     }
-    Some((waited, text.clone(), raw.clone()))
+    Some((waited, text.clone(), raw.clone(), cloud_spans.clone()))
 }
 
 /// 尾巴参数（run 和 config 都用它，保证两边说的是一回事）。
@@ -4117,7 +5069,7 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
     const BOX_W: usize = 73;
     let rule = "─".repeat(BOX_W);
     println!("┌{rule}┐");
-    println!("│{}│", pad_display("  ouuutput 输入法 · 全离线", BOX_W));
+    println!("│{}│", pad_display("  ouuutput 输入法 · 本地优先", BOX_W));
     println!(
         "│{}│",
         pad_display(&format!("  按住【{}】说话，松开即上屏", trigger.label()), BOX_W)
@@ -4151,7 +5103,7 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
     };
 
     ov_put(overlay.clone());
-    let side = c.spawn()?;
+    let side = c.spawn(streaming)?;
     println!("[ouuutput] ASR 就绪: {} ({})", side.model, side.decoding);
     if let Some(ov) = &overlay {
         ov.show("就绪 · 按住热键说话", "");
@@ -5482,12 +6434,14 @@ mod revision_tests {
                 text: s.into(),
                 raw: s.into(),
                 ms: 0.,
+                cloud_spans: Vec::new(),
             }
         } else {
             Msg::Final {
                 text: s.into(),
                 raw: s.into(),
                 reason: reason.into(),
+                cloud_spans: Vec::new(),
             }
         };
         assert!(!handle_msg(m, w, ui));
@@ -5501,6 +6455,7 @@ mod revision_tests {
             focus_ok: true,
             user_ok: true,
             practice: false,
+            sensitive: false,
         }
     }
     #[test]
@@ -5623,7 +6578,7 @@ mod revision_tests {
 
     #[test]
     fn timeout_is_considered_only_after_wire_finals() {
-        let p = ("本句".to_owned(), "".to_owned());
+        let p = ("本句".to_owned(), "".to_owned(), Vec::new());
         assert!(cap_due(Stage::AwaitFinal, false, 1200, Some(1201), Some(&p)).is_some());
         assert!(cap_due(Stage::Idle, false, 1200, Some(1201), Some(&p)).is_none());
         assert!(cap_due(Stage::Recording, false, 1200, Some(1201), Some(&p)).is_none());
@@ -5643,5 +6598,142 @@ mod revision_tests {
         );
         assert_eq!(parse(&["--model-dir".into(), "other".into()]), 480);
         assert_eq!(parse(&["--tail-pad-ms".into(), "320".into()]), 320);
+    }
+
+    #[test]
+    fn post_rewrite_config_parsing_and_streaming_override() {
+        assert_eq!(parse_post_rewrite_mode(None), "auto");
+        assert_eq!(parse_post_rewrite_mode(Some("")), "auto");
+        assert_eq!(parse_post_rewrite_mode(Some("AUTO")), "auto");
+        assert_eq!(parse_post_rewrite_mode(Some("HUD")), "hud");
+        assert_eq!(parse_post_rewrite_mode(Some("off")), "off");
+        assert_eq!(parse_post_rewrite_mode(Some("bogus")), "hud");
+
+        assert_eq!(parse_lenient_usize("k", Some("80"), 18, 1, 64), 64);
+        assert_eq!(parse_lenient_usize("k", Some("0"), 18, 1, 64), 1);
+        assert_eq!(parse_lenient_usize("k", Some("not-a-num"), 18, 1, 64), 18);
+
+        assert!((parse_lenient_f64("k", Some("NaN"), 0.6, 0.1, 1.0) - 0.6).abs() < 1e-9);
+        assert!((parse_lenient_f64("k", Some("inf"), 0.6, 0.1, 1.0) - 0.6).abs() < 1e-9);
+        assert!((parse_lenient_f64("k", Some("2.0"), 0.6, 0.1, 1.0) - 1.0).abs() < 1e-9);
+        assert!((parse_lenient_f64("k", Some("0.01"), 0.6, 0.1, 1.0) - 0.1).abs() < 1e-9);
+
+        let exes = parse_exe_list(Some("1Password.exe,  KeePass.exe ; bitwarden.exe "));
+        assert_eq!(exes, vec!["1password.exe", "keepass.exe", "bitwarden.exe"]);
+
+        let (line, spans) = format_ai_suggestion("你好流式输出", &[(2, 6)]);
+        assert_eq!(line, "AI 建议 · 你好流式输出");
+        assert_eq!("AI 建议 · ".chars().count(), 8);
+        assert_eq!(spans, vec![(10, 14)]);
+        let chars: Vec<char> = line.chars().collect();
+        let hi: String = chars[spans[0].0..spans[0].1].iter().collect();
+        assert_eq!(hi, "流式输出");
+    }
+
+    #[test]
+    fn post_rewrite_cfg_effective_mode_and_asr_args() {
+        let st = Settings::default();
+        let cli: Vec<String> = vec![
+            "--rewrite-mode".into(),
+            "cloud".into(),
+            "--rewrite-cloud-url".into(),
+            "https://api.example.com/v1/chat/completions".into(),
+            "--rewrite-cloud-model".into(),
+            "gpt-4o-mini".into(),
+            "--post-rewrite".into(),
+            "auto".into(),
+            "--post-rewrite-window-ms".into(),
+            "99999".into(),
+        ];
+        let a = Args { cli: &cli, st: &st };
+        let c = cfg(&a).expect("cfg should build");
+        assert!(c.cloud_ready());
+        assert_eq!(c.post_rewrite, "auto");
+        assert_eq!(c.post_rewrite_window_ms, 8000);
+        assert_eq!(c.effective_post_rewrite(false), "auto");
+        assert_eq!(c.effective_post_rewrite(true), "off");
+        let args_hud = c.asr_args(false);
+        assert!(args_hud.windows(2).any(|w| w == ["--post-rewrite", "auto"]));
+        let args_stream = c.asr_args(true);
+        assert!(args_stream.windows(2).any(|w| w == ["--post-rewrite", "off"]));
+    }
+
+    #[test]
+    fn post_rewrite_complete_delivery_receipt_and_sensitive_zero_trace() {
+        let mut delivery = Delivery::start(true, true);
+        let mut w = inject::StreamWriter::new(8, false);
+        w.set_mode(inject::KeyMode::WmChar(0));
+        w.set_prefix(" ");
+        w.set_trailing_space(true);
+        let m = Msg::Final {
+            text: "测试流逝输出".into(),
+            raw: "测试流逝输出".into(),
+            reason: "finish".into(),
+            cloud_spans: Vec::new(),
+        };
+        assert!(delivery.next(m.clone()).is_some());
+        assert!(!handle_msg(m, &mut w, &ui(false)));
+
+        let st = Settings::default();
+        let empty: Vec<String> = Vec::new();
+        let a = Args { cli: &empty, st: &st };
+        let opts = RunOpts {
+            cfg: cfg(&a).expect("default cfg"),
+            device: None,
+            max_backspace: 8,
+            streaming: false,
+            toggle: false,
+            dry: false,
+            log: None,
+            ime_wmchar: "auto".into(),
+            tail: TailCfg {
+                min_ms: 200,
+                max_ms: 1200,
+                quiet_ms: 250,
+                pad_ms: 480,
+                rms: 0.012,
+            },
+            feed: None,
+            feed_release: None,
+            feed_restart: false,
+            ctx_hotwords: None,
+            overlay: None,
+            notify: None,
+            focus_guard: false,
+            lazy_mic: false,
+        };
+
+        // Non-sensitive: receipt returned, recovered populated with post_id
+        let mut rec = None;
+        let rcpt = complete_delivery(&mut delivery, &w, &ui(false), &opts, 0, false, false, Some(42), &mut rec);
+        let rcpt = rcpt.expect("should return receipt");
+        assert!(rcpt.written);
+        assert_eq!(rcpt.base_hud, "测试流逝输出");
+        assert_eq!(rcpt.base_injected, " 测试流逝输出 ");
+        assert_eq!(rcpt.prefix, " ");
+        assert!(rcpt.trailing_space);
+        assert_eq!(rec.as_ref().map(|r| (r.1.as_str(), r.2, r.3)), Some(("测试流逝输出", true, Some(42))));
+
+        // Sensitive: recovered stays None (zero trace)
+        let mut delivery2 = Delivery::start(true, true);
+        let m2 = Msg::Final {
+            text: "密码123".into(),
+            raw: "密码123".into(),
+            reason: "finish".into(),
+            cloud_spans: Vec::new(),
+        };
+        assert!(delivery2.next(m2.clone()).is_some());
+        let mut w2 = inject::StreamWriter::new(8, false);
+        w2.set_mode(inject::KeyMode::WmChar(0));
+        assert!(!handle_msg(m2, &mut w2, &ui(false)));
+        let mut rec2 = None;
+        let _ = complete_delivery(&mut delivery2, &w2, &ui(false), &opts, 0, false, true, Some(43), &mut rec2);
+        assert!(rec2.is_none());
+
+        // Fail-Closed when post_rewrite_private is configured and hwnd == 0.
+        assert!(!is_sensitive_target(0, &opts.cfg));
+        let mut priv_cfg = opts.cfg;
+        priv_cfg.post_rewrite_private = vec!["1password.exe".into()];
+        assert!(is_sensitive_target(0, &priv_cfg));
     }
 }

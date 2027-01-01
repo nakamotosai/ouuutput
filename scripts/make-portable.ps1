@@ -87,13 +87,13 @@ foreach ($f in @("LICENSE", "THIRD_PARTY_NOTICES.md", "ouuutput.conf.example")) 
 }
 
 # ---------------------------------------------------------------- tools ------
-# Only the modules the sidecar imports plus the caret-context probe.
+# All runtime modules and data files imported by the sidecar plus the caret-context probe.
 $Tools = Join-Path $Dist "tools"
 New-Item -ItemType Directory -Force $Tools | Out-Null
-foreach ($f in @("asr_sidecar.py", "itn.py", "polish.py", "repair.py", "textfix.py", "xasr_vocab.py", "ctx_probe.py")) {
+foreach ($f in @("asr_sidecar.py", "auto_learn.py", "ctx_probe.py", "itn.py", "pinyin_8105.txt", "pinyin_fuzzy.py", "polish.py", "repair.py", "semantic_rewrite.py", "textfix.py", "xasr_vocab.py")) {
     $src = Join-Path $Root "tools\$f"
     if (Test-Path $src) { Copy-Item $src $Tools }
-    else { Write-Warning "missing tools\$f" }
+    else { throw "missing required tools\$f" }
 }
 
 # ---------------------------------------------------------------- models -----
@@ -262,13 +262,15 @@ exit /b 1
 
 # ---------------------------------------------------------------- README -----
 Write-AsciiCrLf (Join-Path $Dist "README.txt") @"
-ouuutput $Version - local Windows voice input (no network at runtime)
+ouuutput $Version - local-first Windows voice input (offline by default)
 
   1. Unzip anywhere. No installer needed.
   2. Double-click ouuutput.exe or start.bat (use run.bat to keep a console window).
   3. Put the caret somewhere that accepts text (Notepad, browser, WeChat...).
   4. Hold Right Ctrl, speak, release. Live revisions appear in the floating HUD
      alongside the halo animation, then deliver in one shot on release.
+     (Local revisions highlight in amber; optional cloud rewrites highlight in red
+     and apply post-paste async replacement on supported apps via post_rewrite = auto.)
   5. Quit: right-click the tray icon -> Exit.
 
 Custom hotwords: right-click the tray icon and select the visible hotword
@@ -276,17 +278,22 @@ button in the main panel. Add one correct term per line (e.g. Claude);
 remove a line and save to undo. Plain words are soft hints. Explicit local
 correction: cloud -> Claude. Exception: !cloud storage. No blanket replacement
 unless the user explicitly enters a correction rule.
-Keep personal-words.txt private. Old sessions are not training data.
+Keep personal-words.txt and auto-learned.json private. Old sessions are not training data.
 
-Audio retention is off unless OUUUTPUT_CORPUS=on. Session text logs
-can contain raw and recognized text. Pass --no-log to disable both.
+Privacy & optional cloud rewrite:
+  ASR and punctuation run 100% locally offline by default. Optional cloud
+  semantic rewrite (rewrite_mode = cloud) runs only when explicitly configured
+  by the user, and never triggers inside password fields or post_rewrite_private
+  apps (no history, clipboard fallback, or corpus is retained there).
+  Audio retention is off unless OUUUTPUT_CORPUS=on. Session text logs can
+  contain raw and recognized text. Pass --no-log to disable both.
 
 Supported languages:
   Chinese and English (zh-en) only. Other languages (such as Japanese) are not
   supported by the bundled model.
 
 The ASR model (~160 MB) and a private Python runtime are bundled, so nothing
-is downloaded on first run and nothing leaves the machine.
+is downloaded on first run and nothing leaves the machine by default.
 
 Models: X-ASR-zh-en 160 ms and FunASR CT-Punc. Model weights
 are NOT covered by the application's MIT license - see

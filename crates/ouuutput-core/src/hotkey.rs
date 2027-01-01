@@ -227,7 +227,9 @@ static USER_EPOCH: AtomicU64 = AtomicU64::new(0);
 // A tray click should not itself invalidate Undo. Typing something manually,
 // even if the editor later restores exactly the same string, must do so.
 static KEY_EPOCH: AtomicU64 = AtomicU64::new(0);
+static TRIGGER_EPOCH: AtomicU64 = AtomicU64::new(0);
 pub fn key_epoch() -> u64 { KEY_EPOCH.load(Ordering::Acquire) }
+pub fn trigger_epoch() -> u64 { TRIGGER_EPOCH.load(Ordering::Acquire) }
 
 /// Physical edits, including two keydowns in the same millisecond, invalidate a live span.
 pub fn user_epoch() -> u64 {
@@ -290,6 +292,8 @@ fn feed(is_down: bool) -> bool {
         if KEY_DOWN.swap(true, Ordering::Relaxed) {
             return true;
         }
+        // 鼠标侧键不会递增 USER_EPOCH/KEY_EPOCH，独立递增触发代数以阻断迟到的贴后改写。
+        TRIGGER_EPOCH.fetch_add(1, Ordering::Release);
         HookEvent::Down { epoch: user_epoch() }
     } else {
         if !KEY_DOWN.swap(false, Ordering::Relaxed) {

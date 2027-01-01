@@ -21,7 +21,6 @@ import re
 import subprocess
 import sys
 import tempfile
-import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -47,8 +46,13 @@ def _find_secrets_manager() -> Path | None:
     if env_path:
         p = Path(env_path)
         return p if p.is_file() else None
-    candidate = Path.home() / ".omp" / "agent" / "scripts" / "secrets_manager.py"
-    return candidate if candidate.is_file() else None
+    for candidate in (
+        Path(r"F:\claude-ops\scripts\secrets_manager.py"),
+        Path.home() / ".omp" / "agent" / "scripts" / "secrets_manager.py",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 def _read_secret(category: str, key: str) -> str:
@@ -56,7 +60,7 @@ def _read_secret(category: str, key: str) -> str:
     if not sm:
         return ""
     proc = subprocess.run(
-        [sys.executable, str(sm), "read", category, key],
+        [sys.executable, str(sm), "read_full", category, key],
         capture_output=True,
         text=True,
         timeout=20,

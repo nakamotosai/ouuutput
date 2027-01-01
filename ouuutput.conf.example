@@ -248,6 +248,31 @@ hotkey = rightctrl
 # rewrite_cloud_model = gpt-4o-mini
 # rewrite_cloud_key_env = OUUUTPUT_REWRITE_API_KEY
 # rewrite_cloud_key_cmd =
+#
+# 贴后云端改写（仅在 rewrite_mode = cloud 且 HUD 释放模式 stream = false 下生效）：
+#   说话中只跑本地改写并在 HUD 实时预览，松手立刻将本地稿贴进输入框；
+#   贴上后在后台异步请求云端快模型，按目标窗口分级决定是否原地补丁替换：
+#   - Tier 1（原生 Unicode Edit / RichEdit）：EM_SETSEL + EM_REPLACESEL 精准替换并读回核验；
+#   - Tier 2（微信、浏览器、Electron、Qt 及普通桌面应用）：公共前缀剪枝后盲退格改写（受预算与人工操作锁门控）；
+#   - Tier 3（仅终端类程序、非退格通道、提权/空进程名、只读/ANSI 控件，或运行期护栏命中）：静默回退 HUD 红色建议 + 托盘可复制。
+#   auto = 默认（Tier 1 核验替换 + Tier 2 预算门控退格，仅终端等 Tier 3 退回 HUD 建议）
+#   hud  = 全部窗口仅在 HUD 展示云端建议，不改写已贴正文（未知配置值也安全回退为此项）
+#   off  = 退回旧逻辑（松手前同步等待云端改写）
+# post_rewrite = auto
+#
+# 贴后云端改写最长等待窗口（毫秒，500~8000；默认 3000）
+# post_rewrite_window_ms = 3000
+#
+# Tier 2 盲退格护栏：最多允许退格字符数（1~64，默认 18）与退格占已贴正文最大比例（0.10~1.00，默认 0.60）；
+# 超出预算时不发送退格，静默回退 HUD 红色建议并保留托盘可复制。
+# post_rewrite_max_bs = 18
+# post_rewrite_max_ratio = 0.60
+#
+# 额外排除出贴后原地改写的进程名（逗号分隔，命中后强制 Tier 3 HUD-only；默认已内置终端黑名单）
+# post_rewrite_exclude =
+#
+# 隐私应用名单（逗号分隔，与密码框一视同仁：绝不发起云端改写，且不留存内存恢复稿/剪贴板/历史/语料）
+# post_rewrite_private = 1password.exe,keepass.exe,keepassxc.exe,bitwarden.exe
 
 # ---- 后处理 ----
 # 自动标点。

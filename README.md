@@ -1,12 +1,12 @@
 # ouuutput 输入法 —— 低延迟、全本地的语音输入法
 
-**Windows 10/11 x64** · **MIT License** · **Rust 主体 + Python ASR 子进程** · 版本 `0.4.13`
+**Windows 10/11 x64** · **MIT License** · **Rust 主体 + Python ASR 子进程** · 版本 `0.4.14`
 
-> **0.4.13：数字和技术字母组合按标准格式输出，例如「三D打印机」→「3D打印机」、「一零八零P」→「1080p」、「三点五GB」→「3.5GB」、「MP四文件」→「MP4文件」。保留普通中文、域名与用户正确词的精确写法。**
-> 说话中在悬浮 HUD 实时展示并修订识别文字，同时保留全屏流光/声波/白环动画并始终置顶在终端及应用窗口之上；松手定稿后直接一次性写入原窗口（目标窗口 0 退格），正常上屏不覆盖系统剪贴板，仅在切窗、手工打断或投递失败时自动复制到剪贴板兜底。[行为说明及离线回归](docs/REVISION-SAFETY.md)
+> **0.4.14：新增可选流式语义纠错（`local` / `cloud`）、HUD 云端改写珊瑚红高亮与「贴后云端改写（`post_rewrite = auto`）」——开启云端改写后，说话中仅跑本地修订并实时预览，松手立即将本地稿直投上屏，随后异步在原位分级修订（Edit/RichEdit 核验选区替换，微信/浏览器/桌面端受限退格，仅终端等静默回退 HUD 红色建议）；同时支持 TinyASR 轻量引擎热切换、auto_learn 自动学习及密码框/隐私应用零留痕保护。**
+> 说话中在悬浮 HUD 实时展示并修订识别文字（本地修订为琥珀黄、云端改写差异为珊瑚红），同时保留全屏流光/声波/白环动画并始终置顶在终端及应用窗口之上；松手定稿后直接一次性写入原窗口，正常上屏不覆盖系统剪贴板，仅在切窗、手工打断或投递失败时自动复制到剪贴板兜底。[行为说明及离线回归](docs/REVISION-SAFETY.md)
 
 按住热键说话，松开定稿上屏；自带自动标点、阿拉伯数字归一化和热词。
-识别与标点全部在本机完成，**运行期不联网**。
+识别与标点默认全部在本机完成，**默认不联网**（仅在用户主动启用 `rewrite_mode = cloud` 时向自配端点请求语义改写；密码框与隐私应用名单永远禁止云端请求）。
 
 ```
 便携包：直接双击 ouuutput.exe 或 start.bat（源码目录双击 start.bat）
@@ -21,12 +21,12 @@
 
 ---
 
-## 0. 当前状态(2026-12-25)
+## 0. 当前状态(2027-01-01)
 
 | 项 | 值 |
 |---|---|
-| 版本 | `0.4.13` |
-| 发布 | [GitHub Release v0.4.13](https://github.com/nakamotosai/ouuutput/releases/tag/v0.4.13)（Windows x64 便携包与 SHA-256） |
+| 版本 | `0.4.14` |
+| 发布 | [GitHub Release v0.4.14](https://github.com/nakamotosai/ouuutput/releases/tag/v0.4.14)（Windows x64 便携包与 SHA-256） |
 | 官网 | [https://input.ouuut.com/](https://input.ouuut.com/)（下载链接如仍为旧版，请以本次 GitHub Release 为准） |
 | 说明 | [上屏行为与离线回归](docs/REVISION-SAFETY.md) · [更新记录](CHANGELOG.md) |
 
@@ -52,7 +52,8 @@
 | 配置文件（不用改 bat） | ✅ `ouuutput.conf` |
 | 按一下开始 / 再按一下结束 | ✅ `toggle = true`（**默认是按住说话**） |
 | 单实例保护 / 托盘常驻 / 开机自启 | ✅ |
-| 纯离线 | ✅ 装完就不再需要网络 |
+| 语义改写 / 自动学习（可选） | ✅ 支持 8105 字拼音热词匹配、本地 CPU / 自配云端改写、HUD 红黄高亮与 `post_rewrite = auto` 贴后异步修订 |
+| 纯离线（默认） | ✅ 默认装完不再需要网络（可选云端改写仅在主动配置后触发，密码框/隐私应用禁用） |
 
 **实测数据**（测试机，160ms 模型 + 标点，实时喂帧）：
 
@@ -222,8 +223,11 @@ threads = 2
 全部可用键：`hotkey` `model_dir` `punct_dir` `hotwords` `punct` `itn` `beam` `toggle` `tray`
 `hide_console` `overlay_mode` `orb_size` `ring_size` `ring_sens` `orb_pos` `halo_tint` `halo_blur` `halo_speed` `halo_peak` `halo_valley` `halo_dynamics` `halo_opacity` `halo_rim` `stream` `lazy_mic` `max_backspace` `throttle_ms`
 `threads` `device` `rule1` `rule2` `rule3` `punct_mode` `merge_terms` `fix_case` `ctx_bias`
-`ctx_hotwords` `leading_space` `verbose_ctx` `log` `log_dir` `script` `tail_ms`
-`tail_max_ms` `tail_quiet_ms` `tail_pad_ms` `tail_rms`。
+`ctx_hotwords` `leading_space` `trailing_space` `verbose_ctx` `log` `log_dir` `script` `tail_ms`
+`tail_max_ms` `tail_quiet_ms` `tail_pad_ms` `tail_rms` `asr_engine` `rewrite_mode` `rewrite_local_model`
+`rewrite_local_server` `rewrite_local_threads` `rewrite_cloud_url` `rewrite_cloud_model` `rewrite_cloud_key_env`
+`rewrite_cloud_key_cmd` `auto_learn` `post_rewrite` `post_rewrite_window_ms` `post_rewrite_max_bs`
+`post_rewrite_max_ratio` `post_rewrite_exclude` `post_rewrite_private`。
 
 `ouuutput config` 打印当前生效的主要配置（模型 / 标点 / ITN / 热词 / 尾巴参数等），不会回显整份文件。
 

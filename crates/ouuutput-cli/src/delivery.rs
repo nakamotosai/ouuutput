@@ -7,7 +7,9 @@ pub(super) struct Delivery {
     pub(super) release: bool,
     pub(super) can_copy: bool,
     segments: String,
+    segment_cloud_spans: Vec<(usize, usize)>,
     terminal: Option<String>,
+    terminal_cloud_spans: Vec<(usize, usize)>,
     ended: bool,
     space: bool,
 }
@@ -30,6 +32,36 @@ impl Delivery {
             text.into()
         }
     }
+    fn join_with_spans(
+        &self,
+        text: &str,
+        spans: &[(usize, usize)],
+    ) -> (String, Vec<(usize, usize)>) {
+        let joined = join(&self.segments, text, self.space);
+        if self.segments.is_empty() {
+            return (joined, spans.to_vec());
+        }
+        let gap = has_gap(&self.segments, text, self.space);
+        let shift = self.segments.chars().count() + usize::from(gap);
+        let mut out = self.segment_cloud_spans.clone();
+        for &(s, e) in spans {
+            if e > s {
+                out.push((s + shift, e + shift));
+            }
+        }
+        (joined, out)
+    }
+    pub(super) fn preview_with_spans(
+        &self,
+        text: &str,
+        spans: &[(usize, usize)],
+    ) -> (String, Vec<(usize, usize)>) {
+        if self.release {
+            self.join_with_spans(text, spans)
+        } else {
+            (text.into(), spans.to_vec())
+        }
+    }
     /// Accept only trusted events after Turn has checked turn/seq/segment.
     /// An empty finish after a pause still delivers the previous segment(s).
     pub(super) fn next(&mut self, msg: Msg) -> Option<Msg> {
@@ -37,33 +69,66 @@ impl Delivery {
             return None;
         }
         Some(match msg {
-            Msg::Partial { text, raw, ms } => Msg::Partial {
-                text: self.preview(&text),
+            Msg::Partial {
+                text,
                 raw,
                 ms,
-            },
-            Msg::Final { text, raw, reason } if reason == "endpoint" => {
-                self.segments = join(&self.segments, &text, self.space);
+                cloud_spans,
+            } => {
+                let (joined, spans) = self.preview_with_spans(&text, &cloud_spans);
+                Msg::Partial {
+                    text: joined,
+                    raw,
+                    ms,
+                    cloud_spans: spans,
+                }
+            }
+            Msg::Final {
+                text,
+                raw,
+                reason,
+                cloud_spans,
+            } if reason == "endpoint" => {
+                let (joined, spans) = self.join_with_spans(&text, &cloud_spans);
+                self.segments = joined;
+                self.segment_cloud_spans = spans.clone();
                 if self.release {
                     Msg::Partial {
                         text: self.segments.clone(),
                         raw,
                         ms: 0.0,
+                        cloud_spans: spans,
                     }
                 } else {
-                    Msg::Final { text, raw, reason }
+                    Msg::Final {
+                        text,
+                        raw,
+                        reason,
+                        cloud_spans,
+                    }
                 }
             }
-            Msg::Final { text, raw, reason } if reason == "finish" => {
+            Msg::Final {
+                text,
+                raw,
+                reason,
+                cloud_spans,
+            } if reason == "finish" => {
                 self.ended = true;
-                let total = join(&self.segments, &text, self.space);
+                let (total, total_spans) = self.join_with_spans(&text, &cloud_spans);
                 if !total.is_empty() {
                     self.terminal = Some(total.clone());
+                    self.terminal_cloud_spans = total_spans.clone();
                 }
                 Msg::Final {
                     text: if self.release { total } else { text },
                     raw,
                     reason,
+                    cloud_spans: if self.release {
+                        total_spans
+                    } else {
+                        cloud_spans
+                    },
                 }
             }
             Msg::Error { msg } => {
@@ -73,16 +138,26 @@ impl Delivery {
             _ => return None,
         })
     }
+    #[allow(dead_code)]
     pub(super) fn take_terminal(&mut self) -> Option<String> {
+        self.terminal_cloud_spans.clear();
         self.terminal.take()
     }
+    pub(super) fn take_terminal_with_spans(&mut self) -> Option<(String, Vec<(usize, usize)>)> {
+        let spans = std::mem::take(&mut self.terminal_cloud_spans);
+        self.terminal.take().map(|t| (t, spans))
+    }
+}
+
+fn has_gap(left: &str, right: &str, space: bool) -> bool {
+    let word = |c: char| if space { c.is_alphanumeric() } else { c.is_ascii_alphanumeric() };
+    left.ends_with(word) && right.starts_with(word)
 }
 
 fn join(left: &str, right: &str, space: bool) -> String {
     // In space mode the renderer strips the separator from each segment's
     // tail. Restore it at word boundaries, never before a question mark.
-    let word = |c: char| if space { c.is_alphanumeric() } else { c.is_ascii_alphanumeric() };
-    let gap = left.ends_with(word) && right.starts_with(word);
+    let gap = has_gap(left, right, space);
     format!("{left}{}{right}", if gap { " " } else { "" })
 }
 
@@ -114,6 +189,7 @@ mod tests {
             text: text.into(),
             reason: reason.into(),
             raw: String::new(),
+            cloud_spans: Vec::new(),
         }
     }
     fn p(text: &str) -> Msg {
@@ -121,7 +197,40 @@ mod tests {
             text: text.into(),
             raw: String::new(),
             ms: 0.0,
+            cloud_spans: Vec::new(),
         }
+    }
+    #[test]
+    fn cloud_spans_shift_across_vad_endpoints() {
+        let mut d = Delivery::start(true, true).with_space_mode(true);
+        d.next(Msg::Final {
+            text: "hello".into(),
+            raw: String::new(),
+            reason: "endpoint".into(),
+            cloud_spans: vec![(0, 5)],
+        });
+        let (prev, prev_spans) = d.preview_with_spans("world", &[(1, 4)]);
+        assert_eq!(prev, "hello world");
+        assert_eq!(prev_spans, vec![(0, 5), (7, 10)]);
+        let Some(Msg::Final {
+            text,
+            cloud_spans,
+            ..
+        }) = d.next(Msg::Final {
+            text: "world".into(),
+            raw: String::new(),
+            reason: "finish".into(),
+            cloud_spans: vec![(0, 5)],
+        })
+        else {
+            panic!();
+        };
+        assert_eq!(text, "hello world");
+        assert_eq!(cloud_spans, vec![(0, 5), (6, 11)]);
+        assert_eq!(
+            d.take_terminal_with_spans(),
+            Some(("hello world".into(), vec![(0, 5), (6, 11)]))
+        );
     }
     #[test]
     fn corrections_pause_and_reordered_results_are_one_release() {

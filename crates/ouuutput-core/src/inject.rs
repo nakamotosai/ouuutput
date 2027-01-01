@@ -15,7 +15,7 @@ pub fn valid_text(s: &str) -> bool {
 }
 
 /// 两个 UTF-8 字符串按字符对齐的公共前缀字节长度。
-fn common_prefix(a: &str, b: &str) -> usize {
+pub fn common_prefix(a: &str, b: &str) -> usize {
     a.chars()
         .zip(b.chars())
         .take_while(|(x, y)| x == y)
@@ -372,6 +372,10 @@ mod target {
         fn GetGUIThreadInfo(id_thread: u32, pgui: *mut GuiThreadInfo) -> i32;
         fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
         fn GetClassNameW(hwnd: isize, buf: *mut u16, max: i32) -> i32;
+        fn GetWindowLongW(hwnd: isize, index: i32) -> i32;
+        fn IsWindowEnabled(hwnd: isize) -> i32;
+        fn IsWindowUnicode(hwnd: isize) -> i32;
+        fn GetAsyncKeyState(vkey: i32) -> i16;
     }
 
     #[link(name = "imm32")]
@@ -398,7 +402,7 @@ mod target {
     }
 
     /// 目标窗口所属进程的可执行文件名(小写,含 `.exe`);拿不到就空串。
-    fn exe_name(hwnd: isize) -> String {
+    pub fn exe_name(hwnd: isize) -> String {
         #[link(name = "kernel32")]
         extern "system" {
             fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
@@ -430,6 +434,37 @@ mod target {
             .next()
             .unwrap_or("")
             .to_ascii_lowercase()
+    }
+
+    pub fn pid_of_window(hwnd: isize) -> u32 {
+        if hwnd == 0 {
+            return 0;
+        }
+        let mut pid: u32 = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        pid
+    }
+
+    pub fn is_window_enabled_and_unicode(hwnd: isize) -> (bool, bool) {
+        if hwnd == 0 || unsafe { super::IsWindow(hwnd) } == 0 {
+            return (false, false);
+        }
+        let enabled = unsafe { IsWindowEnabled(hwnd) } != 0;
+        let unicode = unsafe { IsWindowUnicode(hwnd) } != 0;
+        (enabled, unicode)
+    }
+
+    pub fn control_style(hwnd: isize) -> i32 {
+        if hwnd == 0 || unsafe { super::IsWindow(hwnd) } == 0 {
+            return 0;
+        }
+        unsafe { GetWindowLongW(hwnd, -16) }
+    }
+
+    pub fn modifiers_down() -> bool {
+        const VKS: [i32; 5] = [0x10, 0x11, 0x12, 0x5B, 0x5C]; // Shift, Ctrl, Alt, LWin, RWin
+        VKS.iter()
+            .any(|&vk| (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0)
     }
 
     /// 前台窗口所属进程 pid(拿不到就 0)。
@@ -530,6 +565,9 @@ mod target {
     pub fn class_name(_hwnd: isize) -> String {
         String::new()
     }
+    pub fn exe_name(_hwnd: isize) -> String {
+        String::new()
+    }
     pub fn key_mode_for(_policy: &str, _hwnd: isize) -> KeyMode {
         KeyMode::Keys
     }
@@ -538,6 +576,15 @@ mod target {
     }
     pub fn pid_of_window(_hwnd: isize) -> u32 {
         0
+    }
+    pub fn is_window_enabled_and_unicode(_hwnd: isize) -> (bool, bool) {
+        (false, false)
+    }
+    pub fn control_style(_hwnd: isize) -> i32 {
+        0
+    }
+    pub fn modifiers_down() -> bool {
+        false
     }
     pub fn describe(_hwnd: isize) -> String {
         String::new()
@@ -551,14 +598,319 @@ pub fn focused_pid() -> u32 {
     target::focused_pid()
 }
 
+/// 目标窗口所属进程 pid(拿不到就 0)。
+pub fn target_pid(hwnd: isize) -> u32 {
+    target::pid_of_window(hwnd)
+}
+
 /// 使用已绑定的目标，不再重新定位焦点。
-pub(crate) fn target_class(hwnd: isize) -> String {
+pub fn target_class(hwnd: isize) -> String {
     target::class_name(hwnd)
+}
+
+/// 使用已绑定的目标可执行文件名（小写含 `.exe`，拿不到返回空串）。
+pub fn target_exe(hwnd: isize) -> String {
+    target::exe_name(hwnd)
+}
+
+/// 返回 `(is_window_and_enabled, is_unicode)`。
+pub fn is_window_enabled_and_unicode(hwnd: isize) -> (bool, bool) {
+    target::is_window_enabled_and_unicode(hwnd)
+}
+
+/// 仅对经典 Win32 `Edit` / `RichEdit*` 检查 `ES_PASSWORD (0x20)`，避免非 Edit 控件低 16 位样式位误伤。
+pub fn is_password_control_class_style(class: &str, style: i32) -> bool {
+    crate::caretctx::supports_context(class) && (style & 0x0020) != 0
+}
+
+/// 仅对经典 Win32 `Edit` / `RichEdit*` 检查 `ES_READONLY (0x0800)`，避免非 Edit 控件低 16 位样式位误伤。
+pub fn is_readonly_control_class_style(class: &str, style: i32) -> bool {
+    crate::caretctx::supports_context(class) && (style & 0x0800) != 0
+}
+
+pub fn is_password_control(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    let class = target_class(hwnd);
+    is_password_control_class_style(&class, target::control_style(hwnd))
+}
+
+pub fn is_readonly_control(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    let class = target_class(hwnd);
+    is_readonly_control_class_style(&class, target::control_style(hwnd))
+}
+
+/// 检查 Ctrl / Shift / Alt / Win 修饰键当前是否被按下。
+pub fn modifiers_down() -> bool {
+    target::modifiers_down()
 }
 
 /// 焦点窗口(拿不到就 0)。给探针/日志用 —— 上屏方式就是按它决定的。
 pub fn focused_window() -> isize {
     target::focused_hwnd()
+}
+
+/// 默认终端类排除名单（唯一默认归入 Tier 3 仅 HUD 建议的软件分类）。
+pub const DEFAULT_TERMINAL_EXES: &[&str] = &[
+    "windowsterminal.exe",
+    "wt.exe",
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "conhost.exe",
+    "openconsole.exe",
+    "mintty.exe",
+    "alacritty.exe",
+    "wezterm.exe",
+    "wezterm-gui.exe",
+    "kitty.exe",
+    "git-bash.exe",
+    "bash.exe",
+    "tabby.exe",
+    "hyper.exe",
+    "mobaxterm.exe",
+    "xshell.exe",
+    "putty.exe",
+    "warp.exe",
+    "pebrel.exe",
+    "nebula.exe",
+];
+
+pub const DEFAULT_CONSOLE_CLASSES: &[&str] = &[
+    "consolewindowclass",
+    "cascadia_hosting_window_class",
+];
+
+/// 判断进程名（小写含 `.exe`）是否命中用户配置的进程名单（兼容手写配置漏 `.exe` 后缀）。
+pub fn exe_matches_list(exe: &str, list: &[String]) -> bool {
+    let e = exe.trim().to_ascii_lowercase();
+    if e.is_empty() {
+        return false;
+    }
+    let stem = e.strip_suffix(".exe").unwrap_or(&e);
+    list.iter().any(|item| {
+        let it = item.trim().to_ascii_lowercase();
+        !it.is_empty() && (it == e || it == stem || format!("{it}.exe") == e)
+    })
+}
+
+pub fn is_terminal_target(exe: &str, class: &str) -> bool {
+    let e = exe.trim().to_ascii_lowercase();
+    if DEFAULT_TERMINAL_EXES.iter().any(|&t| t == e) {
+        return true;
+    }
+    let c = class.trim().to_ascii_lowercase();
+    DEFAULT_CONSOLE_CLASSES.iter().any(|&tc| tc == c)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostRewriteTier {
+    Tier1Verified,
+    Tier2Blind,
+    Tier3HudOnly,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn classify_post_rewrite_tier(
+    post_rewrite_mode: &str,
+    mode: KeyMode,
+    hwnd: isize,
+    exe: &str,
+    class: &str,
+    enabled: bool,
+    unicode: bool,
+    password: bool,
+    readonly: bool,
+    exclude_list: &[String],
+) -> PostRewriteTier {
+    if !post_rewrite_mode.eq_ignore_ascii_case("auto") {
+        return PostRewriteTier::Tier3HudOnly;
+    }
+    if hwnd == 0 || !enabled || password || readonly {
+        return PostRewriteTier::Tier3HudOnly;
+    }
+    let channel_ok = matches!(mode, KeyMode::Keys)
+        || matches!(mode, KeyMode::WmChar(h) if h != 0 && h == hwnd);
+    if !channel_ok {
+        return PostRewriteTier::Tier3HudOnly;
+    }
+    if is_terminal_target(exe, class) || exe_matches_list(exe, exclude_list) {
+        return PostRewriteTier::Tier3HudOnly;
+    }
+    if crate::caretctx::supports_context(class) {
+        if unicode {
+            return PostRewriteTier::Tier1Verified;
+        }
+        // ANSI Edit uses MBCS byte offsets in EM_GETSEL/EM_SETSEL; never risk corrupting CJK.
+        return PostRewriteTier::Tier3HudOnly;
+    }
+    // Elevated / protected processes where OpenProcess fails produce empty exe name: never blind-backspace.
+    if exe.trim().is_empty() {
+        return PostRewriteTier::Tier3HudOnly;
+    }
+    PostRewriteTier::Tier2Blind
+}
+
+pub fn classify_post_rewrite_hwnd(
+    post_rewrite_mode: &str,
+    mode: KeyMode,
+    hwnd: isize,
+    exclude_list: &[String],
+) -> PostRewriteTier {
+    if hwnd == 0 {
+        return PostRewriteTier::Tier3HudOnly;
+    }
+    let exe = target_exe(hwnd);
+    let class = target_class(hwnd);
+    let (enabled, unicode) = is_window_enabled_and_unicode(hwnd);
+    let style = target::control_style(hwnd);
+    let password = is_password_control_class_style(&class, style);
+    let readonly = is_readonly_control_class_style(&class, style);
+    classify_post_rewrite_tier(
+        post_rewrite_mode,
+        mode,
+        hwnd,
+        &exe,
+        &class,
+        enabled,
+        unicode,
+        password,
+        readonly,
+        exclude_list,
+    )
+}
+
+/// 检查待退格后缀是否含不适合盲退格的字符（换行、非 BMP emoji、ZWJ、变体选择符、组合附加符）。
+pub fn has_unsafe_backspace_char(s: &str) -> bool {
+    s.chars().any(|c| {
+        let u = c as u32;
+        matches!(c, '\n' | '\r')
+            || u > 0xFFFF
+            || matches!(u, 0x200D | 0xFE00..=0xFE0F | 0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F)
+    })
+}
+
+/// 校验 Tier 2 退格预算与安全字符边界。
+pub fn check_tier2_budget(
+    base_injected: &str,
+    deleted: &str,
+    max_bs: usize,
+    max_ratio: f64,
+) -> std::result::Result<(), &'static str> {
+    if has_unsafe_backspace_char(deleted) {
+        return Err("cancelled_special_char");
+    }
+    let del_chars = deleted.chars().count();
+    if del_chars > max_bs {
+        return Err("cancelled_budget");
+    }
+    let base_chars = base_injected.chars().count();
+    if base_chars > 8 && (del_chars as f64 / base_chars as f64) > max_ratio {
+        return Err("cancelled_budget");
+    }
+    Ok(())
+}
+
+/// 构造单次原子 `SendInput` 退格 + 文本替换事件数组（便于单测与生产共享）。
+fn build_replace_inputs(bs: usize, insert: &str) -> Vec<Input> {
+    let mut v: Vec<Input> = Vec::with_capacity(bs * 2 + insert.len() * 2);
+    for _ in 0..bs {
+        v.push(vk_event(VK_BACK, false));
+        v.push(vk_event(VK_BACK, true));
+    }
+    for u in insert.encode_utf16() {
+        v.push(unicode_event(u, false));
+        v.push(unicode_event(u, true));
+    }
+    v
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostPatchOutcome {
+    Patched,
+    CancelledBeforeWrite,
+    Uncertain,
+}
+
+/// Tier 2 `KeyMode::Keys` 原子批量替换（全部守卫在单次 `SendInput` 之前完成，绝不重试）。
+pub fn send_replace_keys(
+    hwnd: isize,
+    user_epoch: u64,
+    key_epoch: u64,
+    bs: usize,
+    insert: &str,
+) -> PostPatchOutcome {
+    if hwnd == 0
+        || focused_window() != hwnd
+        || crate::hotkey::user_epoch() != user_epoch
+        || crate::hotkey::key_epoch() != key_epoch
+        || modifiers_down()
+    {
+        return PostPatchOutcome::CancelledBeforeWrite;
+    }
+    let inputs = build_replace_inputs(bs, insert);
+    match send(&inputs) {
+        Ok(()) => PostPatchOutcome::Patched,
+        Err(_) => PostPatchOutcome::Uncertain,
+    }
+}
+
+/// Tier 2 `KeyMode::WmChar` 原地替换（复用 `post_backspace` 内置的单次 40ms 沉淀，绝不额外多睡）。
+pub fn post_replace_wmchar(
+    hwnd: isize,
+    user_epoch: u64,
+    key_epoch: u64,
+    bs: usize,
+    insert: &str,
+) -> PostPatchOutcome {
+    if hwnd == 0
+        || focused_window() != hwnd
+        || crate::hotkey::user_epoch() != user_epoch
+        || crate::hotkey::key_epoch() != key_epoch
+        || modifiers_down()
+    {
+        return PostPatchOutcome::CancelledBeforeWrite;
+    }
+    let mut wrote_any = false;
+    if bs > 0 {
+        match post_backspace_checked(hwnd, bs, Some(user_epoch), Some(key_epoch), true, &mut wrote_any) {
+            Ok(()) => {}
+            Err(_) if !wrote_any => return PostPatchOutcome::CancelledBeforeWrite,
+            Err(_) => return PostPatchOutcome::Uncertain,
+        }
+    }
+    if !insert.is_empty() {
+        match post_chars_checked(hwnd, insert, user_epoch, Some(key_epoch), true, &mut wrote_any) {
+            Ok(()) => {}
+            Err(_) if !wrote_any => return PostPatchOutcome::CancelledBeforeWrite,
+            Err(_) => return PostPatchOutcome::Uncertain,
+        }
+    }
+    PostPatchOutcome::Patched
+}
+
+/// 与 `StreamWriter::want` 同源的前后空格格式化函数，确保贴后改写 diff 基线零偏差。
+pub fn format_injection(prefix: &str, trailing_space: bool, target: &str, final_tail: bool) -> String {
+    if target.is_empty() {
+        return String::new();
+    }
+    let number = is_bare_number(target);
+    let mut s = if prefix.is_empty()
+        || number
+        || (prefix == " " && target.starts_with(char::is_whitespace))
+    {
+        target.to_string()
+    } else {
+        format!("{prefix}{target}")
+    };
+    if final_tail && trailing_space && !s.ends_with(char::is_whitespace) && !number {
+        s.push(' ');
+    }
+    s
 }
 
 /// 按当前方式打一段文本。
@@ -626,15 +978,31 @@ pub fn class_backspace_as_char(class: &str) -> bool {
 /// Stop dispatch if the user changes the input target mid-string.
 #[cfg(windows)]
 fn post_chars(hwnd: isize, s: &str, epoch: u64) -> Result<()> {
+    let mut wrote = false;
+    post_chars_checked(hwnd, s, epoch, None, false, &mut wrote)
+}
+
+#[cfg(windows)]
+fn post_chars_checked(
+    hwnd: isize,
+    s: &str,
+    epoch: u64,
+    key_ep: Option<u64>,
+    check_mods: bool,
+    wrote_any: &mut bool,
+) -> Result<()> {
     const WM_CHAR: u32 = 0x0102;
     if hwnd == 0 {
         return Ok(());
     }
     for unit in s.encode_utf16() {
+        let key_ok = key_ep.is_none_or(|ke| crate::hotkey::key_epoch() == ke);
+        let mods_ok = !check_mods || !modifiers_down();
         anyhow::ensure!(
-            crate::hotkey::user_epoch() == epoch && focused_window() == hwnd,
+            crate::hotkey::user_epoch() == epoch && key_ok && mods_ok && focused_window() == hwnd,
             "输入状态已改变，停止发送消息"
         );
+        *wrote_any = true;
         let ok = unsafe { PostMessageW(hwnd, WM_CHAR, unit as usize, 0) };
         if ok == 0 {
             let err = unsafe { GetLastError() };
@@ -653,8 +1021,33 @@ fn post_chars(_hwnd: isize, _s: &str, _epoch: u64) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(windows))]
+fn post_chars_checked(
+    _hwnd: isize,
+    _s: &str,
+    _epoch: u64,
+    _key_ep: Option<u64>,
+    _check_mods: bool,
+    _wrote_any: &mut bool,
+) -> Result<()> {
+    Ok(())
+}
+
 #[cfg(windows)]
 fn post_backspace(hwnd: isize, n: usize, epoch: Option<u64>) -> Result<()> {
+    let mut wrote = false;
+    post_backspace_checked(hwnd, n, epoch, None, false, &mut wrote)
+}
+
+#[cfg(windows)]
+fn post_backspace_checked(
+    hwnd: isize,
+    n: usize,
+    epoch: Option<u64>,
+    key_ep: Option<u64>,
+    check_mods: bool,
+    wrote_any: &mut bool,
+) -> Result<()> {
     const WM_KEYDOWN: u32 = 0x0100;
     const WM_KEYUP: u32 = 0x0101;
     const WM_CHAR: u32 = 0x0102;
@@ -663,14 +1056,17 @@ fn post_backspace(hwnd: isize, n: usize, epoch: Option<u64>) -> Result<()> {
     }
     let as_char = class_backspace_as_char(&target::class_name(hwnd));
     for _ in 0..n {
+        let key_ok = key_ep.is_none_or(|ke| crate::hotkey::key_epoch() == ke);
+        let mods_ok = !check_mods || !modifiers_down();
         if let Some(ep) = epoch {
             anyhow::ensure!(
-                crate::hotkey::user_epoch() == ep && focused_window() == hwnd,
+                crate::hotkey::user_epoch() == ep && key_ok && mods_ok && focused_window() == hwnd,
                 "输入状态已改变，停止发送退格"
             );
         } else {
-            anyhow::ensure!(focused_window() == hwnd, "焦点已改变，停止发送退格");
+            anyhow::ensure!(key_ok && mods_ok && focused_window() == hwnd, "焦点已改变，停止发送退格");
         }
+        *wrote_any = true;
         let ok = if as_char {
             unsafe { PostMessageW(hwnd, WM_CHAR, VK_BACK as usize, 0) }
         } else {
@@ -690,6 +1086,18 @@ fn post_backspace(hwnd: isize, n: usize, epoch: Option<u64>) -> Result<()> {
 
 #[cfg(not(windows))]
 fn post_backspace(_hwnd: isize, _n: usize, _epoch: Option<u64>) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn post_backspace_checked(
+    _hwnd: isize,
+    _n: usize,
+    _epoch: Option<u64>,
+    _key_ep: Option<u64>,
+    _check_mods: bool,
+    _wrote_any: &mut bool,
+) -> Result<()> {
     Ok(())
 }
 
@@ -742,6 +1150,112 @@ mod tests {
         assert!(!class_backspace_as_char("CASCADIA_HOSTING_WINDOW_CLASS"));
         assert!(!class_backspace_as_char("Chrome_WidgetWin_1"));
         assert!(!class_backspace_as_char(""));
+    }
+
+    #[test]
+    fn post_rewrite_tier_classification_matches_user_scope() {
+        let none: Vec<String> = Vec::new();
+        // Tier 1: Unicode Edit / RichEdit (including Win11 Notepad RichEditD2DPT)
+        assert_eq!(
+            classify_post_rewrite_tier("auto", KeyMode::Keys, 1, "notepad.exe", "RichEditD2DPT", true, true, false, false, &none),
+            PostRewriteTier::Tier1Verified
+        );
+        assert_eq!(
+            classify_post_rewrite_tier("auto", KeyMode::WmChar(1), 1, "notepad.exe", "Edit", true, true, false, false, &none),
+            PostRewriteTier::Tier1Verified
+        );
+        // ANSI Edit (IsWindowUnicode == 0) must drop to Tier 3.
+        assert_eq!(
+            classify_post_rewrite_tier("auto", KeyMode::Keys, 1, "legacy.exe", "Edit", true, false, false, false, &none),
+            PostRewriteTier::Tier3HudOnly
+        );
+        // Tier 2: WeChat, browsers, Electron/Qt
+        for (exe, cls, mode) in [
+            ("weixin.exe", "Qt51514QWindowIcon", KeyMode::WmChar(7)),
+            ("chrome.exe", "Chrome_WidgetWin_1", KeyMode::Keys),
+            ("msedge.exe", "Chrome_WidgetWin_1", KeyMode::Keys),
+            ("firefox.exe", "MozillaWindowClass", KeyMode::Keys),
+            ("code.exe", "Chrome_WidgetWin_1", KeyMode::Keys),
+        ] {
+            assert_eq!(
+                classify_post_rewrite_tier("auto", mode, 7, exe, cls, true, true, false, false, &none),
+                PostRewriteTier::Tier2Blind,
+                "expected Tier 2 for {exe}/{cls}"
+            );
+        }
+        // Tier 3: terminals (including openconsole.exe and console classes), empty exe_name, non-backspacing modes, exclude list, hud mode
+        for (exe, cls, mode) in [
+            ("windowsterminal.exe", "CASCADIA_HOSTING_WINDOW_CLASS", KeyMode::Keys),
+            ("openconsole.exe", "ConsoleWindowClass", KeyMode::Keys),
+            ("custom-host.exe", "ConsoleWindowClass", KeyMode::Keys),
+            ("pwsh.exe", "PseudoConsoleWindow", KeyMode::Keys),
+            ("", "Chrome_WidgetWin_1", KeyMode::Keys), // elevated/unreadable process
+            ("chrome.exe", "Chrome_WidgetWin_1", KeyMode::WmCharFinal(7)),
+            ("chrome.exe", "Chrome_WidgetWin_1", KeyMode::Pebrel),
+            ("chrome.exe", "Chrome_WidgetWin_1", KeyMode::Tsf),
+        ] {
+            assert_eq!(
+                classify_post_rewrite_tier("auto", mode, 7, exe, cls, true, true, false, false, &none),
+                PostRewriteTier::Tier3HudOnly,
+                "expected Tier 3 for {exe}/{cls}/{mode:?}"
+            );
+        }
+        // User exclude list works with or without `.exe` suffix
+        let ex = vec!["msedge".to_string()];
+        assert_eq!(
+            classify_post_rewrite_tier("auto", KeyMode::Keys, 7, "msedge.exe", "Chrome_WidgetWin_1", true, true, false, false, &ex),
+            PostRewriteTier::Tier3HudOnly
+        );
+        assert_eq!(
+            classify_post_rewrite_tier("hud", KeyMode::Keys, 7, "chrome.exe", "Chrome_WidgetWin_1", true, true, false, false, &none),
+            PostRewriteTier::Tier3HudOnly
+        );
+    }
+
+    #[test]
+    fn non_edit_style_bits_never_false_positive_password_or_readonly() {
+        assert!(!is_password_control_class_style("Chrome_WidgetWin_1", 0x0020));
+        assert!(!is_readonly_control_class_style("Qt51514QWindowIcon", 0x0800));
+        assert!(is_password_control_class_style("Edit", 0x0020));
+        assert!(is_readonly_control_class_style("RICHEDIT50W", 0x0800));
+    }
+
+    #[test]
+    fn tier2_budget_and_unsafe_char_guards() {
+        assert!(check_tier2_budget("因为我们是流逝输出。", "流逝输出。", 18, 0.60).is_ok());
+        // Short utterance (<= 8 chars) exempts ratio check, only subject to max_bs.
+        assert!(check_tier2_budget("流逝输出测试", "流逝输出测试", 18, 0.60).is_ok());
+        // Long utterance (> 8 chars) enforces ratio cap.
+        assert_eq!(
+            check_tier2_budget("一二三四五六七八九十", "四五六七八九十", 18, 0.60),
+            Err("cancelled_budget")
+        );
+        // Exceeding max_bs fails.
+        assert_eq!(
+            check_tier2_budget("一二三四五六七八九十", "一二三四五", 4, 0.90),
+            Err("cancelled_budget")
+        );
+        // Non-BMP emoji, ZWJ, variation selector, and newline are blocked.
+        assert_eq!(check_tier2_budget("测试😀", "😀", 18, 0.60), Err("cancelled_special_char"));
+        assert_eq!(check_tier2_budget("测试\u{200D}a", "\u{200D}a", 18, 0.60), Err("cancelled_special_char"));
+        assert_eq!(check_tier2_budget("测试\n行", "\n行", 18, 0.60), Err("cancelled_special_char"));
+    }
+
+    #[test]
+    fn build_replace_inputs_packs_backspaces_then_unicode_atomically() {
+        let ins = build_replace_inputs(2, "式A");
+        // 2 backspaces (4 events) + 2 UTF-16 code units (4 events) = 8 events
+        assert_eq!(ins.len(), 8);
+        unsafe {
+            assert_eq!(ins[0].u.ki.w_vk, VK_BACK);
+            assert_eq!(ins[0].u.ki.dw_flags, 0);
+            assert_eq!(ins[1].u.ki.w_vk, VK_BACK);
+            assert_eq!(ins[1].u.ki.dw_flags, KEYEVENTF_KEYUP);
+            assert_eq!(ins[4].u.ki.w_scan, '式' as u16);
+            assert_eq!(ins[4].u.ki.dw_flags, KEYEVENTF_UNICODE);
+            assert_eq!(ins[7].u.ki.w_scan, 'A' as u16);
+            assert_eq!(ins[7].u.ki.dw_flags, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP);
+        }
     }
 
     use super::*;
@@ -1307,8 +1821,14 @@ impl StreamWriter {
     pub fn set_prefix(&mut self, p: &str) {
         self.prefix = p.to_string();
     }
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
     pub fn set_trailing_space(&mut self, on: bool) {
         self.trailing_space = on;
+    }
+    pub fn trailing_space(&self) -> bool {
+        self.trailing_space
     }
     pub fn set_mode(&mut self, m: KeyMode) {
         self.mode = m;
@@ -1413,21 +1933,7 @@ impl StreamWriter {
         flushed
     }
     fn want(&self, target: &str, final_tail: bool) -> String {
-        if target.is_empty() {
-            return String::new();
-        }
-        let number = is_bare_number(target);
-        let mut s = if self.prefix.is_empty() || number
-            || (self.prefix == " " && target.starts_with(char::is_whitespace))
-        {
-            target.to_string()
-        } else {
-            format!("{}{}", self.prefix, target)
-        };
-        if final_tail && self.trailing_space && !s.ends_with(char::is_whitespace) && !number {
-            s.push(' ');
-        }
-        s
+        format_injection(&self.prefix, self.trailing_space, target, final_tail)
     }
     fn replace(&mut self, want: String, partial: bool, max_bs: usize) -> Result<()> {
         let cut = common_prefix(&self.injected, &want);

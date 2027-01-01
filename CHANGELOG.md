@@ -7,6 +7,23 @@
 
 ## [Unreleased]
 
+## [0.4.14] - 2027-01-01
+
+### Added
+
+- **贴后云端改写（`post_rewrite`，默认 `auto`）**：仅在用户显式启用 `rewrite_mode = cloud` 且默认 HUD 释放模式（`stream = false`）下生效。说话期间只运行本地改写并在悬浮 HUD 实时预览，松手立即将本地稿一次直投上屏，随后在后台等待窗口（`post_rewrite_window_ms = 3000`）内异步向云端快模型请求改写并分级原地替换：
+  - **Tier 1**（原生 Unicode `Edit` / `RichEdit`）：`EM_SETSEL` / `EM_REPLACESEL` 选区替换，并通过全串读回核验（长度、前缀、替换片与后缀一致）防误改。
+  - **Tier 2**（微信、Chrome / Edge / Firefox / Arc / Brave 等浏览器、Electron / Qt 及常规桌面应用）：按公共前缀剪枝后执行有界盲退格补写，受 `post_rewrite_max_bs`（默认 `18`）与 `post_rewrite_max_ratio`（默认 `0.60`）预算及物理按键 / 鼠标点击 / 切窗 / 热键代际硬门控保护。
+  - **Tier 3**（仅终端类进程黑名单 `DEFAULT_TERMINAL_EXES`、非退格通道、空或提权目标进程名、只读或 ANSI 控件，以及运行期预算/输入护栏命中）：静默回退悬浮 HUD 红色建议并留存托盘可复制恢复稿。
+- **HUD 云端改写红色高亮**：悬浮 HUD 新增 `cloud_spans` / `is_cloud` 差异标注——本地即时修订保持琥珀黄高亮，云端 AI 改写差异片段以珊瑚红渲染，清晰反馈是否触发了云端改写。
+- **轻量双引擎、流式语义纠错与自动学习闭环**：新增 35MB `TinyASR`（`tinyasr`）与默认 `X-ASR 160ms`（`xasr`）托盘热切换；支持 `rewrite_mode = off / local / cloud` 分句异步语义纠错，内置 8105 字无调拼音同音热词匹配及反幻觉门控（含双向否定字防反转、句末问号与代码块/域名保护）；新增 `auto_learn` 自动学习闭环（高置信云端纠错与原生 `Edit` 手工改字自动沉淀至 `auto-learned.json`）。
+- **隐私应用零留痕与私有桌面 E2E 回归**：密码框（`ES_PASSWORD`）与 `post_rewrite_private` 名单应用（配置非空且目标进程名无法识别时 Fail-Closed 视为敏感窗口）严禁发起任何云端请求，日志自动脱敏为 `[sensitive redacted]` 且不留存内存恢复稿、剪贴板兜底、上下文历史与语料；新增多场景独立桌面端到端测试套件 `tools/test_post_rewrite_e2e.py`。
+
+### Fixed
+
+- **消除松手收尾阻塞与约数误改**：将改写与自动学习收尾改为非阻塞异步派发（仅保留短宽限），降低本地 `llama-server` 进程优先级并限定线程数，修复 ITN 将中文约数范围（如「两三秒」）误转为「23秒」的问题，并优化 60fps HUD 光标与平滑渲染。
+- **加固改写链路状态与打包脚本**：引入 `PostPatchOutcome` 区分写前护栏取消（`CancelledBeforeWrite`）与写后不确定状态（`Uncertain`），补齐 `hotkey::trigger_epoch()` 鼠标侧键竞态拦截、`enqueue_post_rewrite` 未激活状态隔离、`auto_learn` 否定字反转拒绝，以及 `scripts/make-portable.ps1` 缺失侧车模块清单修复。
+
 ## [0.4.13] - 2026-12-25
 
 ### Fixed

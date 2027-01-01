@@ -49,7 +49,10 @@ class _MockLLMServer:
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
-                self.wfile.write(raw)
+                try:
+                    self.wfile.write(raw)
+                except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+                    pass
 
         self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
         self.port = self.srv.server_address[1]
@@ -362,6 +365,7 @@ class SidecarEndToEndTests(unittest.TestCase):
                 "--rewrite-local-model", str(mdl),
                 "--rewrite-local-server", str(srv_exe),
                 "--rewrite-local-threads", "8",
+                "--no-auto-learn",
             ],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -425,6 +429,746 @@ class SidecarEndToEndTests(unittest.TestCase):
             for pipe in (proc.stdin, proc.stdout, proc.stderr):
                 if pipe is not None:
                     pipe.close()
+
+
+class DiffSpansAndCloudIntegrationTests(unittest.TestCase):
+    def test_diff_rewritten_spans_tracks_edits_precisely(self):
+        self.assertEqual(sr.diff_rewritten_spans("", "abc"), [])
+        self.assertEqual(sr.diff_rewritten_spans("abc", "abc"), [])
+        # Single homophone replacement
+        s1 = sr.diff_rewritten_spans("因为我们是流逝输出。", "因为我们是流式输出。")
+        self.assertEqual(s1, [[6, 7]])
+        self.assertEqual("因为我们是流式输出。"[6:7], "式")
+        # Two disjoint replacements + English swap
+        base = "这个私化效果，我在吉特哈布看过。"
+        rewritten = "这个丝滑效果，我在GitHub看过。"
+        s2 = sr.diff_rewritten_spans(base, rewritten)
+        self.assertEqual([rewritten[a:b] for a, b in s2], ["丝滑", "GitHub"])
+        # Trailing punctuation stripped consistently keeps span exact
+        self.assertEqual(
+            sr.diff_rewritten_spans("这个效果非常私化", "这个效果非常丝滑"),
+            [[6, 8]],
+        )
+
+    def test_tinyasr_sidecar_emits_cloud_spans_only_in_cloud_mode(self):
+        dll = REPO / "tools" / "tinyasr.dll"
+        tdir = REPO / "models" / "tinyasr-zh"
+        wav_path = REPO / "models" / "sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23" / "test_wavs" / "0.wav"
+        if not (dll.is_file() and tdir.is_dir() and wav_path.is_file()):
+            self.skipTest("TinyASR artifacts or test wav not present")
+
+        py = pathlib.Path(r"F:\Tools\ouuutput\runtime\python.exe")
+        if not py.is_file():
+            py = pathlib.Path(sys.executable)
+
+        # Pick an allowed homophone swap dynamically so filter_rewrite always accepts it.
+        def pick_homophone_edit(text: str) -> str:
+            tbl = pf._load_table()
+            for idx, ch in enumerate(text):
+                if ch in ("的", "地", "得"):
+                    return text[:idx] + ("得" if ch == "的" else "的") + text[idx + 1 :]
+                pys = tbl.get(ch, ())
+                if not pys:
+                    continue
+                for cand, cpys in tbl.items():
+                    if cand != ch and pys[0] in cpys:
+                        return text[:idx] + cand + text[idx + 1 :]
+            return text
+
+        def handle(_path, body):
+            text = body["messages"][-1]["content"]
+            return 200, {"content": [{"type": "text", "text": pick_homophone_edit(text)}]}
+
+        srv = _MockLLMServer(handle)
+        proc = subprocess.Popen(
+            [
+                str(py), "-B", str(TOOLS / "asr_sidecar.py"),
+                "--engine", "tinyasr",
+                "--tinyasr-dir", str(tdir),
+                "--tinyasr-dll", str(dll),
+                "--rewrite-mode", "cloud",
+                "--rewrite-cloud-url", srv.anthropic_url,
+                "--rewrite-cloud-model", "mock-cloud",
+                "--no-auto-learn",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            env={**os.environ, "OUUUTPUT_REWRITE_API_KEY": "test-cloud-token"},
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        out_q: list[dict] = []
+        out_cv = threading.Condition()
+        reader_done = [False]
+
+        def _drain_stdout():
+            try:
+                assert proc.stdout is not None
+                for ln in proc.stdout:
+                    ln = ln.strip()
+                    if not ln:
+                        continue
+                    obj = json.loads(ln)
+                    with out_cv:
+                        out_q.append(obj)
+                        out_cv.notify_all()
+            finally:
+                with out_cv:
+                    reader_done[0] = True
+                    out_cv.notify_all()
+
+        reader = threading.Thread(target=_drain_stdout, daemon=True)
+        reader.start()
+
+        def next_msg(timeout_sec: float = 10.0) -> dict:
+            deadline = time.monotonic() + timeout_sec
+            with out_cv:
+                while not out_q and not reader_done[0]:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise TimeoutError("timed out waiting for sidecar stdout")
+                    out_cv.wait(rem)
+                if not out_q:
+                    raise EOFError("sidecar stdout closed unexpectedly")
+                return out_q.pop(0)
+
+        try:
+            ready = next_msg()
+            self.assertEqual(ready["type"], "ready")
+            self.assertEqual(ready["rewrite_mode"], "cloud")
+
+            with wave.open(str(wav_path), "rb") as wf:
+                pcm = wf.readframes(wf.getnframes())
+            proc.stdin.write(json.dumps({"cmd": "reset", "turn": 1}) + "\n")
+            proc.stdin.flush()
+            self.assertEqual(next_msg()["type"], "reset")
+
+            chunk = 1600 * 2  # 100ms
+            for i in range(0, len(pcm), chunk):
+                b64 = base64.b64encode(pcm[i:i + chunk]).decode("ascii")
+                proc.stdin.write(json.dumps({"cmd": "audio", "pcm": b64}) + "\n")
+            # Feed 500ms silence so pause-triggered cloud rewrite runs mid-turn
+            silent_b64 = base64.b64encode(b"\x00" * (1600 * 2)).decode("ascii")
+            for _ in range(5):
+                proc.stdin.write(json.dumps({"cmd": "audio", "pcm": silent_b64}) + "\n")
+                proc.stdin.flush()
+                time.sleep(0.03)
+            # Wait briefly for mock HTTP response to trigger on_rewrite_update
+            time.sleep(0.25)
+            proc.stdin.write(json.dumps({"cmd": "finish"}) + "\n")
+            proc.stdin.flush()
+
+            msgs = []
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                obj = next_msg(max(0.1, deadline - time.monotonic()))
+                msgs.append(obj)
+                if obj.get("type") == "final":
+                    break
+
+            finals = [m for m in msgs if m.get("type") == "final"]
+            self.assertEqual(len(finals), 1)
+            final = finals[0]
+            self.assertTrue(srv.calls, "expected cloud endpoint to be called")
+            self.assertTrue(final.get("cloud_spans"), f"expected cloud_spans in final: {final}")
+            for a, b in final["cloud_spans"]:
+                self.assertGreater(b, a)
+                self.assertLessEqual(b, len(final["text"]))
+
+            cloud_partials = [m for m in msgs if m.get("type") == "partial" and m.get("cloud_spans")]
+            self.assertTrue(cloud_partials, f"expected partial with cloud_spans, got {msgs}")
+
+            # Switch to off -> next turn must never emit cloud_spans
+            proc.stdin.write(json.dumps({"cmd": "set", "key": "rewrite_mode", "value": "off"}) + "\n")
+            proc.stdin.flush()
+            self.assertEqual(next_msg()["type"], "set_ack")
+
+            proc.stdin.write(json.dumps({"cmd": "reset", "turn": 2}) + "\n")
+            proc.stdin.flush()
+            self.assertEqual(next_msg()["type"], "reset")
+            for i in range(0, len(pcm), chunk):
+                b64 = base64.b64encode(pcm[i:i + chunk]).decode("ascii")
+                proc.stdin.write(json.dumps({"cmd": "audio", "pcm": b64}) + "\n")
+            proc.stdin.write(json.dumps({"cmd": "finish"}) + "\n")
+            proc.stdin.flush()
+            msgs2 = []
+            deadline2 = time.monotonic() + 10.0
+            while time.monotonic() < deadline2:
+                obj = next_msg(max(0.1, deadline2 - time.monotonic()))
+                msgs2.append(obj)
+                if obj.get("type") == "final":
+                    break
+            self.assertFalse(any(m.get("cloud_spans") for m in msgs2), f"unexpected cloud_spans when off: {msgs2}")
+
+            proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
+            proc.stdin.flush()
+            proc.wait(timeout=10)
+        finally:
+            srv.close()
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=5)
+            reader.join(timeout=2)
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    pipe.close()
+
+
+class PostRewriteV3Tests(unittest.TestCase):
+    def test_filter_rewrite_v3_guards_and_punct_preservation(self):
+        # Legitimate comma/space insertions must still work (no regression for post_rewrite=off).
+        self.assertEqual(
+            pf.filter_rewrite("我们测一下这个功能", "我们，测一下这个功能", allow_ascii_swap=True),
+            "我们，测一下这个功能",
+        )
+        # Never delete or alter question marks.
+        self.assertEqual(
+            pf.filter_rewrite("这个功能能用吗？", "这个功能能用吗", allow_ascii_swap=True),
+            "这个功能能用吗？",
+        )
+        self.assertEqual(
+            pf.filter_rewrite("这个功能能用吗？", "这个功能能用吗。", allow_ascii_swap=True),
+            "这个功能能用吗？",
+        )
+        # Never split ASCII technical tokens by inserting spaces or replacing internal dot.
+        self.assertEqual(
+            pf.filter_rewrite("请打开CLAUDE.md文件", "请打开CLAUDE .md文件", allow_ascii_swap=True),
+            "请打开CLAUDE.md文件",
+        )
+        self.assertEqual(
+            pf.filter_rewrite("请打开CLAUDE.md文件", "请打开CLAUDE、md文件", allow_ascii_swap=True),
+            "请打开CLAUDE.md文件",
+        )
+        # Multiline LLM replies must be rejected wholly instead of truncating.
+        self.assertEqual(
+            pf.filter_rewrite("第一句测试一下", "第一句测试一下\n解释说明", allow_ascii_swap=True),
+            "第一句测试一下",
+        )
+        # Negation polarity flips must be blocked bidirectionally even in multi-char spans.
+        self.assertEqual(
+            pf.filter_rewrite("今天不去看电影", "今天步去看电影", allow_ascii_swap=True),
+            "今天不去看电影",
+        )
+        self.assertEqual(
+            pf.filter_rewrite("我们没有办法了", "我们每有办法了", allow_ascii_swap=True),
+            "我们没有办法了",
+        )
+        # max_cjk_changed counts replace + delete + insert cumulatively.
+        src = "啊我们测一下全全自动流逝输出效果"
+        cand = "我们测一下全自动的流式输出效果"  # delete 啊(1) + delete 全(1) + insert 的(1) + replace 逝->式(1) = 4
+        self.assertEqual(pf.filter_rewrite(src, cand, allow_ascii_swap=True, max_cjk_changed=3), src)
+        self.assertEqual(pf.filter_rewrite(src, cand, allow_ascii_swap=True, max_cjk_changed=4), cand)
+
+    def test_five_stage_post_rewrite_normalization_and_space_mode(self):
+        corr = asr.compile_corrections(([], [("CLOD", "CLAUDE.md")], ["CLAUDE.md"], ["语音输入法"]))
+        fuzzy = pf.compile_fuzzy_hotwords(["语音输入法"])
+        # Halfwidth comma in CJK prose is stripped in space mode while CLAUDE.md, 3D, and ? survive.
+        base = "我们 测一下 3D 和 CLAUDE.md 怎么用？"
+        cand = "我们,测一下 3D 和 CLAUDE.md 怎么用？"
+        out = asr.normalize_post_rewrite_output(
+            base, cand, use_itn=True, punct_mode="space",
+            merge_terms=True, fix_case=True, corrections=corr, fuzzy_hotwords=fuzzy,
+        )
+        self.assertIn("3D", out)
+        self.assertIn("CLAUDE.md", out)
+        self.assertTrue(out.endswith("？"))
+        self.assertNotIn(",", out)
+        # Trailing newly added halfwidth '!' in CJK prose is stripped in space mode.
+        out2 = asr.normalize_post_rewrite_output(
+            "今天效果很私化", "今天效果很丝滑!", use_itn=True, punct_mode="space",
+            merge_terms=True, fix_case=True, corrections=corr, fuzzy_hotwords=fuzzy,
+        )
+        self.assertEqual(out2, "今天效果很丝滑")
+
+    def test_keepalive_client_timeout_no_retry_and_no_body_leak(self):
+        def slow_or_err(path, _body):
+            if path.endswith("/slow"):
+                time.sleep(0.55)
+                return 200, {"ok": True}
+            return 500, {"secret": "SENSITIVE_SECRET_TOKEN_XYZ"}
+
+        srv = _MockLLMServer(slow_or_err)
+        try:
+            c_slow = sr._KeepAliveClient(f"http://127.0.0.1:{srv.port}/slow", timeout=0.2)
+            t0 = time.monotonic()
+            with self.assertRaises((TimeoutError, OSError)):
+                c_slow.post_json({"a": 1}, {}, timeout=0.2)
+            dt = time.monotonic() - t0
+            self.assertLess(dt, 0.5, f"timeout should not retry and double wait, took {dt:.3f}s")
+            self.assertEqual(len(srv.calls), 1, "timeout must not trigger retry")
+            c_slow.close()
+
+            c_err = sr._KeepAliveClient(f"http://127.0.0.1:{srv.port}/err", timeout=1.0)
+            with self.assertRaises(sr._HttpStatusError) as cm:
+                c_err.post_json({"a": 1}, {}, timeout=1.0)
+            self.assertEqual(str(cm.exception), "HTTP 500")
+            self.assertNotIn("SENSITIVE_SECRET_TOKEN_XYZ", str(cm.exception))
+            c_err.close()
+        finally:
+            srv.close()
+
+    def test_post_rewrite_worker_isolation_context_cancel_and_auto_learn(self):
+        seen_sys: list[str] = []
+
+        def handle(_path, body):
+            seen_sys.append(body["messages"][0]["content"])
+            text = body["messages"][-1]["content"]
+            return 200, {"choices": [{"message": {"content": text.replace("流逝", "流式")}}]}
+
+        srv = _MockLLMServer(handle)
+        results: list[dict] = []
+        learned: list[tuple] = []
+        ev = threading.Event()
+
+        def on_post(obj):
+            results.append(obj)
+            ev.set()
+
+        rw = sr.SemanticRewriter(
+            mode="cloud",
+            post_rewrite="auto",
+            cloud_url=srv.openai_url,
+            cloud_model="fast-test",
+            cloud_api_key="test-token",
+            on_learned=lambda s, d, m, p: learned.append((s, d, m)),
+            on_post_rewrite=on_post,
+        )
+        try:
+            # Hold-phase APIs must stay strictly local (zero cloud calls).
+            rw.reset_turn()
+            rw.observe("因为我们是流逝输出，请检查一下。", idle_sec=0.5)
+            self.assertEqual(rw.apply_cached("因为我们是流逝输出，请检查一下。"), "因为我们是流逝输出，请检查一下。")
+            out, ms, changed = rw.finish_rewrite("因为我们是流逝输出，请检查一下。")
+            self.assertEqual(out, "因为我们是流逝输出，请检查一下。")
+            self.assertFalse(changed)
+            self.assertEqual(len(srv.calls), 0)
+
+            # Enqueue post-rewrite: wakes quickly via Condition, emits post_rewrite, zero auto_learn.
+            t0 = time.perf_counter()
+            rw.enqueue_post_rewrite(11, "因为我们是流逝输出。", ctx_key="0x1:100:Edit")
+            self.assertTrue(ev.wait(timeout=1.5))
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertLess(dt_ms, 250.0, f"expected prompt Condition wakeup, took {dt_ms:.1f}ms")
+            r1 = results[-1]
+            self.assertEqual(r1["post_id"], 11)
+            self.assertEqual(r1["status"], "ok")
+            self.assertTrue(r1["changed"])
+            self.assertEqual(r1["text"], "因为我们是流式输出。")
+            self.assertEqual(r1["cloud_spans"], [[6, 7]])
+            self.assertEqual(learned, [], "post_rewrite must never auto-learn before Rust confirms")
+
+            # Same ctx_key sees confirmed base ("流逝"), NOT unverified rewritten ("流式").
+            ev.clear()
+            rw.enqueue_post_rewrite(12, "第二句也是流逝输出。", ctx_key="0x1:100:Edit")
+            self.assertTrue(ev.wait(timeout=1.5))
+            self.assertIn("因为我们是流逝输出", seen_sys[-1])
+            self.assertNotIn("因为我们是流式输出", seen_sys[-1])
+
+            # Switching ctx_key clears prior window context completely.
+            ev.clear()
+            rw.enqueue_post_rewrite(13, "新窗口的流逝输出。", ctx_key="0x2:200:Chrome_WidgetWin_1")
+            self.assertTrue(ev.wait(timeout=1.5))
+            self.assertNotIn("因为我们是流逝输出", seen_sys[-1])
+            self.assertNotIn("第二句也是流逝输出", seen_sys[-1])
+            # set_mode clears recent context completely; inactive enqueue must not mutate it.
+            rw.set_mode("off")
+            self.assertEqual(
+                rw.enqueue_post_rewrite(15, "关闭后不应入队也不应污染语境。", ctx_key="0x3:300:Edit"),
+                0,
+            )
+            self.assertEqual(list(rw._recent_context), [])
+            rw.set_mode("cloud")
+            rw.set_post_rewrite("auto")
+            ev.clear()
+            rw.enqueue_post_rewrite(14, "切模式后的流逝输出。", ctx_key="0x2:200:Chrome_WidgetWin_1")
+            self.assertTrue(ev.wait(timeout=1.5))
+            self.assertNotIn("新窗口的流逝输出", seen_sys[-1])
+        finally:
+            rw.close()
+            srv.close()
+
+        # Missing API key returns status="nokey" without 5s backoff.
+        nokey_res: list[dict] = []
+        ev_nk = threading.Event()
+        rw_nk = sr.SemanticRewriter(
+            mode="cloud",
+            post_rewrite="auto",
+            cloud_url="http://127.0.0.1:1/v1/chat/completions",
+            cloud_model="fast-test",
+            cloud_key_env="OUUUTPUT_TEST_MISSING_KEY_ENV_XYZ",
+            on_post_rewrite=lambda obj: (nokey_res.append(obj), ev_nk.set()),
+        )
+        try:
+            rw_nk.enqueue_post_rewrite(21, "测试缺失密钥返回状态。", ctx_key="0x9:1:Edit")
+            self.assertTrue(ev_nk.wait(timeout=1.5))
+            self.assertEqual(nokey_res[-1]["status"], "nokey")
+            self.assertFalse(nokey_res[-1]["changed"])
+        finally:
+            rw_nk.close()
+
+        # auto_learn: cloud_post rejects CJK->ASCII blind swap and requires cnt >= 2 even for >=4 chars.
+        with tempfile.TemporaryDirectory() as td:
+            jpath = os.path.join(td, al.FILE_NAME)
+            learner = al.AutoLearner(jpath)
+            self.assertEqual(
+                learner.learn_from_pair("我在吉特哈布看过", "我在GitHub看过", source="cloud_post"),
+                [],
+            )
+            # Defense-in-depth: negation flip must never be learned even if passed directly.
+            self.assertEqual(
+                learner.learn_from_pair("请不要删掉这行", "请部要删掉这行", source="cloud_post"),
+                [],
+            )
+            learner.learn_from_pair("测试刘是书处", "测试流式输出", source="cloud_post")
+            self.assertEqual(learner.active_rules(), ([], []))
+            learner.learn_from_pair("这是刘是书处", "这是流式输出", source="cloud_post")
+            repls, _ = learner.active_rules()
+            self.assertIn(("刘是书处", "流式输出"), repls)
+
+    def test_tinyasr_sidecar_post_rewrite_end_to_end_and_vad_isolation(self):
+        dll = REPO / "tools" / "tinyasr.dll"
+        tdir = REPO / "models" / "tinyasr-zh"
+        wav_path = REPO / "models" / "sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23" / "test_wavs" / "0.wav"
+        if not (dll.is_file() and tdir.is_dir() and wav_path.is_file()):
+            self.skipTest("TinyASR artifacts or test wav not present")
+
+        py = pathlib.Path(r"F:\Tools\ouuutput\runtime\python.exe")
+        if not py.is_file():
+            py = pathlib.Path(sys.executable)
+
+        def pick_homophone_edit(text: str) -> str:
+            tbl = pf._load_table()
+            for idx, ch in enumerate(text):
+                if ch in ("的", "地", "得"):
+                    return text[:idx] + ("得" if ch == "的" else "的") + text[idx + 1 :]
+                pys = tbl.get(ch, ())
+                if not pys:
+                    continue
+                for cand, cpys in tbl.items():
+                    if cand != ch and pys[0] in cpys and cand not in pf._NEGATION_CHARS and ch not in pf._NEGATION_CHARS:
+                        return text[:idx] + cand + text[idx + 1 :]
+            return text
+
+        def handle(_path, body):
+            text = body["messages"][-1]["content"]
+            return 200, {"content": [{"type": "text", "text": pick_homophone_edit(text)}]}
+
+        srv = _MockLLMServer(handle)
+        proc = subprocess.Popen(
+            [
+                str(py), "-B", str(TOOLS / "asr_sidecar.py"),
+                "--engine", "tinyasr",
+                "--tinyasr-dir", str(tdir),
+                "--tinyasr-dll", str(dll),
+                "--rewrite-mode", "cloud",
+                "--post-rewrite", "auto",
+                "--rule2", "0.4",
+                "--rewrite-cloud-url", srv.anthropic_url,
+                "--rewrite-cloud-model", "mock-cloud",
+                "--no-auto-learn",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            env={**os.environ, "OUUUTPUT_REWRITE_API_KEY": "test-cloud-token"},
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        out_q: list[dict] = []
+        out_cv = threading.Condition()
+        reader_done = [False]
+
+        def _drain():
+            try:
+                assert proc.stdout is not None
+                for ln in proc.stdout:
+                    ln = ln.strip()
+                    if not ln:
+                        continue
+                    obj = json.loads(ln)
+                    with out_cv:
+                        out_q.append(obj)
+                        out_cv.notify_all()
+            finally:
+                with out_cv:
+                    reader_done[0] = True
+                    out_cv.notify_all()
+
+        reader = threading.Thread(target=_drain, daemon=True)
+        reader.start()
+
+        def next_msg(timeout_sec: float = 10.0) -> dict:
+            deadline = time.monotonic() + timeout_sec
+            with out_cv:
+                while not out_q and not reader_done[0]:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise TimeoutError("timed out waiting for sidecar stdout")
+                    out_cv.wait(rem)
+                if not out_q:
+                    raise EOFError("sidecar stdout closed unexpectedly")
+                return out_q.pop(0)
+
+        try:
+            ready = next_msg()
+            self.assertEqual(ready["type"], "ready")
+            self.assertEqual(ready["post_rewrite"], "auto")
+
+            with wave.open(str(wav_path), "rb") as wf:
+                pcm = wf.readframes(wf.getnframes())
+            proc.stdin.write(json.dumps({"cmd": "reset", "turn": 1}) + "\n")
+            proc.stdin.flush()
+            self.assertEqual(next_msg()["type"], "reset")
+
+            chunk = 1600 * 2
+            for i in range(0, len(pcm), chunk):
+                b64 = base64.b64encode(pcm[i:i + chunk]).decode("ascii")
+                proc.stdin.write(json.dumps({"cmd": "audio", "pcm": b64}) + "\n")
+            # Feed 500ms silence -> triggers TinyASR VAD endpoint (>= 0.4s)
+            silent_b64 = base64.b64encode(b"\x00" * (1600 * 2)).decode("ascii")
+            for _ in range(5):
+                proc.stdin.write(json.dumps({"cmd": "audio", "pcm": silent_b64}) + "\n")
+            proc.stdin.write(json.dumps({"cmd": "finish"}) + "\n")
+            proc.stdin.flush()
+
+            msgs = []
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                obj = next_msg(max(0.1, deadline - time.monotonic()))
+                msgs.append(obj)
+                if obj.get("type") == "final" and obj.get("reason") == "finish":
+                    break
+
+            # Hold + VAD endpoint + finish must make ZERO cloud calls and emit ZERO cloud_spans.
+            self.assertEqual(len(srv.calls), 0, f"expected zero cloud calls before rewrite_after_commit, got {srv.calls}")
+            self.assertFalse(any(m.get("cloud_spans") for m in msgs), f"unexpected cloud_spans before commit: {msgs}")
+            finals_text = "".join(m.get("text", "") for m in msgs if m.get("type") == "final" and m.get("text"))
+            self.assertTrue(finals_text)
+
+            # Now Rust commits and requests post-rewrite.
+            proc.stdin.write(json.dumps({
+                "cmd": "rewrite_after_commit",
+                "post_id": 42,
+                "text": finals_text,
+                "ctx_key": "0x1234:999:Edit",
+            }) + "\n")
+            proc.stdin.flush()
+
+            pr = next_msg(5.0)
+            self.assertEqual(pr["type"], "post_rewrite")
+            self.assertEqual(pr["post_id"], 42)
+            self.assertEqual(pr["base"], finals_text)
+            self.assertEqual(pr["status"], "ok")
+            self.assertTrue(pr["changed"])
+            self.assertTrue(pr.get("cloud_spans"))
+            self.assertNotIn("turn", pr, "post_rewrite must bypass TurnSequence wrapping")
+            self.assertEqual(len(srv.calls), 1)
+
+            proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
+            proc.stdin.flush()
+            proc.wait(timeout=10)
+        finally:
+            srv.close()
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=5)
+            reader.join(timeout=2)
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    pipe.close()
+
+    def test_tinyasr_sidecar_sensitive_turn_blocks_cloud_and_autolearn(self):
+        dll = REPO / "tools" / "tinyasr.dll"
+        tdir = REPO / "models" / "tinyasr-zh"
+        wav_path = REPO / "models" / "sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23" / "test_wavs" / "0.wav"
+        if not (dll.is_file() and tdir.is_dir() and wav_path.is_file()):
+            self.skipTest("TinyASR artifacts or test wav not present")
+
+        py = pathlib.Path(r"F:\Tools\ouuutput\runtime\python.exe")
+        if not py.is_file():
+            py = pathlib.Path(sys.executable)
+
+        def pick_homophone_edit(text: str) -> str:
+            tbl = pf._load_table()
+            for idx, ch in enumerate(text):
+                if ch in ("的", "地", "得"):
+                    return text[:idx] + ("得" if ch == "的" else "的") + text[idx + 1 :]
+                pys = tbl.get(ch, ())
+                if not pys:
+                    continue
+                for cand, cpys in tbl.items():
+                    if cand != ch and pys[0] in cpys and cand not in pf._NEGATION_CHARS and ch not in pf._NEGATION_CHARS:
+                        return text[:idx] + cand + text[idx + 1 :]
+            return text
+
+        seen_prompts: list[str] = []
+
+        def handle(_path, body):
+            seen_prompts.append(str(body.get("system", "")))
+            text = body["messages"][-1]["content"]
+            return 200, {"content": [{"type": "text", "text": pick_homophone_edit(text)}]}
+
+        srv = _MockLLMServer(handle)
+        with tempfile.TemporaryDirectory() as td:
+            pw_path = pathlib.Path(td) / "personal-words.txt"
+            pw_path.write_text("", encoding="utf-8")
+            al_path = pathlib.Path(td) / al.FILE_NAME
+            proc = subprocess.Popen(
+                [
+                    str(py), "-B", str(TOOLS / "asr_sidecar.py"),
+                    "--engine", "tinyasr",
+                    "--tinyasr-dir", str(tdir),
+                    "--tinyasr-dll", str(dll),
+                    "--personal-words", str(pw_path),
+                    "--rewrite-mode", "cloud",
+                    "--post-rewrite", "off",
+                    "--rewrite-cloud-url", srv.anthropic_url,
+                    "--rewrite-cloud-model", "mock-cloud",
+                    "--auto-learned-path", str(al_path),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                env={**os.environ, "OUUUTPUT_REWRITE_API_KEY": "test-cloud-token"},
+            )
+            assert proc.stdin is not None and proc.stdout is not None
+            out_q: list[dict] = []
+            out_cv = threading.Condition()
+            reader_done = [False]
+
+            def _drain():
+                try:
+                    assert proc.stdout is not None
+                    for ln in proc.stdout:
+                        ln = ln.strip()
+                        if not ln:
+                            continue
+                        obj = json.loads(ln)
+                        with out_cv:
+                            out_q.append(obj)
+                            out_cv.notify_all()
+                finally:
+                    with out_cv:
+                        reader_done[0] = True
+                        out_cv.notify_all()
+
+            reader = threading.Thread(target=_drain, daemon=True)
+            reader.start()
+
+            def next_msg(timeout_sec: float = 10.0) -> dict:
+                deadline = time.monotonic() + timeout_sec
+                with out_cv:
+                    while not out_q and not reader_done[0]:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            raise TimeoutError("timed out waiting for sidecar stdout")
+                        out_cv.wait(rem)
+                    if not out_q:
+                        raise EOFError("sidecar stdout closed unexpectedly")
+                    return out_q.pop(0)
+
+            try:
+                ready = next_msg()
+                self.assertEqual(ready["type"], "ready")
+                with wave.open(str(wav_path), "rb") as wf:
+                    pcm = wf.readframes(wf.getnframes())
+                chunk = 1600 * 2
+                silent_b64 = base64.b64encode(b"\x00" * (1600 * 2)).decode("ascii")
+
+                # Turn 1: sensitive=True even with rewrite_mode=cloud & post_rewrite=off
+                proc.stdin.write(json.dumps({"cmd": "reset", "turn": 1, "sensitive": True}) + "\n")
+                proc.stdin.flush()
+                self.assertEqual(next_msg()["type"], "reset")
+                for i in range(0, len(pcm), chunk):
+                    b64 = base64.b64encode(pcm[i:i + chunk]).decode("ascii")
+                    proc.stdin.write(json.dumps({"cmd": "audio", "pcm": b64}) + "\n")
+                for _ in range(5):
+                    proc.stdin.write(json.dumps({"cmd": "audio", "pcm": silent_b64}) + "\n")
+                    proc.stdin.flush()
+                    time.sleep(0.03)
+                time.sleep(0.25)
+                proc.stdin.write(json.dumps({"cmd": "finish"}) + "\n")
+                proc.stdin.flush()
+
+                msgs1 = []
+                dl1 = time.monotonic() + 10.0
+                while time.monotonic() < dl1:
+                    obj = next_msg(max(0.1, dl1 - time.monotonic()))
+                    msgs1.append(obj)
+                    if obj.get("type") == "final":
+                        break
+                finals1 = [m for m in msgs1 if m.get("type") == "final"]
+                self.assertEqual(len(finals1), 1)
+                sens_text = finals1[0]["text"]
+                self.assertTrue(sens_text)
+
+                # Explicit learn & rewrite_after_commit during sensitive turn must also be ignored
+                proc.stdin.write(json.dumps({
+                    "cmd": "learn",
+                    "before": "测试敏感改写",
+                    "after": "测试隐私改写",
+                    "source": "user_edit",
+                }) + "\n")
+                proc.stdin.write(json.dumps({
+                    "cmd": "rewrite_after_commit",
+                    "post_id": 77,
+                    "text": sens_text,
+                    "ctx_key": "0x1:1:Edit",
+                }) + "\n")
+                proc.stdin.flush()
+                time.sleep(0.25)
+
+                self.assertEqual(len(srv.calls), 0, f"sensitive turn leaked to cloud: {srv.calls}")
+                self.assertFalse(any(m.get("cloud_spans") for m in msgs1))
+                self.assertFalse(al_path.exists(), "sensitive turn wrote auto-learned.json")
+
+                # Turn 2: normal turn resumes cloud rewrite with ZERO context leak from Turn 1
+                proc.stdin.write(json.dumps({"cmd": "reset", "turn": 2, "sensitive": False}) + "\n")
+                proc.stdin.flush()
+                while True:
+                    m = next_msg()
+                    self.assertNotEqual(m.get("type"), "post_rewrite")
+                    if m.get("type") == "reset":
+                        break
+
+                for i in range(0, len(pcm), chunk):
+                    b64 = base64.b64encode(pcm[i:i + chunk]).decode("ascii")
+                    proc.stdin.write(json.dumps({"cmd": "audio", "pcm": b64}) + "\n")
+                for _ in range(5):
+                    proc.stdin.write(json.dumps({"cmd": "audio", "pcm": silent_b64}) + "\n")
+                    proc.stdin.flush()
+                    time.sleep(0.03)
+                time.sleep(0.25)
+                proc.stdin.write(json.dumps({"cmd": "finish"}) + "\n")
+                proc.stdin.flush()
+
+                msgs2 = []
+                dl2 = time.monotonic() + 10.0
+                while time.monotonic() < dl2:
+                    obj = next_msg(max(0.1, dl2 - time.monotonic()))
+                    msgs2.append(obj)
+                    if obj.get("type") == "final":
+                        break
+                self.assertTrue(srv.calls, "expected normal turn 2 to resume cloud calls")
+                self.assertNotIn(sens_text, seen_prompts[0])
+
+                proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
+                proc.stdin.flush()
+                proc.wait(timeout=10)
+            finally:
+                srv.close()
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+                reader.join(timeout=2)
+                for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        pipe.close()
 
 
 if __name__ == "__main__":

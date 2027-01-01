@@ -1,12 +1,12 @@
 # 上屏策略、焦点保护与离线回归
 
-以下说明适用于 `v0.4.13`。请从同一版代码取得 Rust 主程序与 `tools/asr_sidecar.py`、`tools/itn.py`，不要只替换单侧。
+以下说明适用于 `v0.4.14`。请从同一版代码取得 Rust 主程序与 `tools/` 下全部侧车脚本（含 `asr_sidecar.py`、`semantic_rewrite.py`、`pinyin_fuzzy.py`、`auto_learn.py`、`itn.py`），不要只替换单侧。
 
 ## 自定义热词的字面输出契约
 
 - 正确词是输出唯一真相源，原生提示和自动派生的读法只用于匹配。大小写、内部空格、技术符号均不改变；独立目标优先于推断目标，同音歧义不随机选择；保留短语覆盖自动规则。
 - 已登记复合词可继承明确配置的分隔符组件别名，至多一轮、每目标有限候选；未登记复合词和域名不继承，不修改个人词库。独立热词定稿在标点插入前匹配，避免多余句点；一般文本仍经过正常排版并最后输出精确词。
-- 实测入口：`tools/test_text_contract.py`、`tools/test_personal_corrections_ipc.py --package dist/ouuutput-0.4.13-win64`、`tools/test_hotword_ui.py --package dist/ouuutput-0.4.13-win64`。
+- 实测入口：`tools/test_text_contract.py`、`tools/test_semantic_rewrite.py`、`tools/test_post_rewrite_e2e.py`、`tools/test_personal_corrections_ipc.py --package dist/ouuutput-0.4.14-win64`、`tools/test_hotword_ui.py --package dist/ouuutput-0.4.14-win64`。
 
 ## 技术数字正文契约
 
@@ -14,12 +14,17 @@
 - 用户显式热词和保护词跨度在 ITN 内暂时屏蔽、在标点前恢复；终稿在格式化后保持用户手填目标字面。通用技术归一用于匹配和排版，不向个人词库写入推断。纯技术标识按字面输出，不额外补句点。
 - 测试包括合成公开格式、正负控、真实标点和 ASR IPC；本地日志中的原始语句不得提交 Git 或外发，避免把转写文字当成语音真值。
 
-## 上屏策略（`v0.4.13`）
+## 上屏策略（`v0.4.14`）
 
 ### 默认模式：HUD 实时流式修订 → 松手一次直投（`stream = false`）
 
 - 按住热键说话时，流式识别、改口与临时标点变化全部在置顶悬浮 HUD 中实时呈现，同时背景的流光光晕（`halo`）/ 声波（`orb`）/ 白环（`ring`）动画持续运行，不向目标窗口发送任何退格或半成品文字。
 - 松手并完成尾音识别后，若焦点仍在按下热键时的原窗口且期间未检测到用户的物理按键或鼠标点击，直接通过目标窗口对应通道（`SendInput` 或 `PostMessage(WM_CHAR)`）一次性投递整句终稿。
+- **贴后云端改写（`post_rewrite = auto`，仅在 `rewrite_mode = cloud` 且默认 HUD 模式生效）**：按住期间只运行本地改写（琥珀黄），松手瞬间直投本地稿，随后在 `post_rewrite_window_ms`（默认 3000 ms）内异步请求云端快模型并返回：
+  - **Tier 1**（原生 Unicode `Edit` / `RichEdit`）：`EM_SETSEL` / `EM_REPLACESEL` 精准替换并通过全串读回核验（长度、前缀、替换片与后缀）。
+  - **Tier 2**（微信、Chrome/Edge/Firefox/Arc/Brave 等浏览器、Electron、Qt 及普通桌面应用）：公共前缀剪枝后在 `post_rewrite_max_bs`（默认 18）与 `post_rewrite_max_ratio`（默认 0.60）预算门控内退格补写，受焦点、物理输入代际与热键代际硬门控；写前护栏取消（`CancelledBeforeWrite`）不误伤内存恢复稿与撤回槽位。
+  - **Tier 3**（仅终端类进程 `DEFAULT_TERMINAL_EXES`、非退格通道、空或提权进程名、只读/ANSI 控件，或运行期护栏命中）：静默回退悬浮 HUD 珊瑚红建议并留存托盘可复制恢复稿。
+- **隐私应用零留痕保护**：密码框（`ES_PASSWORD`）与 `post_rewrite_private` 名单应用（配置非空且目标进程名无法识别时 Fail-Closed 视为敏感窗口）严禁发起云端请求，日志自动脱敏为 `[sensitive redacted]` 且不留存内存恢复稿、剪贴板兜底、上下文历史与语料。
 - **不再使用跨进程 UI Automation（UIA）核验光标或正文**：彻底避免微信、终端、浏览器、Electron 等不暴露 UIA 光标的软件被误判拒写，以及跨进程 UIA COM/ALPC 等待拖死听写线程导致快捷键无响应的问题。
 - 前导空格探测（`caretctx`）仅对标准 Edit / RichEdit 控件发送带 `30ms` 超时（`SMTO_ABORTIFHUNG`）的窗口消息，单次超时即退回「未知」。左侧已有空白或行首不补；未知时尊重前置开关。按句绑定同一控件，不通过 UIA 猜测其他输入框。相邻分段按绑定句柄和物理输入代数去重，绝不把上个窗口的空格沿用到另一窗口。
 - 过滤控制字符（禁止注入回车、换行、Tab、行分隔符）及超长异常文本（上限 8192 UTF-16 码元），绝不代按发送键。
@@ -51,6 +56,8 @@ python -X utf8 tools/_selftest_textfix.py
 python -X utf8 tools/test_punct_guard.py
 python -X utf8 tools/test_text_contract.py
 python -X utf8 tools/test_xasr_hints.py
+python -X utf8 tools/test_semantic_rewrite.py
+python -X utf8 tools/test_post_rewrite_e2e.py
 python -X utf8 tools/repair.py
 ```
 

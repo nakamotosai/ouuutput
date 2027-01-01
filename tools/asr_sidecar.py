@@ -100,7 +100,7 @@ def _make_learner(a):
     return auto_learn.AutoLearner(path, note_fn=note)
 
 
-def _make_rewriter(a, on_update, on_learned=None):
+def _make_rewriter(a, on_update, on_learned=None, on_post_rewrite=None):
     return semantic_rewrite.SemanticRewriter(
         mode=getattr(a, "rewrite_mode", "off"),
         local_model=getattr(a, "rewrite_local_model", "") or "",
@@ -113,6 +113,8 @@ def _make_rewriter(a, on_update, on_learned=None):
         note_fn=note,
         on_update=on_update,
         on_learned=on_learned,
+        post_rewrite=getattr(a, "post_rewrite", "off") or "off",
+        on_post_rewrite=on_post_rewrite,
     )
 
 
@@ -282,6 +284,104 @@ def _is_bare_number(t):
     return all(p.isdigit() for p in body.split('.'))
 
 
+def finalize_rendered_tail(t, use_itn=True, punct_mode="keep",
+                           merge_terms=True, fix_case=True,
+                           corrections=None, fuzzy_hotwords=None):
+    """5-stage post-punctuation normalization shared by render_text and post_rewrite."""
+    t = polish_mod.polish(t, space_mode=punct_mode == "space")
+    # 排版整形放最后:标点已经落定,才轮到「标点转空格」和「英文拆字合并」。
+    # 反过来做的话,标点模型会看到被抹掉标点的句子,断句会变差。
+    if merge_terms or punct_mode != "keep" or fix_case:
+        t = textfix_mod.normalize(t, punct_mode, fix_case=fix_case, merge_terms=merge_terms)
+    # 句尾空白一律砍掉:开「标点转空格」时句末的「。」会变成空格(定稿也留着),
+    # 上屏就变成「12345 」—— 用户要「读验证码直接贴」,尾巴上多一个空格就贴不进去。
+    # 流式阶段也一样:句尾那个空格下一帧还要重算,本来就不该显示。
+    if use_itn:
+        # The punctuation/case stages can reinsert spaces or lower unit case.
+        # Reapply only the same idempotent technical grammar; keep personal
+        # matches protected and apply their literal outputs the very last.
+        t = itn_mod.normalize_technical(t, correction_spans(t, corrections))
+    out = apply_corrections(t.rstrip(), corrections)
+    if fuzzy_hotwords:
+        out = pinyin_fuzzy.apply_fuzzy_hotwords(out, fuzzy_hotwords, correction_spans(out, corrections))
+    return out
+
+
+def normalize_post_rewrite_output(base, candidate, use_itn=True, punct_mode="keep",
+                                  merge_terms=True, fix_case=True,
+                                  corrections=None, fuzzy_hotwords=None,
+                                  max_cjk_changed=12):
+    """Apply the final 5-stage normalization to a post-commit cloud candidate
+    and re-verify numeric/symbol, question-mark, newline, and CJK-change guards."""
+    if not candidate or candidate == base:
+        return base
+    out = finalize_rendered_tail(
+        candidate,
+        use_itn=use_itn,
+        punct_mode=punct_mode,
+        merge_terms=merge_terms,
+        fix_case=fix_case,
+        corrections=corrections,
+        fuzzy_hotwords=fuzzy_hotwords,
+    )
+    if punct_mode == "space":
+        out = pinyin_fuzzy.revert_unwanted_halfwidth_punct(
+            base, out, protected_spans=correction_spans(out, corrections)
+        )
+    if not out or any(c in "\r\n" for c in out):
+        return base
+    if pinyin_fuzzy._question_marks(base) != pinyin_fuzzy._question_marks(out):
+        return base
+    if pinyin_fuzzy._numbers_and_symbols(base) != pinyin_fuzzy._numbers_and_symbols(out):
+        return base
+    if max_cjk_changed is not None and pinyin_fuzzy.count_cjk_diff(base, out) > max_cjk_changed:
+        return base
+    return out
+
+
+def _handle_post_rewrite_cmd(cmd, msg, rewriter, live, use_itn, load_prefs):
+    if cmd == "rewrite_after_commit":
+        if rewriter.is_sensitive_turn:
+            return True
+        post_id = int(msg.get("post_id") or 0)
+        text = str(msg.get("text") or "")
+        ctx_key = str(msg.get("ctx_key") or "")
+        punct_mode = live["punct_mode"]
+        merge_terms = live["merge_terms"]
+        fix_case = live["fix_case"]
+        prefs = load_prefs()
+        corrections = compile_corrections(prefs)
+        fuzzy = pinyin_fuzzy.compile_fuzzy_hotwords(prefs[3])
+        exact_hit = exact_correction(text, corrections) is not None
+
+        def _norm(base, cand):
+            return normalize_post_rewrite_output(
+                base,
+                cand,
+                use_itn=use_itn,
+                punct_mode=punct_mode,
+                merge_terms=merge_terms,
+                fix_case=fix_case,
+                corrections=corrections,
+                fuzzy_hotwords=fuzzy,
+            )
+
+        rewriter.enqueue_post_rewrite(
+            post_id,
+            text,
+            ctx_key=ctx_key,
+            personal_targets=prefs[3],
+            protected_terms=prefs[2],
+            normalize_fn=_norm,
+            exact_hit=exact_hit,
+        )
+        return True
+    if cmd == "cancel_post_rewrite":
+        rewriter.cancel_post_rewrite(int(msg.get("post_id") or 0))
+        return True
+    return False
+
+
 def render_text(t, punct=None, use_itn=True, punct_mode="keep",
                 merge_terms=True, fix_case=True, final=False, corrections=None,
                 fuzzy_hotwords=None):
@@ -331,23 +431,15 @@ def render_text(t, punct=None, use_itn=True, punct_mode="keep",
             note("[sidecar] 标点模型丢了正文,本句退回未加标点的文本")
         elif not final:
             t = drop_unsettled_tail_punctuation(t, before_punct)
-    t = polish_mod.polish(t, space_mode=punct_mode == "space")
-    # 排版整形放最后:标点已经落定,才轮到「标点转空格」和「英文拆字合并」。
-    # 反过来做的话,标点模型会看到被抹掉标点的句子,断句会变差。
-    if merge_terms or punct_mode != "keep" or fix_case:
-        t = textfix_mod.normalize(t, punct_mode, fix_case=fix_case, merge_terms=merge_terms)
-    # 句尾空白一律砍掉:开「标点转空格」时句末的「。」会变成空格(定稿也留着),
-    # 上屏就变成「12345 」—— 用户要「读验证码直接贴」,尾巴上多一个空格就贴不进去。
-    # 流式阶段也一样:句尾那个空格下一帧还要重算,本来就不该显示。
-    if use_itn:
-        # The punctuation/case stages can reinsert spaces or lower unit case.
-        # Reapply only the same idempotent technical grammar; keep personal
-        # matches protected and apply their literal outputs the very last.
-        t = itn_mod.normalize_technical(t, correction_spans(t, corrections))
-    out = apply_corrections(t.rstrip(), corrections)
-    if fuzzy_hotwords:
-        out = pinyin_fuzzy.apply_fuzzy_hotwords(out, fuzzy_hotwords, correction_spans(out, corrections))
-    return out
+    return finalize_rendered_tail(
+        t,
+        use_itn=use_itn,
+        punct_mode=punct_mode,
+        merge_terms=merge_terms,
+        fix_case=fix_case,
+        corrections=corrections,
+        fuzzy_hotwords=fuzzy_hotwords,
+    )
 
 
 def _word_lines(path, limit):
@@ -860,7 +952,7 @@ def _run_tinyasr(a):
     learner = _make_learner(a)
 
     def _on_learned(src, dst, source, protected):
-        if not live.get("auto_learn"):
+        if not live.get("auto_learn") or turn_sensitive:
             return
         prefs = personal_preferences(a.personal_words)
         manual_srcs = [s for s, _ in prefs[1]]
@@ -882,24 +974,37 @@ def _run_tinyasr(a):
     last_out = ""
     last_tick = 0.0
     silence_sec = 0.0
+    turn_sensitive = False
     turn_guard = {"rw_id": None, "done": True, "last_out": "", "last_base": "", "last_raw": ""}
 
     def on_rewrite_update(rw_id, latest_raw, rewritten_text):
         nonlocal last_out
+        if turn_sensitive or rewriter.is_post_cloud_active:
+            return
         with _emit_lock:
             if turn_guard["done"] or rw_id != turn_guard["rw_id"] or not rewritten_text:
                 return
-            disp = polish_mod.strip_terminal(rewritten_text, as_space=(live["punct_mode"] == "space"))
+            as_space = live["punct_mode"] == "space"
+            disp = polish_mod.strip_terminal(rewritten_text, as_space=as_space)
             if not disp or disp == turn_guard["last_out"]:
                 return
+            base_disp = polish_mod.strip_terminal(latest_raw, as_space=as_space) if latest_raw else ""
+            spans = (
+                semantic_rewrite.diff_rewritten_spans(base_disp, disp)
+                if rewriter.mode == "cloud" and base_disp
+                else []
+            )
             turn_guard["last_out"] = disp
             last_out = disp
-            _emit_locked({
+            payload = {
                 "type": "partial", "text": disp, "raw": latest_raw,
                 "ms": 0.0, "rewrite": True, "errors": _err["count"],
-            })
+            }
+            if spans:
+                payload["cloud_spans"] = spans
+            _emit_locked(payload)
 
-    rewriter = _make_rewriter(a, on_rewrite_update, on_learned=_on_learned)
+    rewriter = _make_rewriter(a, on_rewrite_update, on_learned=_on_learned, on_post_rewrite=emit)
 
     def ensure_session():
         nonlocal has_session, current_corrections, current_fuzzy
@@ -907,7 +1012,7 @@ def _run_tinyasr(a):
             preferences = _load_prefs()
             current_corrections = compile_corrections(preferences)
             current_fuzzy = pinyin_fuzzy.compile_fuzzy_hotwords(preferences[3])
-            rw_id = rewriter.reset_turn(preferences[3], preferences[2])
+            rw_id = rewriter.reset_turn(preferences[3], preferences[2], sensitive=turn_sensitive)
             with _emit_lock:
                 turn_guard["rw_id"] = rw_id
                 turn_guard["done"] = False
@@ -970,7 +1075,7 @@ def _run_tinyasr(a):
         nonlocal last_raw, last_out, last_tick
         raw_txt = _join_tiny_parts(committed_text, open_text, tail_text)
         if raw_txt == last_raw and not force:
-            if idle_sec >= 0.35 and turn_guard["last_base"]:
+            if not turn_sensitive and idle_sec >= 0.35 and turn_guard["last_base"]:
                 rewriter.observe(turn_guard["last_base"], idle_sec=idle_sec)
             return
         now = time.monotonic()
@@ -982,11 +1087,26 @@ def _run_tinyasr(a):
         if not base_out:
             return
         if not force:
-            rewriter.observe(base_out, idle_sec=idle_sec)
-            spliced = rewriter.apply_cached(base_out)
-            out = polish_mod.strip_terminal(spliced, as_space=(live["punct_mode"] == "space"))
+            if turn_sensitive:
+                spliced = base_out
+            else:
+                rewriter.observe(base_out, idle_sec=idle_sec)
+                spliced = rewriter.apply_cached(base_out)
+            as_space = live["punct_mode"] == "space"
+            out = polish_mod.strip_terminal(spliced, as_space=as_space)
+            base_disp = polish_mod.strip_terminal(base_out, as_space=as_space)
+            spans = (
+                semantic_rewrite.diff_rewritten_spans(base_disp, out)
+                if not turn_sensitive and rewriter.mode == "cloud" and spliced != base_out
+                else []
+            )
         else:
-            out = rewriter.apply_cached(base_out)
+            out = base_out if turn_sensitive else rewriter.apply_cached(base_out)
+            spans = (
+                semantic_rewrite.diff_rewritten_spans(base_out, out)
+                if not turn_sensitive and rewriter.mode == "cloud" and out != base_out
+                else []
+            )
         if not out:
             return
         with _emit_lock:
@@ -995,7 +1115,10 @@ def _run_tinyasr(a):
             if force or out != last_out:
                 last_out = out
                 turn_guard["last_out"] = out
-                _emit_locked({"type": "partial", "text": out, "raw": raw_txt, "ms": round(ms, 2), "errors": _err["count"]})
+                payload = {"type": "partial", "text": out, "raw": raw_txt, "ms": round(ms, 2), "errors": _err["count"]}
+                if spans:
+                    payload["cloud_spans"] = spans
+                _emit_locked(payload)
 
     emit({
         "type": "ready",
@@ -1007,6 +1130,7 @@ def _run_tinyasr(a):
         "hotwords": n_hot,
         "twopass": False,
         "rewrite_mode": rewriter.mode,
+        "post_rewrite": rewriter.post_rewrite,
         "errors": _err["count"],
     })
 
@@ -1036,15 +1160,26 @@ def _run_tinyasr(a):
                         if threshold > 0 and silence_sec >= threshold:
                             apply_events(eng.finish())
                             raw_txt, base_out, _ = render_cur(final=True)
-                            out, rw_ms, _ = rewriter.finish_rewrite(base_out)
-                            rewriter.record_context(out)
+                            if turn_sensitive or rewriter.is_post_cloud_active:
+                                out, rw_ms, rw_changed = base_out, 0.0, False
+                            else:
+                                out, rw_ms, rw_changed = rewriter.finish_rewrite(base_out)
+                                rewriter.record_context(out)
+                            spans = (
+                                semantic_rewrite.diff_rewritten_spans(base_out, out)
+                                if not turn_sensitive and rewriter.mode == "cloud" and rw_changed
+                                else []
+                            )
                             with _emit_lock:
                                 turn_guard["done"] = True
-                                _emit_locked({
+                                payload = {
                                     "type": "final", "text": out, "raw": raw_txt,
                                     "reason": "endpoint", "tail_chunks": 0,
                                     "rewrite_mode": rewriter.mode, "rewrite_ms": round(rw_ms, 1),
-                                })
+                                }
+                                if spans:
+                                    payload["cloud_spans"] = spans
+                                _emit_locked(payload)
                             reset_state()
                             silence_sec = 0.0
                 elif cmd == "pad":
@@ -1056,20 +1191,33 @@ def _run_tinyasr(a):
                     if has_session:
                         apply_events(eng.finish())
                     raw_txt, base_out, _ = render_cur(final=True)
-                    out, rw_ms, _ = rewriter.finish_rewrite(base_out)
-                    rewriter.record_context(out)
+                    if turn_sensitive or rewriter.is_post_cloud_active:
+                        out, rw_ms, rw_changed = base_out, 0.0, False
+                    else:
+                        out, rw_ms, rw_changed = rewriter.finish_rewrite(base_out)
+                        rewriter.record_context(out)
+                    spans = (
+                        semantic_rewrite.diff_rewritten_spans(base_out, out)
+                        if not turn_sensitive and rewriter.mode == "cloud" and rw_changed
+                        else []
+                    )
                     with _emit_lock:
                         turn_guard["done"] = True
-                        _emit_locked({
+                        payload = {
                             "type": "final", "text": out, "raw": raw_txt,
                             "reason": "finish", "tail_chunks": 0,
                             "twopass": False, "twopass_ms": 0.0,
                             "rewrite_mode": rewriter.mode, "rewrite_ms": round(rw_ms, 1),
-                        })
+                        }
+                        if spans:
+                            payload["cloud_spans"] = spans
+                        _emit_locked(payload)
                     reset_state()
+                elif _handle_post_rewrite_cmd(cmd, msg, rewriter, live, use_itn, _load_prefs):
+                    pass
                 elif cmd == "learn":
                     learned = []
-                    if live.get("auto_learn"):
+                    if live.get("auto_learn") and not turn_sensitive:
                         prefs = personal_preferences(a.personal_words)
                         learned = learner.learn_from_pair(
                             str(msg.get("before") or ""),
@@ -1109,14 +1257,17 @@ def _run_tinyasr(a):
                         live["auto_learn"] = bool(v) if v is not None else True
                     elif k == "rewrite_mode":
                         rewriter.set_mode(str(v) if v is not None else "off")
+                    elif k == "post_rewrite":
+                        rewriter.set_post_rewrite(str(v) if v is not None else "off")
                     emit({"type": "set_ack", "key": k, "ok": True})
                 elif cmd == "reset":
+                    turn_sensitive = bool(msg.get("sensitive", False))
                     with _emit_lock:
                         turn_guard["done"] = True
                         _sequence.reset(msg.get("turn"))
                     silence_sec = 0.0
                     reset_state()
-                    rewriter.reset_turn()
+                    rewriter.reset_turn(sensitive=turn_sensitive)
                     emit({"type": "reset", "ok": True})
                 elif cmd == "quit":
                     break
@@ -1171,6 +1322,8 @@ def main():
                     help="二遍用的模型目录(只有 --twopass 时才加载)")
     ap.add_argument("--rewrite-mode", default="off", choices=["off", "local", "cloud"],
                     help="流式语义纠错模式: off(默认) / local(本地CPU小模型) / cloud(云端快模型)")
+    ap.add_argument("--post-rewrite", default="off", choices=["off", "hud", "auto"],
+                    help="贴后云端改写模式: off(默认) / hud / auto")
     ap.add_argument("--rewrite-local-model", default="", help="本地纠错 GGUF 模型路径")
     ap.add_argument("--rewrite-local-server", default="", help="llama-server.exe 路径")
     ap.add_argument("--rewrite-local-threads", type=int, default=4, help="本地纠错 CPU 线程数")
@@ -1380,7 +1533,7 @@ def main():
     learner = _make_learner(a)
 
     def _on_learned(src, dst, source, protected):
-        if not live.get("auto_learn"):
+        if not live.get("auto_learn") or turn_sensitive:
             return
         prefs = personal_preferences(a.personal_words)
         learner.learn_from_pair(src, dst, source=source, protected_terms=protected,
@@ -1417,24 +1570,37 @@ def main():
                           fuzzy_hotwords=current_fuzzy)
         return out, (time.perf_counter() - t0) * 1000.0
 
+    turn_sensitive = False
     turn_guard = {"rw_id": None, "done": True, "last_out": "", "last_base": "", "last_raw": ""}
 
     def on_rewrite_update(rw_id, latest_raw, rewritten_text):
         nonlocal last_out
+        if turn_sensitive or rewriter.is_post_cloud_active:
+            return
         with _emit_lock:
             if turn_guard["done"] or rw_id != turn_guard["rw_id"] or not rewritten_text:
                 return
-            disp = polish_mod.strip_terminal(rewritten_text, as_space=(live["punct_mode"] == "space"))
+            as_space = live["punct_mode"] == "space"
+            disp = polish_mod.strip_terminal(rewritten_text, as_space=as_space)
             if not disp or disp == turn_guard["last_out"]:
                 return
+            base_disp = polish_mod.strip_terminal(latest_raw, as_space=as_space) if latest_raw else ""
+            spans = (
+                semantic_rewrite.diff_rewritten_spans(base_disp, disp)
+                if rewriter.mode == "cloud" and base_disp
+                else []
+            )
             turn_guard["last_out"] = disp
             last_out = disp
-            _emit_locked({
+            payload = {
                 "type": "partial", "text": disp, "raw": latest_raw,
                 "ms": 0.0, "rewrite": True, "errors": _err["count"],
-            })
+            }
+            if spans:
+                payload["cloud_spans"] = spans
+            _emit_locked(payload)
 
-    rewriter = _make_rewriter(a, on_rewrite_update, on_learned=_on_learned)
+    rewriter = _make_rewriter(a, on_rewrite_update, on_learned=_on_learned, on_post_rewrite=emit)
 
     emit({
         "type": "ready",
@@ -1446,6 +1612,7 @@ def main():
         "hotwords": n_hot,
         "twopass": tp is not None,
         "rewrite_mode": rewriter.mode,
+        "post_rewrite": rewriter.post_rewrite,
         "errors": _err["count"],
     })
 
@@ -1478,7 +1645,7 @@ def main():
         preferences = _load_prefs()
         current_corrections = compile_corrections(preferences)
         current_fuzzy = pinyin_fuzzy.compile_fuzzy_hotwords(preferences[3])
-        rw_id = rewriter.reset_turn(preferences[3], preferences[2])
+        rw_id = rewriter.reset_turn(preferences[3], preferences[2], sensitive=turn_sensitive)
         with _emit_lock:
             turn_guard["rw_id"] = rw_id
             turn_guard["done"] = False
@@ -1549,7 +1716,7 @@ def main():
             emit({"type": "dbg", "n": _n, "still_ready": bool(rec.is_ready(stream))})
         raw = rec.get_result(stream)
         if raw == last_raw and not force:
-            if silence_sec >= 0.35 and turn_guard["last_base"]:
+            if not turn_sensitive and silence_sec >= 0.35 and turn_guard["last_base"]:
                 rewriter.observe(turn_guard["last_base"], idle_sec=silence_sec)
             return raw
         now = time.monotonic()
@@ -1566,15 +1733,26 @@ def main():
         if not base_out:
             return raw          # 没东西可显示就别发,免得下游把屏上的字擦掉
         if not force:
-            rewriter.observe(base_out, idle_sec=silence_sec)
-            spliced = rewriter.apply_cached(base_out)
+            if turn_sensitive:
+                spliced = base_out
+            else:
+                rewriter.observe(base_out, idle_sec=silence_sec)
+                spliced = rewriter.apply_cached(base_out)
             # 流式阶段不显示句尾还没定稿的标点（否则屏幕上一闪一闪）。
             # 但如果用户开了「标点转空格」，句读本来就应该显示成空格 ——
             # 这时直接剥掉会让屏幕上看到「…是怎么回事尤其是」（词全粘住），
             # 和用户要的效果正好相反。所以那种模式下把标点位置换成空格。
-            out = polish_mod.strip_terminal(spliced, as_space=(live["punct_mode"] == "space"))
+            as_space = live["punct_mode"] == "space"
+            out = polish_mod.strip_terminal(spliced, as_space=as_space)
+            base_disp = polish_mod.strip_terminal(base_out, as_space=as_space)
+            spans = (
+                semantic_rewrite.diff_rewritten_spans(base_disp, out)
+                if not turn_sensitive and rewriter.mode == "cloud" and spliced != base_out
+                else []
+            )
         else:
             out = base_out
+            spans = []
         if not out:
             return raw
         with _emit_lock:
@@ -1584,8 +1762,11 @@ def main():
                 last_out = out
                 turn_guard["last_out"] = out
                 if not force:
-                    _emit_locked({"type": "partial", "text": out, "raw": raw, "ms": round(ms, 2),
-                                  "errors": _err["count"]})
+                    payload = {"type": "partial", "text": out, "raw": raw, "ms": round(ms, 2),
+                               "errors": _err["count"]}
+                    if spans:
+                        payload["cloud_spans"] = spans
+                    _emit_locked(payload)
         if force:
             return raw
         return raw
@@ -1636,13 +1817,24 @@ def main():
                         threshold = float(live.get("silence_sec") or 0.0)
                         if threshold > 0 and silence_sec >= threshold:
                             pump(force=True, drain_all=True)
-                            rw_out, rw_ms, _ = rewriter.finish_rewrite(last_out)
-                            rewriter.record_context(rw_out)
+                            if turn_sensitive or rewriter.is_post_cloud_active:
+                                rw_out, rw_ms, rw_changed = last_out, 0.0, False
+                            else:
+                                rw_out, rw_ms, rw_changed = rewriter.finish_rewrite(last_out)
+                                rewriter.record_context(rw_out)
+                            spans = (
+                                semantic_rewrite.diff_rewritten_spans(last_out, rw_out)
+                                if not turn_sensitive and rewriter.mode == "cloud" and rw_changed
+                                else []
+                            )
                             with _emit_lock:
                                 turn_guard["done"] = True
-                                _emit_locked({"type": "final", "text": rw_out, "raw": last_raw,
-                                              "reason": "endpoint", "tail_chunks": pump_last_decodes[0],
-                                              "rewrite_mode": rewriter.mode, "rewrite_ms": round(rw_ms, 1)})
+                                payload = {"type": "final", "text": rw_out, "raw": last_raw,
+                                           "reason": "endpoint", "tail_chunks": pump_last_decodes[0],
+                                           "rewrite_mode": rewriter.mode, "rewrite_ms": round(rw_ms, 1)}
+                                if spans:
+                                    payload["cloud_spans"] = spans
+                                _emit_locked(payload)
                             reset_stream()
                             silence_sec = 0.0
                 elif cmd == "pad":
@@ -1672,18 +1864,31 @@ def main():
                                 tp_used = True
                             else:
                                 note("[sidecar] 二遍结果渲染为空,本句沿用流式结果")
-                    rw_out, rw_ms, _ = rewriter.finish_rewrite(last_out)
-                    rewriter.record_context(rw_out)
+                    if turn_sensitive or rewriter.is_post_cloud_active:
+                        rw_out, rw_ms, rw_changed = last_out, 0.0, False
+                    else:
+                        rw_out, rw_ms, rw_changed = rewriter.finish_rewrite(last_out)
+                        rewriter.record_context(rw_out)
+                    spans = (
+                        semantic_rewrite.diff_rewritten_spans(last_out, rw_out)
+                        if not turn_sensitive and rewriter.mode == "cloud" and rw_changed
+                        else []
+                    )
                     with _emit_lock:
                         turn_guard["done"] = True
-                        _emit_locked({"type": "final", "text": rw_out, "raw": last_raw,
-                                      "reason": "finish", "tail_chunks": pump_last_decodes[0],
-                                      "twopass": tp_used, "twopass_ms": round(tp_ms, 1),
-                                      "rewrite_mode": rewriter.mode, "rewrite_ms": round(rw_ms, 1)})
+                        payload = {"type": "final", "text": rw_out, "raw": last_raw,
+                                   "reason": "finish", "tail_chunks": pump_last_decodes[0],
+                                   "twopass": tp_used, "twopass_ms": round(tp_ms, 1),
+                                   "rewrite_mode": rewriter.mode, "rewrite_ms": round(rw_ms, 1)}
+                        if spans:
+                            payload["cloud_spans"] = spans
+                        _emit_locked(payload)
                     reset_stream()
+                elif _handle_post_rewrite_cmd(cmd, msg, rewriter, live, use_itn, _load_prefs):
+                    pass
                 elif cmd == "learn":
                     learned = []
-                    if live.get("auto_learn"):
+                    if live.get("auto_learn") and not turn_sensitive:
                         prefs = personal_preferences(a.personal_words)
                         learned = learner.learn_from_pair(
                             str(msg.get("before") or ""),
@@ -1721,14 +1926,17 @@ def main():
                         live["auto_learn"] = bool(v) if v is not None else True
                     elif k == "rewrite_mode":
                         rewriter.set_mode(str(v) if v is not None else "off")
+                    elif k == "post_rewrite":
+                        rewriter.set_post_rewrite(str(v) if v is not None else "off")
                     emit({"type": "set_ack", "key": k, "ok": True})
                 elif cmd == "reset":
+                    turn_sensitive = bool(msg.get("sensitive", False))
                     with _emit_lock:
                         turn_guard["done"] = True
                         _sequence.reset(msg.get("turn"))
                     silence_sec = 0.0
                     reset_stream()
-                    rewriter.reset_turn()
+                    rewriter.reset_turn(sensitive=turn_sensitive)
                     emit({"type": "reset", "ok": True})
                 elif cmd == "quit":
                     break

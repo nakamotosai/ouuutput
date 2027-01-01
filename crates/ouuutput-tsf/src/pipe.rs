@@ -262,10 +262,7 @@ fn serve(h: isize) {
         }
         // 取消连接时错误码是 ERROR_PIPE_CONNECTED(535),仍然算成功。
         let mut guard_bytes = [0u8; 4];
-        loop {
-            let Some(payload) = read_frame(h, &mut guard_bytes) else {
-                break;
-            };
+        while let Some(payload) = read_frame(h, &mut guard_bytes) {
             let reply = handle(&payload);
             if write_frame(h, &reply).is_err() {
                 break;

@@ -27,52 +27,7 @@ const KEYEVENTF_KEYUP: u32 = 0x0002;
 const KEYEVENTF_UNICODE: u32 = 0x0004;
 const VK_BACK: u16 = 0x08;
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct KEYBDINPUT {
-    w_vk: u16,
-    w_scan: u16,
-    dw_flags: u32,
-    time: u32,
-    dw_extra_info: usize,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct MOUSEINPUT {
-    dx: i32,
-    dy: i32,
-    mouse_data: u32,
-    dw_flags: u32,
-    time: u32,
-    dw_extra_info: usize,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct HARDWAREINPUT {
-    u_msg: u32,
-    w_param_l: u16,
-    w_param_h: u16,
-}
-
-#[repr(C)]
-union InputUnion {
-    mi: MOUSEINPUT,
-    ki: KEYBDINPUT,
-    hi: HARDWAREINPUT,
-}
-
-#[repr(C)]
-struct Input {
-    type_: u32,
-    u: InputUnion,
-}
-
-#[link(name = "user32")]
-extern "system" {
-    fn SendInput(c_inputs: u32, p_inputs: *const Input, cb_size: i32) -> u32;
-}
+use crate::win32_ffi::{Input, InputUnion, KeybdInput as KEYBDINPUT, SendInput};
 
 fn unicode_event(unit: u16, keyup: bool) -> Input {
     Input {
@@ -353,29 +308,26 @@ pub fn class_needs_message_channel(class: &str) -> bool {
 mod target {
     use super::KeyMode;
 
-    #[repr(C)]
-    struct GuiThreadInfo {
-        cb_size: u32,
-        flags: u32,
-        hwnd_active: isize,
-        hwnd_focus: isize,
-        hwnd_capture: isize,
-        hwnd_menu_owner: isize,
-        hwnd_move_size: isize,
-        hwnd_caret: isize,
-        rc_caret: [i32; 4],
-    }
+    use crate::win32_ffi::{GetGUIThreadInfo, GuiThreadInfo};
 
     #[link(name = "user32")]
     extern "system" {
         fn GetForegroundWindow() -> isize;
-        fn GetGUIThreadInfo(id_thread: u32, pgui: *mut GuiThreadInfo) -> i32;
         fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
         fn GetClassNameW(hwnd: isize, buf: *mut u16, max: i32) -> i32;
         fn GetWindowLongW(hwnd: isize, index: i32) -> i32;
         fn IsWindowEnabled(hwnd: isize) -> i32;
         fn IsWindowUnicode(hwnd: isize) -> i32;
         fn GetAsyncKeyState(vkey: i32) -> i16;
+        fn GetAncestor(hwnd: isize, ga_flags: u32) -> isize;
+    }
+
+    pub fn root_ancestor(hwnd: isize) -> isize {
+        if hwnd == 0 {
+            return 0;
+        }
+        let r = unsafe { GetAncestor(hwnd, 2) }; // GA_ROOT
+        if r != 0 { r } else { hwnd }
     }
 
     #[link(name = "imm32")]
@@ -577,6 +529,9 @@ mod target {
     pub fn pid_of_window(_hwnd: isize) -> u32 {
         0
     }
+    pub fn root_ancestor(hwnd: isize) -> isize {
+        hwnd
+    }
     pub fn is_window_enabled_and_unicode(_hwnd: isize) -> (bool, bool) {
         (false, false)
     }
@@ -652,6 +607,22 @@ pub fn modifiers_down() -> bool {
 /// 焦点窗口(拿不到就 0)。给探针/日志用 —— 上屏方式就是按它决定的。
 pub fn focused_window() -> isize {
     target::focused_hwnd()
+}
+
+/// 关闭托盘菜单后系统瞬态焦点可能短暂落在菜单自身、托盘或桌面零句柄上。
+pub fn is_transient_tray_window(hwnd: isize) -> bool {
+    if hwnd == 0 || crate::tray_menu::is_menu_hwnd(hwnd) || crate::tray::is_tray_hwnd(hwnd) {
+        return true;
+    }
+    let root = target::root_ancestor(hwnd);
+    let cls = target_class(root);
+    matches!(
+        cls.as_str(),
+        "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlSink"
+    )
 }
 
 /// 默认终端类排除名单（唯一默认归入 Tier 3 仅 HUD 建议的软件分类）。
@@ -1127,14 +1098,268 @@ fn is_bare_number(s: &str) -> bool {
     body.split('.').all(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()))
 }
 
-#[cfg(test)]
-fn common_prefix_chars(a: &str, b: &str) -> usize {
-    a[..common_prefix(a, b)].chars().count()
+const BIG_RESYNC_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// 上屏写入器：默认（`enabled == false`）全程在临时 HUD 实时修订，松手定稿后一次性直投目标窗口；
+/// 无需任何 UIA 控件核验，只要焦点仍在原窗口且未手工打断即可直接写入。
+pub struct StreamWriter {
+    injected: String,
+    max_backspace: usize,
+    enabled: bool,
+    prefix: String,
+    trailing_space: bool,
+    mode: KeyMode,
+    composer: Option<Box<dyn crate::pebrel::Composer>>,
+    composed: String,
+    pub typed_chars: usize,
+    pub backspaces: usize,
+    big_resync_at: Option<std::time::Instant>,
+    committed: bool,
+    capped: bool,
+    stopped: bool,
+    bound: Option<(isize, u64)>,
 }
 
+impl StreamWriter {
+    pub fn new(max_backspace: usize, enabled: bool) -> Self {
+        Self {
+            injected: String::new(),
+            max_backspace,
+            enabled,
+            prefix: String::new(),
+            trailing_space: false,
+            mode: KeyMode::Keys,
+            composer: None,
+            composed: String::new(),
+            typed_chars: 0,
+            backspaces: 0,
+            big_resync_at: None,
+            committed: false,
+            capped: false,
+            stopped: false,
+            bound: None,
+        }
+    }
+    pub fn set_prefix(&mut self, p: &str) {
+        self.prefix = p.to_string();
+    }
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+    pub fn set_trailing_space(&mut self, on: bool) {
+        self.trailing_space = on;
+    }
+    pub fn trailing_space(&self) -> bool {
+        self.trailing_space
+    }
+    pub fn set_mode(&mut self, m: KeyMode) {
+        self.mode = m;
+    }
+    pub fn mode(&self) -> KeyMode {
+        self.mode
+    }
+    pub fn set_composer(&mut self, composer: Option<Box<dyn crate::pebrel::Composer>>) {
+        self.composer = composer;
+    }
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+    pub fn injected(&self) -> &str {
+        &self.injected
+    }
+    pub fn stopped(&self) -> bool {
+        self.stopped
+    }
+    pub fn final_only(&self) -> bool {
+        !self.enabled || self.mode.is_final_only()
+    }
+    pub fn preview(&self) -> bool {
+        self.stopped || self.final_only()
+    }
+    /// 记录本句按下热键时的目标窗口与物理输入代数；不做任何 UIA 控件校验。
+    pub fn bind(&mut self, hwnd: isize, epoch: u64) -> Result<()> {
+        anyhow::ensure!(
+            self.injected.is_empty() && self.composed.is_empty() && !self.stopped,
+            "上一句未收尾"
+        );
+        self.bound = Some((hwnd, epoch));
+        let result = (|| {
+            self.check_target()?;
+            if let KeyMode::WmChar(h) | KeyMode::WmCharFinal(h) = self.mode {
+                anyhow::ensure!(h == 0 || hwnd == h, "上屏通道指向旧目标");
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.abandon();
+        }
+        result
+    }
+    fn check_target(&self) -> Result<()> {
+        if let Some((hwnd, epoch)) = self.bound {
+            anyhow::ensure!(
+                hwnd != 0 && focused_window() == hwnd && crate::hotkey::user_epoch() == epoch,
+                "焦点或光标已变化"
+            );
+        }
+        Ok(())
+    }
+    pub fn abandon(&mut self) {
+        self.stopped = true;
+        self.composed.clear();
+        self.composer = None;
+    }
+    pub fn commit_shown(&mut self) -> Result<()> {
+        if self.stopped || self.committed {
+            return Ok(());
+        }
+        if !self.mode.is_compose() {
+            return Ok(());
+        }
+        if self.composed.is_empty() {
+            return Ok(());
+        }
+        let shown = self.composed.clone();
+        self.commit_preedit(shown)
+    }
+    fn commit_preedit(&mut self, want: String) -> Result<()> {
+        self.committed = true;
+        let result = self.check_target().and_then(|_| {
+            self.composer
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("缺少组合态通道"))?
+                .commit(&want)
+        });
+        if result.is_err() {
+            self.abandon();
+            return result;
+        }
+        self.composed.clear();
+        self.typed_chars = want.chars().count();
+        self.injected = want;
+        Ok(())
+    }
+    pub fn reset(&mut self) -> Result<()> {
+        let flushed = self.commit_shown();
+        self.injected.clear();
+        self.composed.clear();
+        self.prefix.clear();
+        self.trailing_space = false;
+        self.big_resync_at = None;
+        self.typed_chars = 0;
+        self.backspaces = 0;
+        self.committed = false;
+        self.capped = false;
+        self.stopped = false;
+        self.bound = None;
+        flushed
+    }
+    fn want(&self, target: &str, final_tail: bool) -> String {
+        format_injection(&self.prefix, self.trailing_space, target, final_tail)
+    }
+    fn replace(&mut self, want: String, partial: bool, max_bs: usize) -> Result<()> {
+        let cut = common_prefix(&self.injected, &want);
+        let changed = self.injected[cut..].chars().count();
+        if partial && changed > self.max_backspace {
+            let now = std::time::Instant::now();
+            if self
+                .big_resync_at
+                .is_some_and(|t| now.duration_since(t) < BIG_RESYNC_MIN_INTERVAL)
+            {
+                return Ok(());
+            }
+            self.big_resync_at = Some(now);
+        }
+        if !partial && changed > max_bs {
+            return Ok(());
+        }
+        let null_sink = matches!(self.mode, KeyMode::WmChar(0) | KeyMode::WmCharFinal(0));
+        if !null_sink {
+            let (hwnd, epoch) = self.bound.unwrap_or((0, crate::hotkey::user_epoch()));
+            if changed > 0 {
+                backspace_with(self.mode, changed, hwnd, Some(epoch))?;
+            }
+            if cut < want.len() {
+                type_text_with(self.mode, &want[cut..], hwnd, epoch)?;
+            }
+        }
+        self.typed_chars += want[cut..].chars().count();
+        self.backspaces += changed;
+        self.injected = want;
+        Ok(())
+    }
+    pub fn update(&mut self, target: &str) -> Result<()> {
+        if self.committed
+            || self.capped
+            || self.stopped
+            || self.final_only()
+            || target.is_empty()
+        {
+            return Ok(());
+        }
+        let want = self.want(target, false);
+        let result = (|| {
+            self.check_target()?;
+            anyhow::ensure!(valid_text(&want), "识别结果包含控制符或过长");
+            if self.mode.is_compose() {
+                if want != self.composed {
+                    self.composer
+                        .as_mut()
+                        .ok_or_else(|| anyhow::anyhow!("缺少组合态通道"))?
+                        .set(&want)?;
+                    self.composed = want;
+                }
+            } else if want != self.injected {
+                self.replace(want, true, self.max_backspace)?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.abandon();
+        }
+        result
+    }
+    pub fn finalize_capped(&mut self, target: &str, max_bs: usize) -> Result<()> {
+        if self.capped {
+            return Ok(());
+        }
+        self.finish(target, max_bs, true)
+    }
+    pub fn finalize(&mut self, target: &str, max_bs: usize) -> Result<()> {
+        self.finish(target, max_bs, false)
+    }
+    fn finish(&mut self, target: &str, max_bs: usize, cap: bool) -> Result<()> {
+        if self.committed || self.stopped {
+            return Ok(());
+        }
+        if target.is_empty() {
+            return self.commit_shown();
+        }
+        let want = self.want(target, true);
+        let result = (|| {
+            self.check_target()?;
+            anyhow::ensure!(valid_text(&want), "识别结果包含控制符或过长");
+            if self.mode.is_compose() {
+                return self.commit_preedit(want);
+            }
+            let one_shot = self.final_only();
+            self.replace(want, false, max_bs)?;
+            self.capped = cap;
+            self.committed = !cap || one_shot;
+            Ok(())
+        })();
+        if result.is_err() {
+            self.abandon();
+        }
+        result
+    }
+}
 
 #[cfg(test)]
 mod tests {
+    fn common_prefix_chars(a: &str, b: &str) -> usize {
+        a[..super::common_prefix(a, b)].chars().count()
+    }
     /// 退格风味表(`backspace_with` 的那张表就是这几条量出来的结论)。
     #[test]
     fn backspace_flavor_by_class() {
@@ -1774,261 +1999,4 @@ mod tests {
         assert_eq!(w.backspaces, 0);
     }
 
-}
-
-const BIG_RESYNC_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
-
-/// 上屏写入器：默认（`enabled == false`）全程在临时 HUD 实时修订，松手定稿后一次性直投目标窗口；
-/// 无需任何 UIA 控件核验，只要焦点仍在原窗口且未手工打断即可直接写入。
-pub struct StreamWriter {
-    injected: String,
-    max_backspace: usize,
-    enabled: bool,
-    prefix: String,
-    trailing_space: bool,
-    mode: KeyMode,
-    composer: Option<Box<dyn crate::pebrel::Composer>>,
-    composed: String,
-    pub typed_chars: usize,
-    pub backspaces: usize,
-    big_resync_at: Option<std::time::Instant>,
-    committed: bool,
-    capped: bool,
-    stopped: bool,
-    bound: Option<(isize, u64)>,
-}
-
-impl StreamWriter {
-    pub fn new(max_backspace: usize, enabled: bool) -> Self {
-        Self {
-            injected: String::new(),
-            max_backspace,
-            enabled,
-            prefix: String::new(),
-            trailing_space: false,
-            mode: KeyMode::Keys,
-            composer: None,
-            composed: String::new(),
-            typed_chars: 0,
-            backspaces: 0,
-            big_resync_at: None,
-            committed: false,
-            capped: false,
-            stopped: false,
-            bound: None,
-        }
-    }
-    pub fn set_prefix(&mut self, p: &str) {
-        self.prefix = p.to_string();
-    }
-    pub fn prefix(&self) -> &str {
-        &self.prefix
-    }
-    pub fn set_trailing_space(&mut self, on: bool) {
-        self.trailing_space = on;
-    }
-    pub fn trailing_space(&self) -> bool {
-        self.trailing_space
-    }
-    pub fn set_mode(&mut self, m: KeyMode) {
-        self.mode = m;
-    }
-    pub fn mode(&self) -> KeyMode {
-        self.mode
-    }
-    pub fn set_composer(&mut self, composer: Option<Box<dyn crate::pebrel::Composer>>) {
-        self.composer = composer;
-    }
-    pub fn enabled(&self) -> bool {
-        self.enabled
-    }
-    pub fn injected(&self) -> &str {
-        &self.injected
-    }
-    pub fn stopped(&self) -> bool {
-        self.stopped
-    }
-    pub fn final_only(&self) -> bool {
-        !self.enabled || self.mode.is_final_only()
-    }
-    pub fn preview(&self) -> bool {
-        self.stopped || self.final_only()
-    }
-    /// 记录本句按下热键时的目标窗口与物理输入代数；不做任何 UIA 控件校验。
-    pub fn bind(&mut self, hwnd: isize, epoch: u64) -> Result<()> {
-        anyhow::ensure!(
-            self.injected.is_empty() && self.composed.is_empty() && !self.stopped,
-            "上一句未收尾"
-        );
-        self.bound = Some((hwnd, epoch));
-        let result = (|| {
-            self.check_target()?;
-            if let KeyMode::WmChar(h) | KeyMode::WmCharFinal(h) = self.mode {
-                anyhow::ensure!(h == 0 || hwnd == h, "上屏通道指向旧目标");
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            self.abandon();
-        }
-        result
-    }
-    fn check_target(&self) -> Result<()> {
-        if let Some((hwnd, epoch)) = self.bound {
-            anyhow::ensure!(
-                hwnd != 0 && focused_window() == hwnd && crate::hotkey::user_epoch() == epoch,
-                "焦点或光标已变化"
-            );
-        }
-        Ok(())
-    }
-    pub fn abandon(&mut self) {
-        self.stopped = true;
-        self.composed.clear();
-        self.composer = None;
-    }
-    pub fn commit_shown(&mut self) -> Result<()> {
-        if self.stopped || self.committed {
-            return Ok(());
-        }
-        if !self.mode.is_compose() {
-            return Ok(());
-        }
-        if self.composed.is_empty() {
-            return Ok(());
-        }
-        let shown = self.composed.clone();
-        self.commit_preedit(shown)
-    }
-    fn commit_preedit(&mut self, want: String) -> Result<()> {
-        self.committed = true;
-        let result = self.check_target().and_then(|_| {
-            self.composer
-                .as_mut()
-                .ok_or_else(|| anyhow::anyhow!("缺少组合态通道"))?
-                .commit(&want)
-        });
-        if result.is_err() {
-            self.abandon();
-            return result;
-        }
-        self.composed.clear();
-        self.typed_chars = want.chars().count();
-        self.injected = want;
-        Ok(())
-    }
-    pub fn reset(&mut self) -> Result<()> {
-        let flushed = self.commit_shown();
-        self.injected.clear();
-        self.composed.clear();
-        self.prefix.clear();
-        self.trailing_space = false;
-        self.big_resync_at = None;
-        self.typed_chars = 0;
-        self.backspaces = 0;
-        self.committed = false;
-        self.capped = false;
-        self.stopped = false;
-        self.bound = None;
-        flushed
-    }
-    fn want(&self, target: &str, final_tail: bool) -> String {
-        format_injection(&self.prefix, self.trailing_space, target, final_tail)
-    }
-    fn replace(&mut self, want: String, partial: bool, max_bs: usize) -> Result<()> {
-        let cut = common_prefix(&self.injected, &want);
-        let changed = self.injected[cut..].chars().count();
-        if partial && changed > self.max_backspace {
-            let now = std::time::Instant::now();
-            if self
-                .big_resync_at
-                .is_some_and(|t| now.duration_since(t) < BIG_RESYNC_MIN_INTERVAL)
-            {
-                return Ok(());
-            }
-            self.big_resync_at = Some(now);
-        }
-        if !partial && changed > max_bs {
-            return Ok(());
-        }
-        let null_sink = matches!(self.mode, KeyMode::WmChar(0) | KeyMode::WmCharFinal(0));
-        if !null_sink {
-            let (hwnd, epoch) = self.bound.unwrap_or((0, crate::hotkey::user_epoch()));
-            if changed > 0 {
-                backspace_with(self.mode, changed, hwnd, Some(epoch))?;
-            }
-            if cut < want.len() {
-                type_text_with(self.mode, &want[cut..], hwnd, epoch)?;
-            }
-        }
-        self.typed_chars += want[cut..].chars().count();
-        self.backspaces += changed;
-        self.injected = want;
-        Ok(())
-    }
-    pub fn update(&mut self, target: &str) -> Result<()> {
-        if self.committed
-            || self.capped
-            || self.stopped
-            || self.final_only()
-            || target.is_empty()
-        {
-            return Ok(());
-        }
-        let want = self.want(target, false);
-        let result = (|| {
-            self.check_target()?;
-            anyhow::ensure!(valid_text(&want), "识别结果包含控制符或过长");
-            if self.mode.is_compose() {
-                if want != self.composed {
-                    self.composer
-                        .as_mut()
-                        .ok_or_else(|| anyhow::anyhow!("缺少组合态通道"))?
-                        .set(&want)?;
-                    self.composed = want;
-                }
-            } else if want != self.injected {
-                self.replace(want, true, self.max_backspace)?;
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            self.abandon();
-        }
-        result
-    }
-    pub fn finalize_capped(&mut self, target: &str, max_bs: usize) -> Result<()> {
-        if self.capped {
-            return Ok(());
-        }
-        self.finish(target, max_bs, true)
-    }
-    pub fn finalize(&mut self, target: &str, max_bs: usize) -> Result<()> {
-        self.finish(target, max_bs, false)
-    }
-    fn finish(&mut self, target: &str, max_bs: usize, cap: bool) -> Result<()> {
-        if self.committed || self.stopped {
-            return Ok(());
-        }
-        if target.is_empty() {
-            return self.commit_shown();
-        }
-        let want = self.want(target, true);
-        let result = (|| {
-            self.check_target()?;
-            anyhow::ensure!(valid_text(&want), "识别结果包含控制符或过长");
-            if self.mode.is_compose() {
-                return self.commit_preedit(want);
-            }
-            let one_shot = self.final_only();
-            self.replace(want, false, max_bs)?;
-            self.capped = cap;
-            self.committed = !cap || one_shot;
-            Ok(())
-        })();
-        if result.is_err() {
-            self.abandon();
-        }
-        result
-    }
 }

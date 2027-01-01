@@ -52,7 +52,7 @@ pub fn extract_terms(text: &str) -> Vec<String> {
     // 去掉只有符号的残留（例如 ".."、"--"）
     out.retain(|w| w.chars().any(|c| c.is_ascii_alphanumeric()));
     // 长词信息量大，优先保留
-    out.sort_by(|a, b| b.len().cmp(&a.len()));
+    out.sort_by_key(|b| std::cmp::Reverse(b.len()));
     out.truncate(MAX_TERMS);
     out
 }
@@ -191,7 +191,7 @@ mod tests {
 
     #[test]
     fn tail_limits_chars() {
-        let long: String = std::iter::repeat('x').take(2000).collect();
+        let long = "x".repeat(2000);
         assert_eq!(tail_chars(&long).chars().count(), LOOKBACK_CHARS);
     }
 

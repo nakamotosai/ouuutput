@@ -23,6 +23,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import socket
 import ssl
 import subprocess
@@ -41,14 +42,14 @@ _CJK_OR_ALNUM_RE = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]")
 DEFAULT_LOCAL_MODEL_REL = os.path.join("models", "rewrite", "chinese-text-correction-1.5b.Q4_K_M.gguf")
 DEFAULT_LOCAL_SERVER_CANDIDATES = (
     os.path.join("tools", "llama-server.exe"),
-    r"F:\Tools\llama-embed\bin\llama-server.exe",
+    os.path.join("..", "llama-embed", "bin", "llama-server.exe"),
 )
 
 CLOUD_SYSTEM_PROMPT = (
     "你是中文/中英混说语音输入法的实时同音纠错器。输入是离线 ASR 对口述内容的识别草稿，可能存在词级同音或近音误识。\n"
     "规则：\n"
     "1. 只修复明显不合语境的同音/近音错别字、明显「在/再、的/地/得」错误，以及音译英文专名；\n"
-    "2. 保留原句语序、口语风格、数字、符号和中英术语，绝不删减实词、绝不回答问题、绝不扩写或解释；\n"
+    "2. 保留原句语序、虚词（「的/了/啊/吧/呢/着/过」）、口语风格、数字、符号、问号和中英术语，绝不删减实词或虚词、绝不回答问题、绝不扩写或解释；\n"
     "3. 如果没有明显错误，原样输出原文；只输出修正后的文本本身。"
 )
 
@@ -75,7 +76,7 @@ def diff_rewritten_spans(base: str, rewritten: str) -> list[list[int]]:
         return []
     sm = difflib.SequenceMatcher(None, base, rewritten, autojunk=False)
     spans: list[list[int]] = []
-    for tag, _i1, _i2, j1, j2 in sm.get_opcodes():
+    for tag, _, _, j1, j2 in sm.get_opcodes():
         if tag in ("replace", "insert") and j2 > j1:
             if spans and j1 <= spans[-1][1]:
                 spans[-1][1] = max(spans[-1][1], j2)
@@ -103,11 +104,19 @@ def find_local_paths(model_path: str = "", server_path: str = "") -> tuple[str, 
             mdl = cand
     srv = server_path.strip() if server_path else ""
     if not srv:
+        env_srv = os.environ.get("OUUUTPUT_LLAMA_SERVER", "").strip()
+        if env_srv and os.path.isfile(env_srv):
+            srv = env_srv
+    if not srv:
         for rel in DEFAULT_LOCAL_SERVER_CANDIDATES:
-            cand = rel if os.path.isabs(rel) else os.path.join(root, rel)
+            cand = os.path.abspath(rel if os.path.isabs(rel) else os.path.join(root, rel))
             if os.path.isfile(cand):
                 srv = cand
                 break
+    if not srv:
+        which = shutil.which("llama-server.exe") or shutil.which("llama-server")
+        if which and os.path.isfile(which):
+            srv = which
     return mdl, srv
 
 
@@ -122,11 +131,15 @@ class _HttpStatusError(RuntimeError):
 class _KeepAliveClient:
     """Thread-owned persistent HTTP/HTTPS client with bounded total deadline."""
 
+    IDLE_REFRESH_SEC = 25.0
+    REUSED_ATTEMPT_TIMEOUT_SEC = 1.5
+
     def __init__(self, url: str, timeout: float):
         self.url = url
         self.parsed = urllib.parse.urlparse(url)
         self.timeout = timeout
         self.conn: http.client.HTTPConnection | None = None
+        self._last_ok_at: float = 0.0
         self.path = self.parsed.path or "/"
         if self.parsed.query:
             self.path += "?" + self.parsed.query
@@ -138,6 +151,7 @@ class _KeepAliveClient:
             except Exception:
                 pass
             self.conn = None
+        self._last_ok_at = 0.0
 
     @staticmethod
     def _apply_deadline(conn: http.client.HTTPConnection, deadline: float) -> float:
@@ -177,27 +191,39 @@ class _KeepAliveClient:
         req_headers.update(headers)
         t = float(self.timeout if timeout is None else timeout)
         deadline = time.monotonic() + max(0.05, t)
+        if (
+            self.conn is not None
+            and self._last_ok_at > 0.0
+            and (time.monotonic() - self._last_ok_at) > self.IDLE_REFRESH_SEC
+        ):
+            self.close()
         last_err: Exception | None = None
         for attempt in range(2):
+            reused = self.conn is not None
+            attempt_deadline = (
+                min(deadline, time.monotonic() + self.REUSED_ATTEMPT_TIMEOUT_SEC)
+                if attempt == 0 and reused
+                else deadline
+            )
             try:
-                rem = deadline - time.monotonic()
+                rem = attempt_deadline - time.monotonic()
                 if rem <= 0.0:
                     raise TimeoutError("deadline exceeded")
                 conn = self._ensure_conn(rem)
-                self._apply_deadline(conn, deadline)
+                self._apply_deadline(conn, attempt_deadline)
                 conn.request("POST", self.path, body=body, headers=req_headers)
-                self._apply_deadline(conn, deadline)
+                self._apply_deadline(conn, attempt_deadline)
                 resp = conn.getresponse()
-                self._apply_deadline(conn, deadline)
+                self._apply_deadline(conn, attempt_deadline)
                 raw = resp.read()
                 if resp.status >= 400:
                     raise _HttpStatusError(resp.status)
+                self._last_ok_at = time.monotonic()
                 return json.loads(raw.decode("utf-8"))
             except Exception as exc:
                 last_err = exc
                 self.close()
-                if isinstance(exc, (TimeoutError, socket.timeout)):
-                    raise
+                is_timeout = isinstance(exc, (TimeoutError, socket.timeout))
                 is_disconnect = isinstance(
                     exc,
                     (
@@ -208,7 +234,7 @@ class _KeepAliveClient:
                         BrokenPipeError,
                     ),
                 )
-                if attempt == 0 and is_disconnect and (deadline - time.monotonic()) > 0.3:
+                if attempt == 0 and (is_disconnect or (reused and is_timeout)) and (deadline - time.monotonic()) > 0.35:
                     continue
                 raise
         raise last_err or RuntimeError("request failed")
@@ -251,6 +277,9 @@ class SemanticRewriter:
         self._cloud_api_key_cfg = cloud_api_key.strip()
         self._cloud_key_cached = ""
         self._cloud_key_fetched_at = 0.0
+        self._key_cmd_backoff_until = 0.0
+        self._key_refreshing = False
+        self._key_cmd_lock = threading.Lock()
         self._cloud_gen = 0
 
         self._mode = self._norm_mode(mode)
@@ -289,6 +318,8 @@ class SemanticRewriter:
 
         if self._mode == "local":
             self._schedule_warmup()
+        elif self._mode == "cloud" and self._cloud_key_cmd and not self._cloud_api_key_cfg and not os.environ.get(self._cloud_key_env, "").strip():
+            self._schedule_key_refresh()
 
     @staticmethod
     def _norm_mode(mode: str) -> str:
@@ -355,6 +386,16 @@ class SemanticRewriter:
         elif new_mode != "local" and prev == "local":
             # Release local llama-server memory/CPU asynchronously so tray switch feels instant.
             threading.Thread(target=self._stop_local_server, daemon=True).start()
+        if new_mode == "cloud" and prev != "cloud":
+            with self._lock:
+                need_prewarm = bool(
+                    self._cloud_key_cmd
+                    and not self._cloud_api_key_cfg
+                    and not os.environ.get(self._cloud_key_env, "").strip()
+                    and (not self._cloud_key_cached or time.monotonic() - self._cloud_key_fetched_at >= 240.0)
+                )
+            if need_prewarm:
+                self._schedule_key_refresh()
         return new_mode
 
     def set_post_rewrite(self, mode: str) -> str:
@@ -373,6 +414,7 @@ class SemanticRewriter:
         return new_pr
 
     def configure_cloud(self, url: str = "", model: str = "", key_env: str = "", key_cmd: str = "", api_key: str = ""):
+        need_prewarm = False
         with self._lock:
             changed_conn = False
             if url:
@@ -385,15 +427,28 @@ class SemanticRewriter:
             if key_env:
                 self._cloud_key_env = key_env.strip()
             if key_cmd:
-                self._cloud_key_cmd = key_cmd.strip()
-                self._cloud_key_cached = ""
+                kc = key_cmd.strip()
+                if kc != self._cloud_key_cmd:
+                    self._cloud_key_cmd = kc
+                    self._cloud_key_cached = ""
+                    self._cloud_key_fetched_at = 0.0
+                    self._key_cmd_backoff_until = 0.0
             if api_key:
                 self._cloud_api_key_cfg = api_key.strip()
             if changed_conn:
                 self._cloud_gen += 1
             self._backoff_until = 0.0
             self._consecutive_timeouts = 0
+            need_prewarm = (
+                self._mode == "cloud"
+                and bool(self._cloud_key_cmd)
+                and not self._cloud_api_key_cfg
+                and not os.environ.get(self._cloud_key_env, "").strip()
+                and (not self._cloud_key_cached or time.monotonic() - self._cloud_key_fetched_at >= 240.0)
+            )
             self._cv.notify_all()
+        if need_prewarm:
+            self._schedule_key_refresh()
 
     def record_context(self, text: str, ctx_key: str | None = None):
         t = (text or "").strip()
@@ -711,7 +766,7 @@ class SemanticRewriter:
         t0 = time.perf_counter()
         max_toks = min(640, max(64, len(base) * 3 + 32))
         try:
-            status_tag, raw_out = self._call_cloud_ex(base, targets, ctx_text, max_tokens=max_toks)
+            status_tag, raw_out = self._call_cloud_ex(base, targets, ctx_text, max_tokens=max_toks, timeout=3.0)
         except _HttpStatusError as exc:
             self._warn(f"rewrite:cloud:http:{exc.status}", f"[rewrite] cloud 暂不可用，本句自动回退原稿: HTTP {exc.status}")
             with self._lock:
@@ -747,6 +802,7 @@ class SemanticRewriter:
                 return local_cloud_gen
 
         prot_spans = self._protected_spans(base, protected)
+        raw_clean = pinyin_fuzzy._strip_wrapper(raw_out, reject_multiline=False)
         rewritten = pinyin_fuzzy.filter_rewrite(
             base,
             raw_out,
@@ -765,6 +821,7 @@ class SemanticRewriter:
         if not changed:
             rewritten = base
         spans = diff_rewritten_spans(base, rewritten) if changed else []
+        status_out = "ok" if changed else ("filtered" if (raw_clean and raw_clean != base) else "unchanged")
         self._emit_post_result(
             seq,
             post_id,
@@ -772,7 +829,7 @@ class SemanticRewriter:
             rewritten,
             spans,
             changed,
-            "ok" if changed else "unchanged",
+            status_out,
             (time.perf_counter() - t0) * 1000.0,
         )
         return local_cloud_gen
@@ -894,7 +951,8 @@ class SemanticRewriter:
 
                 if ok and rewritten != seg and self._on_learned is not None:
                     try:
-                        self._on_learned(seg, rewritten, mode, protected)
+                        learn_src = f"{mode}_bg" if learn_only else mode
+                        self._on_learned(seg, rewritten, learn_src, protected)
                     except Exception:
                         pass
 
@@ -1023,6 +1081,62 @@ class SemanticRewriter:
         return ((choices[0].get("message") or {}).get("content") or "").strip()
 
     # ------------------------------------------------------------------ cloud fast API
+    def _fetch_cloud_key_sync(self, key_cmd: str, timeout: float = 2.0) -> str:
+        with self._key_cmd_lock:
+            now = time.monotonic()
+            with self._lock:
+                cached = self._cloud_key_cached
+                fetched_at = self._cloud_key_fetched_at
+                backoff_until = self._key_cmd_backoff_until
+                cur_cmd = self._cloud_key_cmd
+            if cur_cmd != key_cmd:
+                return ""
+            if cached and (now - fetched_at) < 240.0:
+                return cached
+            if now < backoff_until:
+                return ""
+            try:
+                args = [
+                    tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'") else tok
+                    for tok in shlex.split(key_cmd, posix=False)
+                ]
+                out = subprocess.check_output(
+                    args,
+                    stdin=subprocess.DEVNULL,
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    timeout=timeout,
+                    creationflags=NO_WINDOW,
+                ).strip()
+                if out:
+                    with self._lock:
+                        self._cloud_key_cached = out
+                        self._cloud_key_fetched_at = time.monotonic()
+                        self._key_cmd_backoff_until = 0.0
+                    return out
+                raise ValueError("empty key output")
+            except Exception as exc:
+                with self._lock:
+                    self._key_cmd_backoff_until = time.monotonic() + 5.0
+                self._warn("cloud:keycmd", f"[rewrite] 读取云端密钥命令失败: {type(exc).__name__}")
+                return ""
+
+    def _schedule_key_refresh(self):
+        with self._lock:
+            if self._stopping or not self._cloud_key_cmd or self._key_refreshing:
+                return
+            key_cmd = self._cloud_key_cmd
+            self._key_refreshing = True
+
+        def _bg():
+            try:
+                self._fetch_cloud_key_sync(key_cmd, timeout=3.0)
+            finally:
+                with self._lock:
+                    self._key_refreshing = False
+
+        threading.Thread(target=_bg, name="ouuutput-key-refresh", daemon=True).start()
+
     def _resolve_cloud_key(self) -> str:
         with self._lock:
             api_cfg = self._cloud_api_key_cfg
@@ -1030,30 +1144,27 @@ class SemanticRewriter:
             key_cmd = self._cloud_key_cmd
             cached = self._cloud_key_cached
             fetched_at = self._cloud_key_fetched_at
+            backoff_until = self._key_cmd_backoff_until
         if api_cfg:
             return api_cfg
         env_v = os.environ.get(key_env, "").strip()
         if env_v:
             return env_v
-        if cached and time.monotonic() - fetched_at < 300.0:
+        now = time.monotonic()
+        age = (now - fetched_at) if cached and fetched_at > 0.0 else float("inf")
+        if cached and age < 240.0:
+            return cached
+        if cached and age < 300.0:
+            self._schedule_key_refresh()
             return cached
         if key_cmd:
-            try:
-                args = shlex.split(key_cmd, posix=False)
-                out = subprocess.check_output(
-                    args,
-                    text=True,
-                    stderr=subprocess.DEVNULL,
-                    timeout=3.0,
-                    creationflags=NO_WINDOW,
-                ).strip()
-                if out:
-                    with self._lock:
-                        self._cloud_key_cached = out
-                        self._cloud_key_fetched_at = time.monotonic()
-                    return out
-            except Exception as exc:
-                self._warn("cloud:keycmd", f"[rewrite] 读取云端密钥命令失败: {type(exc).__name__}")
+            if now >= backoff_until:
+                fresh = self._fetch_cloud_key_sync(key_cmd, timeout=2.0)
+                if fresh:
+                    return fresh
+            if cached and age < 3600.0:
+                self._warn("cloud:keystale", "[rewrite] 刷新云端密钥超时，暂复用旧密钥")
+                return cached
         return ""
 
     def _call_cloud_ex(
@@ -1062,6 +1173,7 @@ class SemanticRewriter:
         targets: tuple[str, ...],
         ctx_text: str = "",
         max_tokens: int | None = None,
+        timeout: float = 2.5,
     ) -> tuple[str, str | None]:
         with self._lock:
             cloud_url = self._cloud_url
@@ -1077,7 +1189,7 @@ class SemanticRewriter:
         if self._cloud_client is None or self._cloud_client.url != cloud_url:
             if self._cloud_client is not None:
                 self._cloud_client.close()
-            self._cloud_client = _KeepAliveClient(cloud_url, timeout=2.5)
+            self._cloud_client = _KeepAliveClient(cloud_url, timeout=timeout)
 
         sys_prompt = CLOUD_SYSTEM_PROMPT
         if ctx_text:
@@ -1111,7 +1223,7 @@ class SemanticRewriter:
                 payload["reasoning_effort"] = "none"
             headers = {"Authorization": f"Bearer {key}", "User-Agent": "ouuutput/1.0"}
 
-        data = self._cloud_client.post_json(payload, headers, timeout=2.5)
+        data = self._cloud_client.post_json(payload, headers, timeout=timeout)
         if is_anthropic:
             blocks = data.get("content") or []
             return "ok", "".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()

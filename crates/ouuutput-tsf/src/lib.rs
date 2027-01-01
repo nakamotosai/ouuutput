@@ -10,7 +10,7 @@
 //! 这正是 SendInput/`WM_CHAR` 两条路都做不到的事:
 //! * SendInput 会被 UIPI 挡在**管理员权限窗口**外面;
 //! * `WM_CHAR` 那条路要自己算退格(`PLAN-NEXT.md` T4.5 那条既有缺陷就出在这里)。
-//! TSF 不经过键盘、也不经过消息,它走的是应用自己的编辑上下文。
+//!   TSF 不经过键盘、也不经过消息,它走的是应用自己的编辑上下文。
 //!
 //! # 关于这里的手写 COM
 //!
@@ -54,7 +54,7 @@ const CLASS_E_CLASSNOTAVAILABLE: Hresult = 0x8004_0111u32 as i32;
 
 /// `GUID` 的内存布局(与 COM 一致):不是 `[u8; 16]`,前三个字段是**主机序整数**。
 #[repr(C)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Guid {
     d1: u32,
     d2: u16,
@@ -79,12 +79,6 @@ impl Guid {
             "{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
             self.d1, self.d2, self.d3, d4[0], d4[1], d4[2], d4[3], d4[4], d4[5], d4[6], d4[7]
         )
-    }
-}
-
-impl Default for Guid {
-    fn default() -> Self {
-        Guid { d1: 0, d2: 0, d3: 0, d4: [0; 8] }
     }
 }
 
@@ -395,6 +389,9 @@ unsafe extern "system" fn svc_deactivate(this: *mut c_void) -> Hresult {
 // ------------------------------------------------------------------ DLL 导出
 
 /// msctf 用它拿类厂:我们只服务自己的那个 CLSID。
+///
+/// # Safety
+/// 调用方须保证 `rclsid`、`riid`、`ppv` 在非空时指向有效的只读/可写内存，且符合 COM `DllGetClassObject` 契约。
 #[no_mangle]
 pub unsafe extern "system" fn DllGetClassObject(
     rclsid: *const Guid,
@@ -449,6 +446,9 @@ pub extern "system" fn DllMain(hinst: isize, reason: u32, _reserved: *mut c_void
 }
 
 /// 调试/测试用:把协议版本回给宿主,免得测试写死。返回值是写入的 UTF-16 码元数。
+///
+/// # Safety
+/// 返回指向静态 `'static` 空结尾 ASCII 字节串的只读指针，调用方不得修改或释放。
 #[no_mangle]
 pub unsafe extern "system" fn OuuutputTsfProtocolVersion() -> *const u8 {
     static V: &[u8] = b"ouuutput-tsf/1\0";
@@ -456,6 +456,9 @@ pub unsafe extern "system" fn OuuutputTsfProtocolVersion() -> *const u8 {
 }
 
 /// 调试/测试用:把日志文件路径回给宿主,免得测试去猜 `%TEMP%`。
+///
+/// # Safety
+/// 当 `buf` 非空且 `cap > 0` 时，调用方须保证 `buf` 指向至少 `cap` 个可写 `u16` 的缓冲区。
 #[no_mangle]
 pub unsafe extern "system" fn OuuutputTsfLogPath(buf: *mut u16, cap: usize) -> u32 {
     let r = catch_unwind(AssertUnwindSafe(|| {

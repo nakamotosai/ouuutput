@@ -35,11 +35,11 @@ unsafe fn resolve_msctf() -> Option<TfCreateThreadMgrFn> {
     if m == 0 {
         return None;
     }
-    let f = unsafe { GetProcAddress(m, b"TF_CreateThreadMgr\0".as_ptr()) };
+    let f = unsafe { GetProcAddress(m, c"TF_CreateThreadMgr".as_ptr().cast::<u8>()) };
     if f == 0 {
         return None;
     }
-    Some(unsafe { std::mem::transmute(f) })
+    Some(unsafe { std::mem::transmute::<usize, TfCreateThreadMgrFn>(f) })
 }
 
 /// COM 对象的开头永远是一个 vtable 指针;这里只声明用得着的那几个槽位。
@@ -237,7 +237,7 @@ pub unsafe fn run_mode(
 
     // 5) 还活着的时候不允许卸载(引用计数没算错)
     let cun: DllCanUnloadNowFn =
-        unsafe { std::mem::transmute(GetProcAddress(module, b"DllCanUnloadNow\0".as_ptr())) };
+        unsafe { std::mem::transmute(GetProcAddress(module, c"DllCanUnloadNow".as_ptr().cast::<u8>())) };
     let h = unsafe { cun() };
     ok &= check("DllCanUnloadNow(有活对象)", h, S_FALSE, log);
 

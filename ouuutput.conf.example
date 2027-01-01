@@ -12,7 +12,7 @@
 # 退出：右键托盘图标 → 退出
 #
 # 双击启动时控制台会自动收起，托盘图标才是「它在跑」的标志。
-# 想找回日志：右键托盘 → 「显示日志窗口」。
+# 想找回日志：右键托盘 → 「打开运行日志」。
 # 重复双击不会开出两个（新实例会自动请旧实例退出并接管，避免一句话打两遍）。
 # 想让它在开机时自己起来：右键托盘 → 「开机自启」。
 
@@ -234,13 +234,14 @@ hotkey = rightctrl
 #
 # 流式语义纠错（分句异步改写 + 拼音防幻觉校验；自定义热词的拼音同音纠错始终 <1ms 开启）：
 #   off   = 关闭（仅保留 <1ms 拼音热词纠错）
-#   local = 本地 CPU 小模型（检测到 models/rewrite/chinese-text-correction-1.5b.Q4_K_M.gguf 时默认启用）
+#   local = 本地 CPU 小模型（检测到 models/rewrite/chinese-text-correction-1.5b.Q4_K_M.gguf 与 llama-server.exe 同时就绪时默认启用）
 #   cloud = 云端快模型（支持 OpenAI /v1/chat/completions 与 Anthropic /v1/messages）
 # rewrite_mode = local
 # rewrite_local_model = models/rewrite/chinese-text-correction-1.5b.Q4_K_M.gguf
 # rewrite_local_server = tools/llama-server.exe
+# （亦可通过环境变量 OUUUTPUT_LLAMA_SERVER 指定本机 llama-server.exe 路径；不再硬编码个人目录）
 # rewrite_local_threads = 4
-# 自动学习词库（把已验证的纠错和原生输入框手工改字自动沉淀到 auto-learned.json，免手工维护热词）
+# 自动学习词库（把已验证的纠错和原生输入框手工改字自动沉淀到 auto-learned.json，可在热词面板「自动学习」标签页查看/停用/删除）
 # auto_learn = true
 #
 # 云端快模型配置（仅选择 cloud 时使用；密钥推荐通过环境变量或本地命令读取，勿写进公开配置）：
@@ -248,31 +249,41 @@ hotkey = rightctrl
 # rewrite_cloud_model = gpt-4o-mini
 # rewrite_cloud_key_env = OUUUTPUT_REWRITE_API_KEY
 # rewrite_cloud_key_cmd =
+# （运行时通过环境变量 OUUUTPUT_REWRITE_KEY_CMD 传给 sidecar，不写入子进程命令行）
 #
 # 贴后云端改写（仅在 rewrite_mode = cloud 且 HUD 释放模式 stream = false 下生效）：
 #   说话中只跑本地改写并在 HUD 实时预览，松手立刻将本地稿贴进输入框；
 #   贴上后在后台异步请求云端快模型，按目标窗口分级决定是否原地补丁替换：
 #   - Tier 1（原生 Unicode Edit / RichEdit）：EM_SETSEL + EM_REPLACESEL 精准替换并读回核验；
 #   - Tier 2（微信、浏览器、Electron、Qt 及普通桌面应用）：公共前缀剪枝后盲退格改写（受预算与人工操作锁门控）；
-#   - Tier 3（仅终端类程序、非退格通道、提权/空进程名、只读/ANSI 控件，或运行期护栏命中）：静默回退 HUD 红色建议 + 托盘可复制。
+#   - Tier 3（仅终端类程序、非退格通道、提权/空进程名、只读/ANSI 控件，或运行期护栏命中）：静默回退 HUD 珊瑚红建议 + 托盘可复制。
 #   auto = 默认（Tier 1 核验替换 + Tier 2 预算门控退格，仅终端等 Tier 3 退回 HUD 建议）
 #   hud  = 全部窗口仅在 HUD 展示云端建议，不改写已贴正文（未知配置值也安全回退为此项）
 #   off  = 退回旧逻辑（松手前同步等待云端改写）
 # post_rewrite = auto
 #
-# 贴后云端改写最长等待窗口（毫秒，500~8000；默认 3000）
-# post_rewrite_window_ms = 3000
+# 贴后云端改写最长等待窗口（毫秒，500~8000；默认 4000）
+# post_rewrite_window_ms = 4000
 #
-# Tier 2 盲退格护栏：最多允许退格字符数（1~64，默认 18）与退格占已贴正文最大比例（0.10~1.00，默认 0.60）；
-# 超出预算时不发送退格，静默回退 HUD 红色建议并保留托盘可复制。
-# post_rewrite_max_bs = 18
+# Tier 2 盲退格护栏：最多允许退格字符数（1~64，默认 24）与退格占已贴正文最大比例（0.10~1.00，默认 0.60）；
+# 超出预算时不发送退格，静默回退 HUD 珊瑚红建议并保留托盘可复制。
+# post_rewrite_max_bs = 24
 # post_rewrite_max_ratio = 0.60
 #
 # 额外排除出贴后原地改写的进程名（逗号分隔，命中后强制 Tier 3 HUD-only；默认已内置终端黑名单）
 # post_rewrite_exclude =
 #
 # 隐私应用名单（逗号分隔，与密码框一视同仁：绝不发起云端改写，且不留存内存恢复稿/剪贴板/历史/语料）
-# post_rewrite_private = 1password.exe,keepass.exe,keepassxc.exe,bitwarden.exe
+# 显式留空 `post_rewrite_private =` 表示用户清空该名单；不写此行则使用内置密码管理器默认值。
+# 注意：当显式配置了非空的 `post_rewrite_private` 时，`post_rewrite_strict_private` 默认视为 true（除非显式设 false）。
+# post_rewrite_private = 1password.exe,keepass.exe,keepassxc.exe,bitwarden.exe,enpass.exe,dashlane.exe,lastpass.exe
+#
+# 严格隐私模式：true 时当目标进程名无法读取也按隐私应用处理（Fail-Closed）；默认 false，仅对明确命中名单或密码框拦截
+# post_rewrite_strict_private = false
+#
+# 可选「上屏后 Hook」（默认留空关闭；仅在首次本地提交成功且非敏感/非 dry-run 窗口时在后台执行，贴后改写/还原不二次触发；stdin 传入 JSON，无 shell，2s 超时）
+# 支持 .exe 或 .py 路径，例如：post_commit_hook = F:/tools/my_hook.py
+# post_commit_hook =
 
 # ---- 后处理 ----
 # 自动标点。

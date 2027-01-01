@@ -200,10 +200,16 @@ impl CaptureState {
             self.acc.copy_within(FRAME_SAMPLES.., 0);
             self.acc.truncate(rest);
             self.stats.frames_out.fetch_add(1, Ordering::Relaxed);
-            if self.tx.try_send(frame).is_err() {
+            if let Err(err) = self.tx.try_send(frame) {
                 self.stats.frames_dropped.fetch_add(1, Ordering::Relaxed);
-            } else {
-                // 没发出去的那份缓冲还能用,留着别丢
+                let mut buf = match err {
+                    std::sync::mpsc::TrySendError::Full(b)
+                    | std::sync::mpsc::TrySendError::Disconnected(b) => b,
+                };
+                buf.clear();
+                if self.pool.len() < 64 {
+                    self.pool.push(buf);
+                }
             }
         }
     }
@@ -382,5 +388,24 @@ mod tests {
         }
         let f = first.expect("该出一帧");
         assert_eq!(f[0], (0.5f32 * 32767.0) as i16, "两声道 1.0/0.0 → 0.5");
+    }
+
+    #[test]
+    fn 丢帧时缓冲回池不泄漏() {
+        let (tx, _rx) = mpsc::sync_channel::<Vec<i16>>(1);
+        let (_free_tx, free_rx) = mpsc::sync_channel::<Vec<i16>>(8);
+        let stats = Arc::new(CaptureStats::default());
+        let mut st = CaptureState::new(TARGET_RATE, 1, tx, free_rx, stats.clone());
+        let one_frame = vec![0.1f32; FRAME_SAMPLES];
+        for _ in 0..20 {
+            st.feed(&one_frame, |x| x);
+        }
+        assert_eq!(stats.frames_out.load(Ordering::Relaxed), 20);
+        assert_eq!(stats.frames_dropped.load(Ordering::Relaxed), 19);
+        assert!(
+            stats.pool_misses.load(Ordering::Relaxed) <= 2,
+            "丢帧缓冲应立刻归还 self.pool 复用，实际 misses={}",
+            stats.pool_misses.load(Ordering::Relaxed)
+        );
     }
 }

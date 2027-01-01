@@ -32,7 +32,7 @@ impl Settings {
                 if let Some((k, v)) = line.split_once('=') {
                     let k = k.trim().to_ascii_lowercase().replace('-', "_");
                     let v = v.trim().trim_matches('"').trim_matches('\'').to_string();
-                    if !k.is_empty() && !v.is_empty() {
+                    if !k.is_empty() {
                         map.insert(k, v);
                     }
                 }
@@ -41,8 +41,13 @@ impl Settings {
         Self { map, source }
     }
 
-    pub fn s(&self, key: &str) -> Option<String> {
+    /// 返回配置项原始字符串（包括显式清空 `key =` 的 `Some("")`）。
+    pub fn raw(&self, key: &str) -> Option<String> {
         self.map.get(key).cloned()
+    }
+
+    pub fn s(&self, key: &str) -> Option<String> {
+        self.map.get(key).filter(|v| !v.is_empty()).cloned()
     }
 
     pub fn b(&self, key: &str) -> Option<bool> {
@@ -190,6 +195,18 @@ mod tests {
         std::fs::write(&path, [0xff, 0xe1, 0x88]).unwrap();
         assert!(save_key(&path, "trailing_space", "false").is_err());
         assert_eq!(std::fs::read(&path).unwrap(), [0xff, 0xe1, 0x88]);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn explicit_empty_value_is_preserved_in_raw_only() {
+        let path = std::env::temp_dir().join(format!("ouuutput-conf-empty-{}.conf", std::process::id()));
+        std::fs::write(&path, "post_rewrite_private =\nthreads = 4\n").unwrap();
+        let st = Settings::load(&path);
+        assert_eq!(st.raw("post_rewrite_private"), Some(String::new()));
+        assert_eq!(st.s("post_rewrite_private"), None);
+        assert_eq!(st.s("threads"), Some("4".into()));
+        assert_eq!(st.raw("absent_key"), None);
         std::fs::remove_file(&path).unwrap();
     }
 }

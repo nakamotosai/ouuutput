@@ -135,26 +135,19 @@ struct Kbdllhookstruct {
 
 type HookProc = unsafe extern "system" fn(i32, usize, isize) -> isize;
 
+pub(crate) use crate::win32_ffi::{DispatchMessageW, GetMessageW, Msg, TranslateMessage};
+use crate::win32_ffi::Rect;
+use crate::win32_ffi::{Input, InputUnion, KeybdInput, MouseInput, SendInput};
+
 #[link(name = "user32")]
 extern "system" {
     fn SetWindowsHookExW(id_hook: i32, lpfn: HookProc, hmod: isize, thread_id: u32) -> Hhook;
     fn CallNextHookEx(hhk: Hhook, n_code: i32, wparam: usize, lparam: isize) -> isize;
     fn UnhookWindowsHookEx(hhk: Hhook) -> i32;
-    pub(crate) fn GetMessageW(lpmsg: *mut Msg, hwnd: isize, min: u32, max: u32) -> i32;
-    pub(crate) fn TranslateMessage(lpmsg: *const Msg) -> i32;
-    pub(crate) fn DispatchMessageW(lpmsg: *const Msg) -> isize;
-}
-
-/// Win32 MSG。overlay 也用它，所以是 crate 级公开。
-#[repr(C)]
-pub(crate) struct Msg {
-    hwnd: isize,
-    message: u32,
-    w_param: usize,
-    l_param: isize,
-    time: u32,
-    pt_x: i32,
-    pt_y: i32,
+    fn FindWindowW(class: *const u16, title: *const u16) -> isize;
+    fn FindWindowExW(parent: isize, after: isize, class: *const u16, title: *const u16) -> isize;
+    fn GetWindowRect(hwnd: isize, rect: *mut Rect) -> i32;
+    fn IsWindowVisible(hwnd: isize) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -228,8 +221,12 @@ static USER_EPOCH: AtomicU64 = AtomicU64::new(0);
 // even if the editor later restores exactly the same string, must do so.
 static KEY_EPOCH: AtomicU64 = AtomicU64::new(0);
 static TRIGGER_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// 编辑器输入代际：物理按键（非触发键）及「非托盘/任务栏区」的物理鼠标点击会递增；
+/// 用于阻断 Tier 2 贴后改写 / 一键还原在用户在编辑器内点击移动光标后盲退格。
+static DOC_INPUT_EPOCH: AtomicU64 = AtomicU64::new(0);
 pub fn key_epoch() -> u64 { KEY_EPOCH.load(Ordering::Acquire) }
 pub fn trigger_epoch() -> u64 { TRIGGER_EPOCH.load(Ordering::Acquire) }
+pub fn doc_input_epoch() -> u64 { DOC_INPUT_EPOCH.load(Ordering::Acquire) }
 
 /// Physical edits, including two keydowns in the same millisecond, invalidate a live span.
 pub fn user_epoch() -> u64 {
@@ -322,57 +319,6 @@ const KEYEVENTF_KEYUP: u32 = 0x0002;
 const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
 const MOUSEEVENTF_XUP: u32 = 0x0100;
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct KeybdInput {
-    w_vk: u16,
-    w_scan: u16,
-    dw_flags: u32,
-    time: u32,
-    dw_extra_info: usize,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct MouseInput {
-    dx: i32,
-    dy: i32,
-    mouse_data: u32,
-    dw_flags: u32,
-    time: u32,
-    dw_extra_info: usize,
-}
-
-/// ⚠️ 这个联合体的大小**就是** `INPUT` 的 cbSize,少一个成员就整个失效。
-///
-/// 体检报告 §1.1(实测):原来这里只有 `ki`(KEYBDINPUT,24 字节)→ 联合体 24 →
-/// `Input` 只有 **32** 字节;而 x64 下 Win32 的 `INPUT`(拿 MOUSEINPUT 当最大成员)是 **40**。
-/// `SendInput(1, ptr, 32)` 被内核直接拒绝:返回 0、LastError=87(ERROR_INVALID_PARAMETER)。
-/// 也就是说「释放卡住的键」这条唯一的自救路**100% 静默失效** —— 用户的热键是鼠标侧键,
-/// 卡住时整个鼠标点不活任何窗口,而点托盘自救没有任何反应。
-///
-/// HARDWAREINPUT 只有 8 字节,不影响大小、这里也确实用不到,所以没放进来。
-/// 大小由文件末尾的编译期断言钉死。
-#[repr(C)]
-union InputUnion {
-    ki: KeybdInput,
-    mi: MouseInput,
-}
-
-#[repr(C)]
-struct Input {
-    type_: u32,
-    u: InputUnion,
-}
-
-/// 编译期断言:`INPUT` 必须是 40 字节(§1.1)。
-///
-/// 放在编译期而不是只放测试里:这个数字错了是「救命功能静默失效」这种最难查的故障,
-/// 应该让构建当场炸掉,而不是等谁想起来去跑单元测试。实测口径(§1.1):
-/// cbSize=32 → 返回 0 / 错误 87;cbSize=40 → 返回 1。
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<Input>() == 40);
-
 /// 造一个 keyup 事件。
 fn keyup_event(vk: u16) -> Input {
     Input {
@@ -408,7 +354,6 @@ fn mouse_up_event(flag: u32, mouse_data: u32) -> Input {
 
 #[link(name = "user32")]
 extern "system" {
-    fn SendInput(c_inputs: u32, p_inputs: *const Input, cb_size: i32) -> u32;
     /// 系统认为这个键现在是不是按着(返回值的最高位 = 当前按下)。
     /// 失同步自愈的判据(§7-3 第 2 点)靠它 —— 见 `heal_stuck_trigger`。
     fn GetAsyncKeyState(vkey: i32) -> i16;
@@ -441,7 +386,8 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: usize, lparam: isize) -> 
         // 用户自己按了键(不是我们注入的、也不是热键本身)→ 记一笔:
         // 松手之后的收尾注入(补句尾空格 / 迟到的定稿修正)要据此**立刻停手**。
         if is_down && (*kb).flags & LLKHF_INJECTED == 0 && !is_trigger_key {
-            KEY_EPOCH.fetch_add(1,Ordering::Release);
+            KEY_EPOCH.fetch_add(1, Ordering::Release);
+            DOC_INPUT_EPOCH.fetch_add(1, Ordering::Release);
             mark_user_input();
         }
         if is_trigger_key {
@@ -494,17 +440,79 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: usize, lparam: isiz
         }
 
         // 用户自己点了一下(左/右/中/侧键,不是我们注入的):也算"动手了"。
-        // 用鼠标点光标位置和用方向键挪是同一件事 —— 松手后的收尾注入都得停手。
+        // 用鼠标点光标位置和用方向键挪是同一件事 —— 松手后的收尾注入都得停手；
+        // 但点在自家托盘浮窗或系统托盘区(TrayNotifyWnd/溢出浮窗)时不推进 doc_input_epoch，
+        // 避免误伤「托盘一键还原 AI 改写」，同时保证点目标文档移动光标后立即拦截 Tier 2 还原。
         if (*ms).flags & LLMHF_INJECTED == 0
             && matches!(
                 m,
                 WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
             )
         {
+            if !is_tray_click_pt((*ms).pt_x, (*ms).pt_y) {
+                DOC_INPUT_EPOCH.fetch_add(1, Ordering::Release);
+            }
             mark_user_input();
         }
     }
     CallNextHookEx(0, code, wparam, lparam)
+}
+
+const fn utf16_z<const N: usize>(bytes: &[u8]) -> [u16; N] {
+    let mut out = [0u16; N];
+    let mut i = 0usize;
+    while i < bytes.len() && i + 1 < N {
+        out[i] = bytes[i] as u16;
+        i += 1;
+    }
+    out
+}
+
+const W_SHELL_TRAY: [u16; 14] = utf16_z::<14>(b"Shell_TrayWnd");
+const W_SHELL_SEC_TRAY: [u16; 23] = utf16_z::<23>(b"Shell_SecondaryTrayWnd");
+const W_TRAY_NOTIFY: [u16; 14] = utf16_z::<14>(b"TrayNotifyWnd");
+const W_OVERFLOW_10: [u16; 25] = utf16_z::<25>(b"NotifyIconOverflowWindow");
+const W_OVERFLOW_11: [u16; 33] = utf16_z::<33>(b"TopLevelWindowForOverflowXamlSink");
+
+fn pt_in_rect(r: &Rect, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+fn hwnd_visible_contains(hwnd: isize, x: i32, y: i32) -> bool {
+    if hwnd == 0 || unsafe { IsWindowVisible(hwnd) } == 0 {
+        return false;
+    }
+    let mut rc = Rect::default();
+    let ok = unsafe { GetWindowRect(hwnd, &mut rc) != 0 };
+    ok && pt_in_rect(&rc, x, y)
+}
+
+fn is_tray_click_pt(x: i32, y: i32) -> bool {
+    if crate::tray_menu::menu_contains_screen_pt(x, y) {
+        return true;
+    }
+    unsafe {
+        let shell = FindWindowW(W_SHELL_TRAY.as_ptr(), std::ptr::null());
+        if shell != 0 {
+            let notify = FindWindowExW(shell, 0, W_TRAY_NOTIFY.as_ptr(), std::ptr::null());
+            if hwnd_visible_contains(notify, x, y) {
+                return true;
+            }
+        }
+        let sec = FindWindowW(W_SHELL_SEC_TRAY.as_ptr(), std::ptr::null());
+        if sec != 0 {
+            let notify = FindWindowExW(sec, 0, W_TRAY_NOTIFY.as_ptr(), std::ptr::null());
+            if hwnd_visible_contains(notify, x, y) {
+                return true;
+            }
+        }
+        let ov10 = FindWindowW(W_OVERFLOW_10.as_ptr(), std::ptr::null());
+        if hwnd_visible_contains(ov10, x, y) {
+            return true;
+        }
+        let ov11 = FindWindowW(W_OVERFLOW_11.as_ptr(), std::ptr::null());
+        hwnd_visible_contains(ov11, x, y)
+    }
 }
 
 /// 把按键名或十六进制 VK 解析成虚拟键码。
@@ -1042,7 +1050,8 @@ mod tests {
         ];
         let ups: Vec<u32> = batch
             .iter()
-            .filter_map(|e| (e.type_ == INPUT_MOUSE).then(|| unsafe { e.u.mi.mouse_data }))
+            .filter(|e| e.type_ == INPUT_MOUSE)
+            .map(|e| unsafe { e.u.mi.mouse_data })
             .collect();
         assert_eq!(ups, vec![0, XBUTTON1, XBUTTON2]);
     }
@@ -1062,7 +1071,21 @@ mod tests {
         for v in [VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2, 0xA3] {
             assert_ne!(v, 0);
         }
-        assert!(VK_MBUTTON != VK_XBUTTON1 && VK_XBUTTON1 != VK_XBUTTON2);
+        assert_ne!(VK_MBUTTON, VK_XBUTTON1);
+        assert_ne!(VK_XBUTTON1, VK_XBUTTON2);
+        assert_ne!(VK_MBUTTON, VK_XBUTTON2);
+    }
+
+    #[test]
+    fn tray_rect_hit_helper_respects_half_open_bounds() {
+        let r = Rect { left: 1400, top: 1030, right: 1920, bottom: 1080 };
+        assert!(pt_in_rect(&r, 1400, 1030));
+        assert!(pt_in_rect(&r, 1919, 1079));
+        assert!(!pt_in_rect(&r, 1920, 1079));
+        assert!(!pt_in_rect(&r, 1400, 1080));
+        assert!(!pt_in_rect(&r, 100, 200));
+        assert_eq!(&W_TRAY_NOTIFY[..13], &utf16_z::<14>(b"TrayNotifyWnd")[..13]);
+        assert_eq!(W_TRAY_NOTIFY[13], 0);
     }
 
     /// 一次性复现体检 §1.1 的实测口径:**只有 40 字节能过,32 字节被内核直接拒**。

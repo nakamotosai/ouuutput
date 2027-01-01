@@ -137,6 +137,29 @@ def main():
         assert conf_value(conf, "halo_opacity") == "0.98", f"halo_opacity={conf_value(conf, 'halo_opacity')}"
         print("[PASS] 流光调参胶囊（范围/流速/浓淡）全部实时生效并落盘")
 
+        # 5.5) 点击 6.6 卡片内的「贴后 仅HUD」与「自动学习」开关（都在 y=639dp，不改动上方的 415dp 抽屉坐标）
+        click_dp(menu_hwnd, scale, 133.0, 639.5)  # 贴后 -> 仅HUD (hud)
+        click_dp(menu_hwnd, scale, 275.0, 639.5)  # 自动学习 -> false
+        deadline = time.time() + 4.0
+        while time.time() < deadline and (
+            conf_value(conf, "post_rewrite") != "hud"
+            or conf_value(conf, "auto_learn") != "false"
+        ):
+            time.sleep(0.1)
+        assert conf_value(conf, "post_rewrite") == "hud", f"post_rewrite={conf_value(conf, 'post_rewrite')}"
+        assert conf_value(conf, "auto_learn") == "false", f"auto_learn={conf_value(conf, 'auto_learn')}"
+        click_dp(menu_hwnd, scale, 79.0, 639.5)   # 贴后 -> 自动 (auto)
+        click_dp(menu_hwnd, scale, 275.0, 639.5)  # 自动学习 -> true
+        deadline = time.time() + 4.0
+        while time.time() < deadline and (
+            conf_value(conf, "post_rewrite") != "auto"
+            or conf_value(conf, "auto_learn") != "true"
+        ):
+            time.sleep(0.1)
+        assert conf_value(conf, "post_rewrite") == "auto", f"post_rewrite={conf_value(conf, 'post_rewrite')}"
+        assert conf_value(conf, "auto_learn") == "true", f"auto_learn={conf_value(conf, 'auto_learn')}"
+        print("[PASS] 贴后改写与自动学习托盘开关点击生效并落盘")
+
         # 6. 点击「排版与断句细节」折叠抽屉（常用卡片新增热词按钮后，y=415dp），确认面板内展开
         click_dp(menu_hwnd, scale, 170.0, 415.0)
         time.sleep(0.2)

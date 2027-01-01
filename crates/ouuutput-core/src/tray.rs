@@ -12,7 +12,7 @@
 use std::collections::VecDeque;
 use std::ptr;
 use std::sync::mpsc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::time::Duration;
 use crate::hotkey::{DispatchMessageW, GetMessageW, Msg, TranslateMessage};
 
@@ -87,6 +87,10 @@ pub const ASR_ENGINE_NAMES: [&str; 2] = ["X-ASR 160ms", "TinyASR 35MB"];
 pub(crate) const ID_REWRITE_BASE: usize = 470;
 pub const REWRITE_MODE_CONF: [&str; 3] = ["off", "local", "cloud"];
 pub const REWRITE_MODE_NAMES: [&str; 3] = ["关闭", "本地小模型", "云端快模型"];
+pub(crate) const ID_POST_REWRITE_BASE: usize = 480;
+pub const POST_REWRITE_CONF: [&str; 3] = ["auto", "hud", "off"];
+pub const POST_REWRITE_NAMES: [&str; 3] = ["自动", "仅HUD", "关闭"];
+pub(crate) const ID_AUTO_LEARN: usize = 485;
 ///
 /// 为什么给三档而不是让用户填数字:托盘里没有输入框,而这三档覆盖了
 /// "几乎看不见 / 刚好 / 很显眼"的实际需求;真要精确值就走配置项。
@@ -124,6 +128,7 @@ pub(crate) const ID_RELEASE_KEYS: usize = 19;
 pub(crate) const ID_UNDO_LAST: usize = 20;
 pub(crate) const ID_COPY_RECOVERED: usize = 23;
 pub(crate) const ID_PERSONAL_WORDS: usize = 24;
+pub(crate) const ID_REVERT_REWRITE: usize = 25;
 pub(crate) const ID_RESTART: usize = 21;
 pub(crate) const ID_ONBOARD: usize = 22;
 pub(crate) const ID_HOTKEY_BASE: usize = 100;
@@ -188,6 +193,12 @@ pub enum TrayToggle {
     SetAsrEngine(usize),
     /// 切换流式语义纠错模式（0=关闭, 1=本地小模型, 2=云端快模型）
     SetRewriteMode(usize),
+    /// 切换贴后云端改写模式（0=auto, 1=hud, 2=off）
+    SetPostRewrite(usize),
+    /// 开关纠错词自动学习
+    AutoLearn,
+    /// 一键还原上一句 AI 改写到改写前原文
+    RevertRewrite,
 }
 
 /// 热键候选表 —— 托盘「换热键」子菜单就照这个列。
@@ -237,6 +248,9 @@ static FLAGS: std::sync::Mutex<TrayFlags> = std::sync::Mutex::new(TrayFlags {
     autostart: false,
     asr_engine_idx: 0,
     rewrite_mode_idx: 0,
+    post_rewrite_idx: 0,
+    auto_learn: true,
+    can_revert_rewrite: false,
 });
 /// 托盘要显示的开关状态。
 #[derive(Clone, Copy)]
@@ -282,6 +296,12 @@ pub struct TrayFlags {
     pub asr_engine_idx: usize,
     /// 流式语义纠错模式（0=关闭, 1=本地小模型, 2=云端快模型）
     pub rewrite_mode_idx: usize,
+    /// 贴后云端改写策略（0=自动替换, 1=仅HUD, 2=关闭）
+    pub post_rewrite_idx: usize,
+    /// 自动学习纠错词开关
+    pub auto_learn: bool,
+    /// 当前是否可一键还原上一句 AI 改写
+    pub can_revert_rewrite: bool,
 }
 
 /// 主循环把当前生效状态推给托盘（决定菜单里哪几项打勾）。
@@ -296,6 +316,38 @@ pub fn set_flags(f: TrayFlags) {
         *g = f;
     }
     crate::tray_menu::notify_refresh();
+}
+
+pub fn set_can_revert_rewrite(can: bool) {
+    let mut changed = false;
+    if let Ok(mut g) = FLAGS.lock() {
+        if g.can_revert_rewrite != can {
+            g.can_revert_rewrite = can;
+            changed = true;
+        }
+    }
+    if changed {
+        crate::tray_menu::notify_refresh();
+    }
+}
+
+static REVERT_TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
+static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+
+pub fn set_revert_target_hwnd(hwnd: isize) {
+    REVERT_TARGET_HWND.store(hwnd, Ordering::Relaxed);
+}
+
+pub fn revert_target_hwnd() -> isize {
+    REVERT_TARGET_HWND.load(Ordering::Relaxed)
+}
+
+pub fn is_tray_hwnd(hwnd: isize) -> bool {
+    hwnd != 0 && TRAY_HWND.load(Ordering::Relaxed) == hwnd
+}
+
+pub fn can_revert_rewrite() -> bool {
+    FLAGS.lock().map(|g| g.can_revert_rewrite).unwrap_or(false)
 }
 
 pub(crate) fn snapshot_flags() -> TrayFlags {
@@ -325,6 +377,9 @@ pub(crate) fn snapshot_flags() -> TrayFlags {
         autostart: false,
         asr_engine_idx: 0,
         rewrite_mode_idx: 0,
+        post_rewrite_idx: 0,
+        auto_learn: true,
+        can_revert_rewrite: false,
     })
 }
 
@@ -510,6 +565,7 @@ impl Tray {
                     let _ = tx.send(false);
                     return;
                 }
+                TRAY_HWND.store(hwnd, Ordering::Relaxed);
                 let icon = crate::brand::make_hicon(32, crate::brand::taskbar_is_dark());
                 let mut nid = new_nid(hwnd);
                 nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
@@ -537,6 +593,7 @@ impl Tray {
                 if ICON_OK.load(Ordering::Relaxed) {
                     Shell_NotifyIconW(NIM_DELETE, &mut nid);
                 }
+                TRAY_HWND.store(0, Ordering::Relaxed);
                 if icon != 0 {
                     crate::brand::DestroyIcon(icon);
                 }
@@ -782,6 +839,7 @@ pub(crate) fn trigger_action(id: usize) {
 ///      PostMessage WM_COMMAND/ID_EXIT),而处理那条命令要求托盘线程的消息循环
 ///      还在跑 —— 所以这里只 spawn 新进程、不碰自己的状态,让后续的
 ///      WM_COMMAND(ID_EXIT) 走原来的收尾路径(主循环退出 → Sidecar Drop → 子进程不孤儿)。
+///
 /// 新进程:拿 takeover 锁 → 请旧的正常退出 → 旧的退完再真正跑起来。
 /// 用户看到的等价于"把 start.bat 再双击一遍",但他不需要知道 exe 在哪。
 fn queue_toggle(id: usize) {
@@ -815,13 +873,13 @@ fn queue_toggle(id: usize) {
     }
     // 热键候选是连续 id：ID_HOTKEY_BASE + 序号
     // 热键与静音断句候选均复用 module-level SILENCE_CHOICES
-    if id >= ID_SILENCE_BASE && id < ID_SILENCE_BASE + SILENCE_CHOICES.len() {
+    if (ID_SILENCE_BASE..ID_SILENCE_BASE + SILENCE_CHOICES.len()).contains(&id) {
         if let Ok(mut g) = PENDING.lock() {
             g.push_back(TrayToggle::SetSilence(SILENCE_CHOICES[id - ID_SILENCE_BASE]));
         }
         return;
     }
-    if id >= ID_HOTKEY_BASE && id < ID_HOTKEY_BASE + HOTKEY_CANDIDATES.len() {
+    if (ID_HOTKEY_BASE..ID_HOTKEY_BASE + HOTKEY_CANDIDATES.len()).contains(&id) {
         if let Ok(mut g) = PENDING.lock() {
             g.push_back(TrayToggle::SetHotkey(id - ID_HOTKEY_BASE));
         }
@@ -841,52 +899,57 @@ fn queue_toggle(id: usize) {
         ID_UNDO_LAST => Some(TrayToggle::UndoLast),
         ID_PERSONAL_WORDS => Some(TrayToggle::PersonalWords),
         ID_COPY_RECOVERED => Some(TrayToggle::CopyRecovered),
+        ID_REVERT_REWRITE => Some(TrayToggle::RevertRewrite),
+        ID_AUTO_LEARN => Some(TrayToggle::AutoLearn),
         ID_ORB_RESET => Some(TrayToggle::ResetOrbPos),
         ID_ONBOARD => Some(TrayToggle::OpenOnboard),
-        _ if id >= ID_OVERLAY_BASE && id <= ID_OVERLAY_BASE + 5 => {
+        _ if (ID_OVERLAY_BASE..=ID_OVERLAY_BASE + 5).contains(&id) => {
             Some(TrayToggle::SetOverlayMode(id - ID_OVERLAY_BASE))
         }
-        _ if id >= ID_ORB_SIZE_BASE && id < ID_ORB_SIZE_BASE + 3 => {
+        _ if (ID_ORB_SIZE_BASE..ID_ORB_SIZE_BASE + 3).contains(&id) => {
             Some(TrayToggle::SetOrbSize(id - ID_ORB_SIZE_BASE))
         }
-        _ if id >= ID_RING_SIZE_BASE && id < ID_RING_SIZE_BASE + 3 => {
+        _ if (ID_RING_SIZE_BASE..ID_RING_SIZE_BASE + 3).contains(&id) => {
             Some(TrayToggle::SetRingSize(id - ID_RING_SIZE_BASE))
         }
-        _ if id >= ID_RING_SENS_BASE && id < ID_RING_SENS_BASE + 3 => {
+        _ if (ID_RING_SENS_BASE..ID_RING_SENS_BASE + 3).contains(&id) => {
             Some(TrayToggle::SetRingSens(id - ID_RING_SENS_BASE))
         }
-        _ if id >= ID_HALO_TINT_BASE && id < ID_HALO_TINT_BASE + 8 => {
+        _ if (ID_HALO_TINT_BASE..ID_HALO_TINT_BASE + 8).contains(&id) => {
             Some(TrayToggle::SetHaloTint(id - ID_HALO_TINT_BASE))
         }
-        _ if id >= ID_HALO_SPREAD_BASE && id < ID_HALO_SPREAD_BASE + 3 => {
+        _ if (ID_HALO_SPREAD_BASE..ID_HALO_SPREAD_BASE + 3).contains(&id) => {
             Some(TrayToggle::SetHaloSpread(id - ID_HALO_SPREAD_BASE))
         }
-        _ if id >= ID_HALO_SPEED_BASE && id < ID_HALO_SPEED_BASE + 3 => {
+        _ if (ID_HALO_SPEED_BASE..ID_HALO_SPEED_BASE + 3).contains(&id) => {
             Some(TrayToggle::SetHaloSpeed(id - ID_HALO_SPEED_BASE))
         }
-        _ if id >= ID_HALO_OPACITY_BASE && id < ID_HALO_OPACITY_BASE + 3 => {
+        _ if (ID_HALO_OPACITY_BASE..ID_HALO_OPACITY_BASE + 3).contains(&id) => {
             Some(TrayToggle::SetHaloOpacity(id - ID_HALO_OPACITY_BASE))
         }
-        _ if id >= ID_EDGE_TINT_BASE && id < ID_EDGE_TINT_BASE + 5 => {
+        _ if (ID_EDGE_TINT_BASE..ID_EDGE_TINT_BASE + 5).contains(&id) => {
             Some(TrayToggle::SetEdgeTint(id - ID_EDGE_TINT_BASE))
         }
-        _ if id >= ID_EDGE_SPREAD_BASE && id < ID_EDGE_SPREAD_BASE + 3 => {
+        _ if (ID_EDGE_SPREAD_BASE..ID_EDGE_SPREAD_BASE + 3).contains(&id) => {
             Some(TrayToggle::SetEdgeSpread(id - ID_EDGE_SPREAD_BASE))
         }
-        _ if id >= ID_EDGE_PEAK_BASE && id < ID_EDGE_PEAK_BASE + 3 => {
+        _ if (ID_EDGE_PEAK_BASE..ID_EDGE_PEAK_BASE + 3).contains(&id) => {
             Some(TrayToggle::SetEdgePeak(id - ID_EDGE_PEAK_BASE))
         }
-        _ if id >= ID_EDGE_SPEED_BASE && id < ID_EDGE_SPEED_BASE + 3 => {
+        _ if (ID_EDGE_SPEED_BASE..ID_EDGE_SPEED_BASE + 3).contains(&id) => {
             Some(TrayToggle::SetEdgeSpeed(id - ID_EDGE_SPEED_BASE))
         }
-        _ if id >= ID_EDGE_FPS_BASE && id < ID_EDGE_FPS_BASE + 2 => {
+        _ if (ID_EDGE_FPS_BASE..ID_EDGE_FPS_BASE + 2).contains(&id) => {
             Some(TrayToggle::SetEdgeFps(id - ID_EDGE_FPS_BASE))
         }
-        _ if id >= ID_ENGINE_BASE && id < ID_ENGINE_BASE + ASR_ENGINE_CONF.len() => {
+        _ if (ID_ENGINE_BASE..ID_ENGINE_BASE + ASR_ENGINE_CONF.len()).contains(&id) => {
             Some(TrayToggle::SetAsrEngine(id - ID_ENGINE_BASE))
         }
-        _ if id >= ID_REWRITE_BASE && id < ID_REWRITE_BASE + REWRITE_MODE_CONF.len() => {
+        _ if (ID_REWRITE_BASE..ID_REWRITE_BASE + REWRITE_MODE_CONF.len()).contains(&id) => {
             Some(TrayToggle::SetRewriteMode(id - ID_REWRITE_BASE))
+        }
+        _ if (ID_POST_REWRITE_BASE..ID_POST_REWRITE_BASE + POST_REWRITE_CONF.len()).contains(&id) => {
+            Some(TrayToggle::SetPostRewrite(id - ID_POST_REWRITE_BASE))
         }
         _ => None,
     };

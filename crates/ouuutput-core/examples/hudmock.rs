@@ -91,7 +91,7 @@ impl Ctx {
         let f = self.font(-14, 400, "Microsoft YaHei UI");
         let of = SelectObject(self.hdc, f);
         let cols = (w / 4 + 4) as usize;
-        let s: String = std::iter::repeat('\u{2588}').take(cols).collect();
+        let s = "\u{2588}".repeat(cols);
         let u = wide(&s);
         let mut y = rc.top;
         while y < rc.bottom {

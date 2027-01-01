@@ -1,7 +1,6 @@
 ﻿# tsf_register.ps1 -- register / unregister the ouuutput TSF text service.
 #
-# ASCII-ONLY on purpose: Windows PowerShell 5 decodes .ps1 as ANSI (GBK here) and
-# silently mangles non-ASCII text, which then eats newlines and breaks parsing.
+# Encoded as UTF-8 with BOM so Windows PowerShell 5.1 parses it reliably without ANSI mangling.
 #
 # Why a script and not an installer: TIP registration is a handful of registry
 # writes plus a COM in-proc server entry. Doing it in the open means it can be
@@ -117,10 +116,6 @@ if ($Action -eq 'register' -and -not $Dll) {
   Write-Output "ERROR: -Dll <path to ouuutput_tsf.dll> is required for register"
   exit 2
 }
-if ($Action -eq 'register' -and -not (Test-Path -LiteralPath $Dll)) {
-  Write-Output "ERROR: dll not found: $Dll"
-  exit 2
-}
 if ($Action -eq 'register' -and (Test-DevDll $Dll) -and -not $AllowDev) {
   # 第一行保持 ASCII:脚本输出在 PS 5.1 下是控制台代码页(中文机=GBK),
   # 自动化判据要能一眼 grep 到,不能依赖中文。
@@ -128,6 +123,10 @@ if ($Action -eq 'register' -and (Test-DevDll $Dll) -and -not $AllowDev) {
   Write-Output "       这条路上出过事故:系统里留下一条指向 target-test 的注册(还带语言 profile),"
   Write-Output "       输入法列表里于是多一条「选中就崩」的项。要注册就用发布版路径;"
   Write-Output "       确实要注册开发产物,请显式加 -AllowDev。"
+  exit 2
+}
+if ($Action -eq 'register' -and -not (Test-Path -LiteralPath $Dll)) {
+  Write-Output "ERROR: dll not found: $Dll"
   exit 2
 }
 

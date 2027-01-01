@@ -271,14 +271,8 @@ const EDGE_FLOW_MS: u64 = 8000;
 const BAR_BG: u32 = 0x88_1E1A16;
 const BAR_BORDER: u32 = 0x22_FFE0C0;
 
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
-struct Rect {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
-}
+use crate::win32_ffi::{DispatchMessageW, GetGUIThreadInfo, GetMessageW, GuiThreadInfo, Msg, Rect, TranslateMessage};
+
 #[repr(C)]
 struct PaintStruct {
     hdc: isize,
@@ -287,16 +281,6 @@ struct PaintStruct {
     restore: i32,
     inc_update: i32,
     reserved: [u8; 32],
-}
-#[repr(C)]
-struct Msg {
-    hwnd: isize,
-    message: u32,
-    w_param: usize,
-    l_param: isize,
-    time: u32,
-    pt_x: i32,
-    pt_y: i32,
 }
 type WndProc = unsafe extern "system" fn(isize, u32, usize, isize) -> isize;
 #[repr(C)]
@@ -353,19 +337,6 @@ struct BitmapInfo {
     header: BitmapInfoHeader,
     colors: [u32; 3],
 }
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
-struct GuiThreadInfo {
-    cb_size: u32,
-    flags: u32,
-    hwnd_active: isize,
-    hwnd_focus: isize,
-    hwnd_capture: isize,
-    hwnd_menu_owner: isize,
-    hwnd_move_size: isize,
-    hwnd_caret: isize,
-    rc_caret: Rect,
-}
 
 #[link(name = "gdi32")]
 extern "system" {
@@ -415,7 +386,6 @@ extern "system" {
     fn PostQuitMessage(code: i32);
     fn GetForegroundWindow() -> isize;
     fn GetWindowThreadProcessId(h: isize, pid: *mut u32) -> u32;
-    fn GetGUIThreadInfo(tid: u32, info: *mut GuiThreadInfo) -> i32;
     fn ClientToScreen(h: isize, pt: *mut Point) -> i32;
     fn GetCursorPos(pt: *mut Point) -> i32;
     fn GetSystemMetrics(index: i32) -> i32;
@@ -423,9 +393,6 @@ extern "system" {
     fn SetProcessDPIAware() -> i32;
     fn SetProcessDpiAwarenessContext(ctx: isize) -> i32;
     fn GetModuleHandleW(name: *const u16) -> isize;
-    fn GetMessageW(m: *mut Msg, h: isize, a: u32, b: u32) -> i32;
-    fn TranslateMessage(m: *const Msg) -> i32;
-    fn DispatchMessageW(m: *const Msg) -> isize;
     fn GetDC(h: isize) -> isize;
     fn GetDeviceCaps(hdc: isize, index: i32) -> i32;
     fn ReleaseDC(h: isize, hdc: isize) -> i32;
@@ -583,11 +550,16 @@ impl HaloTint {
             HaloTint::Sunset => "落日熔金",
         }
     }
-    pub fn palette(self) -> ((f32, f32, f32), (f32, f32, f32), (f32, f32, f32)) {
+}
+
+pub type PaletteRgb3 = ((f32, f32, f32), (f32, f32, f32), (f32, f32, f32));
+
+impl HaloTint {
+    pub fn palette(self) -> PaletteRgb3 {
         // (primary, highlight, deep)
         match self {
             HaloTint::Blue => (
-                (0.0 / 255.0, 122.0 / 255.0, 255.0 / 255.0),
+                (0.0, 122.0 / 255.0, 1.0),
                 (56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0),
                 (30.0 / 255.0, 64.0 / 255.0, 175.0 / 255.0),
             ),
@@ -607,13 +579,13 @@ impl HaloTint {
                 (99.0 / 255.0, 102.0 / 255.0, 241.0 / 255.0),
             ),
             HaloTint::Rainbow => (
-                (0.0 / 255.0, 168.0 / 255.0, 255.0 / 255.0),
-                (120.0 / 255.0, 224.0 / 255.0, 255.0 / 255.0),
+                (0.0, 168.0 / 255.0, 1.0),
+                (120.0 / 255.0, 224.0 / 255.0, 1.0),
                 (168.0 / 255.0, 85.0 / 255.0, 247.0 / 255.0),
             ),
             HaloTint::Cyberpunk => (
-                (255.0 / 255.0, 30.0 / 255.0, 138.0 / 255.0),
-                (0.0 / 255.0, 240.0 / 255.0, 255.0 / 255.0),
+                (1.0, 30.0 / 255.0, 138.0 / 255.0),
+                (0.0, 240.0 / 255.0, 1.0),
                 (76.0 / 255.0, 29.0 / 255.0, 149.0 / 255.0),
             ),
             HaloTint::Emerald => (
@@ -800,8 +772,9 @@ struct State {
 
 /// 用户拖动后的声波位置（设计像素坐标 (x_dp, y_dp)）；None = 默认任务栏上方居中。
 static ORB_POS: OnceLock<Mutex<Option<(i32, i32)>>> = OnceLock::new();
+type OrbPosDirty = Option<Option<(i32, i32)>>;
 /// 拖动完成/双击归位后待落盘的新位置（外层 Some 表示有变更，内层 Option 表示坐标或 auto）。
-static ORB_POS_DIRTY: OnceLock<Mutex<Option<Option<(i32, i32)>>>> = OnceLock::new();
+static ORB_POS_DIRTY: OnceLock<Mutex<OrbPosDirty>> = OnceLock::new();
 /// 当前帧悬浮声波在屏幕上的物理像素矩形，供鼠标命中/拖动。
 static CURRENT_ORB_RECT: OnceLock<Mutex<Option<Rect>>> = OnceLock::new();
 static ORB_PASS_THROUGH: AtomicBool = AtomicBool::new(true);
@@ -1106,11 +1079,7 @@ impl Overlay {
             s.hud_seq += 1;
             s.at = None;
             s.seq += 1;
-            if text.is_empty() {
-                s.visible = false;
-            } else {
-                s.visible = true;
-            }
+            s.visible = !text.is_empty();
         }
     }
 
@@ -3010,9 +2979,9 @@ impl HudAnimState {
                 .checked_sub(std::time::Duration::from_secs_f32(HUD_SETTLED_SECS + 0.5))
                 .unwrap_or(now);
             let overlap = self.displayed.len().min(target_chars.len());
-            for i in 0..overlap {
+            for (i, &target_ch) in target_chars.iter().enumerate().take(overlap) {
                 let cloud = in_cloud_spans(i, cloud_spans);
-                if self.displayed[i].ch != target_chars[i] {
+                if self.displayed[i].ch != target_ch {
                     // Preserve `born` so revised words cross-fade smoothly in place while lighting amber or cloud red.
                     let born = if is_final {
                         settled_stamp
@@ -3021,7 +2990,7 @@ impl HudAnimState {
                             .unwrap_or(now)
                     };
                     self.displayed[i] = HudChar {
-                        ch: target_chars[i],
+                        ch: target_ch,
                         born,
                         revised: if cloud {
                             now
@@ -3153,7 +3122,7 @@ impl HudAnimState {
     fn char_color(dc: &HudChar, is_final: bool, now: std::time::Instant) -> (f32, f32, f32, f32) {
         if is_final {
             if dc.is_cloud {
-                return (255.0 / 255.0, 82.0 / 255.0, 62.0 / 255.0, 0.98);
+                return (1.0, 82.0 / 255.0, 62.0 / 255.0, 0.98);
             }
             return (246.0 / 255.0, 242.0 / 255.0, 234.0 / 255.0, 0.96);
         }
@@ -3315,6 +3284,8 @@ unsafe fn create_bar_cache(max_w: i32, max_h: i32, scale_milli: u32) -> Option<B
 }
 
 /// 将预乘 BGRA 源位图 (src_w × src_h，步长 src_stride) 按 Porter-Duff SRC_OVER 叠混到目标画布 (dst_x, dst_y)。
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 unsafe fn blend_premul_over(
     dst_bits: *mut u8,
     dst_w: i32,
@@ -3329,6 +3300,7 @@ unsafe fn blend_premul_over(
     blend_premul_over_alpha(dst_bits, dst_w, dst_h, dst_x, dst_y, src_bits, src_stride, copy_w, copy_h, 1.0);
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn blend_premul_over_alpha(
     dst_bits: *mut u8,
     dst_w: i32,
@@ -3462,7 +3434,8 @@ unsafe fn composite_hud_bar(
                     return;
                 }
                 let mut utf16: Vec<u16> = Vec::with_capacity(hs.displayed.len() * 2);
-                let mut char_styles: Vec<(u32, u32, (f32, f32, f32, f32))> = Vec::new();
+                type CharStyleRun = (u32, u32, (f32, f32, f32, f32));
+                let mut char_styles: Vec<CharStyleRun> = Vec::new();
                 let mut last_start_u16: u32 = 0;
                 for dc in &hs.displayed {
                     let start = utf16.len() as u32;
@@ -3658,8 +3631,8 @@ fn orb_silk_palette(tint: HaloTint, t_sec: f32) -> [(f32, f32, f32); 3] {
             (163.0 / 255.0, 230.0 / 255.0, 53.0 / 255.0),
         ],
         HaloTint::Cyberpunk => [
-            (0.0 / 255.0, 245.0 / 255.0, 212.0 / 255.0),
-            (255.0 / 255.0, 42.0 / 255.0, 133.0 / 255.0),
+            (0.0, 245.0 / 255.0, 212.0 / 255.0),
+            (1.0, 42.0 / 255.0, 133.0 / 255.0),
             (168.0 / 255.0, 85.0 / 255.0, 247.0 / 255.0),
         ],
         HaloTint::Sunset => [
@@ -3966,7 +3939,7 @@ unsafe fn paint_orb_white_ring_at(
     const N: usize = 256;
     let mut lut = [(0.0f32, 1.0f32); N + 1];
     let two_pi = std::f32::consts::TAU;
-    for i in 0..=N {
+    for (i, slot) in lut.iter_mut().enumerate() {
         let th = (i as f32 / N as f32) * two_pi;
         let w2 = (2.0 * th + t_sec * 1.35).sin() * 0.48;
         let w3 = (3.0 * th - t_sec * 1.85 + 1.1).sin() * 0.30;
@@ -3979,7 +3952,7 @@ unsafe fn paint_orb_white_ring_at(
                 + 4.0 * (4.0 * th + t_sec * 2.45 + 2.4).cos() * 0.15
                 + 5.0 * (5.0 * th - t_sec * 3.0 + 0.7).cos() * 0.07 * env_s);
         let norm_k = r_th / (r_th * r_th + dr * dr).sqrt();
-        lut[i] = (r_th, norm_k);
+        *slot = (r_th, norm_k);
     }
 
     let sw_u = sw as usize;
@@ -4374,610 +4347,11 @@ fn hue_to_rgb(h: f32) -> (f32, f32, f32) {
     }
 }
 
-// ------------------------------------------------------------------ 流光光晕 (Halo)
-
-const HALO_CELL_DP: f32 = 7.0;
-
-struct HaloCache {
-    gw: usize,
-    gh: usize,
-    sw_lut: i32,
-    s_lut: f32,
-    pad_lut: usize,
-    reach_lut: usize,
-    dot_grid: Vec<[f32; 2]>,
-    l1_u64: Vec<u64>,
-    row_mix: Vec<u64>,
-    w_lut: Vec<(u16, u16)>,
-    dot_x_cell: Vec<i32>,
-    dot_spacing_px: usize,
-    dot_size_px: usize,
-    full_runs: Vec<(u16, u16, u16)>,
-    left_runs: Vec<(u16, u16, u16)>,
-    right_runs: Vec<(u16, u16, u16)>,
-}
-
-fn build_gx_runs(gx_of_px: &[u16], x_lo: usize, x_hi: usize, out: &mut Vec<(u16, u16, u16)>) {
-    out.clear();
-    if x_lo >= x_hi {
-        return;
-    }
-    let mut cur = gx_of_px[x_lo];
-    let mut start = x_lo;
-    for px in (x_lo + 1)..x_hi {
-        let g = gx_of_px[px];
-        if g != cur {
-            out.push((cur, start as u16, px as u16));
-            cur = g;
-            start = px;
-        }
-    }
-    out.push((cur, start as u16, x_hi as u16));
-}
-
-impl HaloCache {
-    fn prepare(&mut self, gw: usize, gh: usize, sw: usize, pad_c: usize, reach_u: usize, s: f32) {
-        let need = gw * gh;
-        if self.gw != gw || self.gh != gh || self.dot_grid.len() != need {
-            self.gw = gw;
-            self.gh = gh;
-            self.dot_grid.resize(need, [0.0; 2]);
-            self.l1_u64.resize(need, 0);
-            self.row_mix.resize(gw, 0);
-        }
-        unsafe {
-            std::ptr::write_bytes(self.dot_grid.as_mut_ptr(), 0, need);
-            std::ptr::write_bytes(self.l1_u64.as_mut_ptr(), 0, need);
-        }
-        if self.sw_lut != sw as i32
-            || (self.s_lut - s).abs() > 1e-4
-            || self.pad_lut != pad_c
-            || self.reach_lut != reach_u
-            || self.w_lut.len() != sw
-        {
-            self.sw_lut = sw as i32;
-            self.s_lut = s;
-            self.pad_lut = pad_c;
-            self.reach_lut = reach_u;
-            let inv_cell = 1.0 / (HALO_CELL_DP * s);
-            let pad_f = pad_c as f32 - 0.5;
-            let max_gx = (gw.saturating_sub(2)) as f32;
-            self.w_lut.clear();
-            self.w_lut.reserve(sw);
-            let mut gx_of_px = Vec::with_capacity(sw);
-            for px in 0..sw {
-                let gxf = (px as f32 * inv_cell + pad_f).clamp(0.0, max_gx);
-                let gx0 = gxf as usize;
-                let fx = gxf - gx0 as f32;
-                let w1 = (fx * 64.0 + 0.5) as u16;
-                let w0 = 64 - w1;
-                self.w_lut.push((w0, w1));
-                gx_of_px.push(gx0 as u16);
-            }
-            let spacing_px = (8.0 * s).round().max(4.0) as usize;
-            let dot_px = (2.0 * s).round().max(1.0) as usize;
-            self.dot_spacing_px = spacing_px;
-            self.dot_size_px = dot_px;
-            self.dot_x_cell.clear();
-            self.dot_x_cell.reserve(sw);
-            for px in 0..sw {
-                if (px % spacing_px) < dot_px {
-                    self.dot_x_cell.push((px / spacing_px) as i32);
-                } else {
-                    self.dot_x_cell.push(-1);
-                }
-            }
-            build_gx_runs(&gx_of_px, 0, sw, &mut self.full_runs);
-            build_gx_runs(&gx_of_px, 0, reach_u, &mut self.left_runs);
-            build_gx_runs(
-                &gx_of_px,
-                sw.saturating_sub(reach_u),
-                sw,
-                &mut self.right_runs,
-            );
-        }
-    }
-}
-
-thread_local! {
-    static HALO_CACHE: std::cell::RefCell<Option<HaloCache>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-fn halo_reach_dp(cfg: &GlowConfig) -> f32 {
-    (1.15 * cfg.peak_thickness + 1.65 * cfg.blur_radius + 2.0 * HALO_CELL_DP).clamp(48.0, 260.0)
-}
-
-fn halo_reach_px_cfg(cfg: &GlowConfig, sw: i32, sh: i32, s: f32) -> i32 {
-    let s = s.max(0.5);
-    let reach_dp = halo_reach_dp(cfg);
-    ((reach_dp * s).ceil() as i32).min(sw / 2).min(sh / 2).max(0)
-}
-
-fn halo_clock_secs() -> f64 {
-    use std::sync::LazyLock;
-    use std::time::Instant;
-    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
-    START.elapsed().as_secs_f64()
-}
-
-#[inline]
-fn lerp3(a: (f32, f32, f32), b: (f32, f32, f32), t: f32) -> (f32, f32, f32) {
-    let t = t.clamp(0.0, 1.0);
-    (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t, a.2 + (b.2 - a.2) * t)
-}
-
-#[inline]
-fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
-    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-#[inline]
-fn hash2i(ix: i32, iy: i32) -> f32 {
-    let mut h = (ix as u32).wrapping_mul(374_761_393)
-        ^ (iy as u32).wrapping_mul(668_265_263);
-    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
-    ((h ^ (h >> 16)) & 0x00FF_FFFF) as f32 * (1.0 / 16_777_215.0)
-}
-
-#[inline]
-fn vnoise2(x: f32, y: f32) -> f32 {
-    let ix = x.floor() as i32;
-    let iy = y.floor() as i32;
-    let fx = x - ix as f32;
-    let fy = y - iy as f32;
-    let ux = fx * fx * (3.0 - 2.0 * fx);
-    let uy = fy * fy * (3.0 - 2.0 * fy);
-    let a = hash2i(ix, iy);
-    let b = hash2i(ix + 1, iy);
-    let c = hash2i(ix, iy + 1);
-    let d = hash2i(ix + 1, iy + 1);
-    let ab = a + (b - a) * ux;
-    let cd = c + (d - c) * ux;
-    ab + (cd - ab) * uy
-}
-
-/// 多倍频旋转 FBM 噪声（旋转八度消除轴向晶格感，保留烟雾卷曲轮廓）。
-fn fbm_smoke(mut x: f32, mut y: f32, octaves: usize) -> f32 {
-    let mut v = 0.0f32;
-    let mut amp = 0.5f32;
-    let mut total = 0.0f32;
-    for _ in 0..octaves {
-        v += amp * vnoise2(x, y);
-        total += amp;
-        let nx = (0.8 * x - 0.6 * y) * 2.02 + 11.3;
-        let ny = (0.6 * x + 0.8 * y) * 2.02 + 7.7;
-        x = nx;
-        y = ny;
-        amp *= 0.5;
-    }
-    v / total
-}
-
-/// 在整屏 DIB (`bits`, 32bpp premultiplied BGRA) 里绘制三层烟雾缭绕流光（域扭曲 FBM 烟雾 + 微点阵 + 高光细线）。
-unsafe fn paint_halo_with_cfg(
-    bits: *mut u8,
-    sw: i32,
-    sh: i32,
-    level: f32,
-    cfg: &GlowConfig,
-    s: f32,
-) {
-    paint_halo_with_time_cfg(bits, sw, sh, level, halo_clock_secs(), cfg, s);
-}
-
+#[path = "overlay_halo.rs"]
+mod halo;
+use halo::{halo_clock_secs, halo_reach_px_cfg, paint_halo_with_cfg, smoothstep};
 #[cfg(test)]
-unsafe fn paint_halo_with_time(bits: *mut u8, sw: i32, sh: i32, level: f32, raw_secs: f64) {
-    paint_halo_with_time_cfg(bits, sw, sh, level, raw_secs, &halo_config(), scale().max(0.5));
-}
-
-unsafe fn paint_halo_with_time_cfg(
-    bits: *mut u8,
-    sw: i32,
-    sh: i32,
-    level: f32,
-    raw_secs: f64,
-    cfg: &GlowConfig,
-    s: f32,
-) {
-    if level <= 0.002 || sw <= 0 || sh <= 0 || bits.is_null() {
-        return;
-    }
-    let s = s.max(0.5);
-    let tint = halo_tint();
-    let pal = tint.palette();
-    let (_, hi_col, _) = pal;
-    let eff_opacity = (cfg.opacity * level).clamp(0.0, 1.0);
-    if eff_opacity <= 0.002 {
-        return;
-    }
-
-    let reach_px = halo_reach_px_cfg(cfg, sw, sh, s);
-    if reach_px <= 0 {
-        return;
-    }
-
-    let dw = sw as f32 / s;
-    let dh = sh as f32 / s;
-    if dw <= 1.0 || dh <= 1.0 {
-        return;
-    }
-
-    // 用 f64 取模避免长时间运行后 f32 相位丢失精度；采用闭合圆周涡旋 + 沿四边循环滚动烟波（杜绝单向西北飘移）
-    let t_s = raw_secs * cfg.flow_speed as f64;
-    let t_f = (t_s.rem_euclid(std::f64::consts::TAU * 120.0)) as f32;
-    let orbit_ax = (t_f * 0.65).cos() * 0.78;
-    let orbit_ay = (t_f * 0.65).sin() * 0.78;
-    let orbit_bx = (t_f * 0.48 + 1.8).sin() * 0.64;
-    let orbit_by = (t_f * 0.54 + 0.7).cos() * 0.64;
-    let ph_cw = t_f * 1.75;
-    let ph_ccw = t_f * 1.20;
-    let ph_rad = t_f * 2.50;
-    let ph_conic = ((t_s * 0.5).rem_euclid(std::f64::consts::TAU)) as f32;
-
-    let pad_c = 2usize;
-    let reach_dp = halo_reach_dp(&cfg);
-    let reach_c = (reach_dp / HALO_CELL_DP).ceil() as usize + 2;
-    let band = pad_c + reach_c;
-
-    let cw = (dw / HALO_CELL_DP).ceil() as usize;
-    let ch = (dh / HALO_CELL_DP).ceil() as usize;
-    let gw = cw + 2 * pad_c;
-    let gh = ch + 2 * pad_c;
-    let sw_u = sw as usize;
-    let sh_u = sh as usize;
-    let reach_u = (reach_px as usize).min(sw_u / 2).min(sh_u / 2);
-
-    // 烟雾 3 色阶：暗谷深蓝 → 主体电光蓝 → 烟丝亮芯（保持高饱和冰青，浅深色桌面都不发白灰）
-    let c_deep = pal.2;
-    let c_mid = pal.0;
-    let c_bright = lerp3(pal.1, (0.75, 0.94, 1.0), 0.28);
-    let dot_col = lerp3(hi_col, (0.90, 0.97, 1.0), 0.55);
-    let dot_rgb_soft = (
-        (dot_col.0 * 255.0 + 0.5) as u32,
-        (dot_col.1 * 255.0 + 0.5) as u32,
-        (dot_col.2 * 255.0 + 0.5) as u32,
-    );
-    let aspect = (dw / dh).max(0.5);
-    let noise_scale = 5.0f32;
-    let dyn_mix = cfg.dynamics.clamp(0.0, 1.0);
-    let valley_ratio = (cfg.valley_thickness / reach_dp).clamp(0.06, 0.40);
-    let peak_ratio = (cfg.peak_thickness / 33.0).clamp(0.55, 1.65);
-    let half_dw = dw * 0.5;
-    let half_dh = dh * 0.5;
-
-    HALO_CACHE.with(|slot| {
-        let mut guard = slot.borrow_mut();
-        let cache = guard.get_or_insert_with(|| HaloCache {
-            gw: 0,
-            gh: 0,
-            sw_lut: 0,
-            s_lut: 0.0,
-            pad_lut: 0,
-            reach_lut: 0,
-            dot_grid: Vec::new(),
-            l1_u64: Vec::new(),
-            row_mix: Vec::new(),
-            w_lut: Vec::new(),
-            dot_x_cell: Vec::new(),
-            dot_spacing_px: 8,
-            dot_size_px: 2,
-            full_runs: Vec::new(),
-            left_runs: Vec::new(),
-            right_runs: Vec::new(),
-        });
-        cache.prepare(gw, gh, sw_u, pad_c, reach_u, s);
-
-        // 1. 粗网格计算域扭曲 FBM 烟雾（仅扫边框 band，跳过屏中 ~80% 空白）
-        let bx_m = band.min(gw);
-        let by_m = band.min(gh);
-        let full_m = 2 * bx_m >= gw;
-        let inv_dw = 1.0 / dw;
-        let inv_dh = 1.0 / dh;
-        for gy in 0..gh {
-            let y = (gy as f32 - pad_c as f32 + 0.5) * HALO_CELL_DP;
-            let y_clamped = y.clamp(0.0, dh);
-            let my = y_clamped.min(dh - y_clamped);
-            let dy_c = y_clamped - half_dh;
-            let full_row = full_m || gy < by_m || gy >= gh.saturating_sub(by_m);
-            let row_start = gy * gw;
-
-            let eval_cell = |gx: usize, dot_grid: &mut [[f32; 2]], l1_u64: &mut [u64]| {
-                let x = (gx as f32 - pad_c as f32 + 0.5) * HALO_CELL_DP;
-                let x_clamped = x.clamp(0.0, dw);
-                let mx = x_clamped.min(dw - x_clamped);
-                if mx >= reach_dp && my >= reach_dp {
-                    return;
-                }
-                let d_edge = if mx < reach_dp && my < reach_dp {
-                    let rx = reach_dp - mx;
-                    let ry = reach_dp - my;
-                    (reach_dp - (rx * rx + ry * ry).sqrt()).max(0.0)
-                } else {
-                    mx.min(my)
-                };
-                if d_edge >= reach_dp {
-                    return;
-                }
-                let corner_boost = ((1.0 - (mx / reach_dp).clamp(0.0, 1.0))
-                    * (1.0 - (my / reach_dp).clamp(0.0, 1.0)))
-                .sqrt()
-                    * 0.25;
-
-                // 闭合圆周涡旋 + 绕四边顺/逆时针循环滚动烟波 + 径向呼吸波
-                let ang = dy_c.atan2(x_clamped - half_dw);
-                let px = x_clamped * inv_dw * noise_scale * aspect + orbit_ax;
-                let py = y_clamped * inv_dh * noise_scale + orbit_ay;
-                let qx = fbm_smoke(px, py, 2) - 0.5;
-                let qy = fbm_smoke(px + 5.2, py + 1.3, 2) - 0.5;
-                let n_warp = fbm_smoke(px + qx * 1.85 + orbit_bx, py + qy * 1.85 + orbit_by, 3);
-                let n_wisp = fbm_smoke(
-                    px * 2.20 - qx * 0.95 - orbit_bx * 1.1,
-                    py * 2.20 - qy * 0.95 - orbit_by * 1.1,
-                    2,
-                );
-                let w_cw = 0.5 + 0.5 * (ang * 3.0 - ph_cw + n_warp * 3.2).sin();
-                let w_ccw = 0.5 + 0.5 * (ang * 2.0 + ph_ccw - n_wisp * 2.4).sin();
-                let w_rad = 0.5 + 0.5 * (d_edge * 0.068 - ph_rad + ang).sin();
-                let wave_mod = 0.48 + 0.32 * w_cw + 0.20 * w_ccw;
-                let smoke_raw = (n_warp * 0.62 + n_wisp * 0.24 + w_rad * 0.14) * (0.72 + 0.42 * wave_mod);
-                let t_smoke = ((smoke_raw - 0.44) * (1.95 + 0.95 * dyn_mix) + 0.50).clamp(0.0, 1.0);
-
-                let local_reach = reach_dp
-                    * (valley_ratio + (0.54 * peak_ratio - valley_ratio) * (0.24 + 0.76 * t_smoke))
-                    * (1.0 + corner_boost);
-                let norm_d = (d_edge / local_reach.max(6.0)).clamp(0.0, 4.0);
-                let env_mist = (-norm_d.powf(1.45)).exp();
-                let env_plume = (-(d_edge / (local_reach * 0.42).max(4.0)).powf(1.25)).exp()
-                    * smoothstep(0.30, 0.88, t_smoke);
-                let hard_cut = smoothstep(reach_dp, reach_dp * 0.64, d_edge);
-                let a_smoke = ((env_mist * (0.18 + 0.44 * t_smoke) + env_plume * 0.42) * hard_cut * eff_opacity)
-                    .clamp(0.0, 0.84);
-
-                if a_smoke > 0.002 {
-                    let col = if tint == HaloTint::Rainbow {
-                        let h = (ang / std::f32::consts::TAU - ph_conic / std::f32::consts::TAU + t_smoke * 0.16).rem_euclid(1.0);
-                        let base = hue_to_rgb(h);
-                        lerp3(base, (0.90, 0.97, 1.0), env_plume * 0.48)
-                    } else if tint == HaloTint::Cyberpunk {
-                        // 赛博霓虹：电光青 ↔ 紫外紫 ↔ 热品红 沿四边巡游碰撞，亮芯注入冰青白光
-                        let wave = 0.5 + 0.5 * (ang * 2.0 - ph_conic * 1.4 + n_warp * 2.6).sin();
-                        let neon = if wave < 0.45 {
-                            lerp3(c_deep, c_mid, wave / 0.45)
-                        } else {
-                            lerp3(c_mid, hi_col, (wave - 0.45) / 0.55)
-                        };
-                        lerp3(neon, (0.72, 0.98, 1.0), env_plume * 0.45)
-                    } else {
-                        let ct = (t_smoke * 0.56 + env_plume * 0.52).clamp(0.0, 1.0);
-                        if ct < 0.5 {
-                            lerp3(c_deep, c_mid, ct * 2.0)
-                        } else {
-                            lerp3(c_mid, c_bright, (ct - 0.5) * 2.0)
-                        }
-                    };
-                    let a_q = (a_smoke * 1020.0 + 0.5) as u64;
-                    let r_q = ((col.0 * a_smoke * 1020.0 + 0.5) as u64).min(a_q);
-                    let g_q = ((col.1 * a_smoke * 1020.0 + 0.5) as u64).min(a_q);
-                    let b_q = ((col.2 * a_smoke * 1020.0 + 0.5) as u64).min(a_q);
-                    l1_u64[row_start + gx] = (a_q << 48) | (r_q << 32) | (g_q << 16) | b_q;
-                } else {
-                    l1_u64[row_start + gx] = 0;
-                }
-                let dot_edge = smoothstep(reach_dp * 0.78, 0.0, d_edge) * (0.60 + 0.40 * corner_boost * 4.0);
-                dot_grid[row_start + gx] = [t_smoke, dot_edge.clamp(0.0, 1.0)];
-            };
-
-            if full_row {
-                for gx in 0..gw {
-                    eval_cell(gx, &mut cache.dot_grid, &mut cache.l1_u64);
-                }
-            } else {
-                for gx in 0..bx_m {
-                    eval_cell(gx, &mut cache.dot_grid, &mut cache.l1_u64);
-                }
-                for gx in (gw - bx_m)..gw {
-                    eval_cell(gx, &mut cache.dot_grid, &mut cache.l1_u64);
-                }
-            }
-        }
-
-        // 3. 纯整型 SWAR 垂直混合 + gx 块双线性上采样直写 DIB（零像素级零区分支）
-        let inv_cell = 1.0 / (HALO_CELL_DP * s);
-        let pad_f = pad_c as f32 - 0.5;
-        let max_gy = (gh - 2) as f32;
-        let bx_mix = cache
-            .left_runs
-            .last()
-            .map(|r| (r.0 as usize + 2).min(gw))
-            .unwrap_or(0);
-        let x_right_gx_lo = cache
-            .right_runs
-            .first()
-            .map(|r| (r.0 as usize).min(gw.saturating_sub(2)))
-            .unwrap_or(0);
-        let l1_u64 = &cache.l1_u64;
-        let dot_grid = &cache.dot_grid;
-        let w_lut = &cache.w_lut;
-        let dot_x_cell = &cache.dot_x_cell;
-        let spacing_px = cache.dot_spacing_px.max(4);
-        let dot_px = cache.dot_size_px.max(1);
-        let full_runs = &cache.full_runs;
-        let left_runs = &cache.left_runs;
-        let right_runs = &cache.right_runs;
-        let mix = &mut cache.row_mix;
-
-        let paint_row_runs = |py: usize, runs: &[(u16, u16, u16)], is_full: bool, mix: &mut [u64]| {
-            let gyf = (py as f32 * inv_cell + pad_f).clamp(0.0, max_gy);
-            let gy0 = gyf as usize;
-            let fy = gyf - gy0 as f32;
-            let wy1 = (fy * 64.0 + 0.5) as u64;
-            let wy0 = 64 - wy1;
-            let r0 = &l1_u64[gy0 * gw..(gy0 + 1) * gw];
-            let r1 = &l1_u64[(gy0 + 1) * gw..(gy0 + 2) * gw];
-            let mix_range = |m: &mut [u64], lo: usize, hi: usize| {
-                for gx in lo..hi {
-                    let c0 = *r0.get_unchecked(gx);
-                    let c1 = *r1.get_unchecked(gx);
-                    let v = (c0
-                        .wrapping_mul(wy0)
-                        .wrapping_add(c1.wrapping_mul(wy1))
-                        .wrapping_add(0x0020_0020_0020_0020)
-                        >> 6)
-                        & 0x03FF_03FF_03FF_03FF;
-                    *m.get_unchecked_mut(gx) = v;
-                }
-            };
-            if is_full {
-                mix_range(mix, 0, gw);
-            } else {
-                mix_range(mix, 0, bx_mix);
-                mix_range(mix, x_right_gx_lo, gw);
-            }
-
-            let row_ptr = (bits.add(py * sw_u * 4)) as *mut u32;
-            for &(gx, px0, px1) in runs {
-                let c0 = *mix.get_unchecked(gx as usize);
-                let c1 = *mix.get_unchecked(gx as usize + 1);
-                if (c0 | c1) == 0 {
-                    continue;
-                }
-                for px in (px0 as usize)..(px1 as usize) {
-                    let (w0, w1) = *w_lut.get_unchecked(px);
-                    let sum = c0
-                        .wrapping_mul(w0 as u64)
-                        .wrapping_add(c1.wrapping_mul(w1 as u64))
-                        .wrapping_add(0x0080_0080_0080_0080);
-                    let x = (sum >> 8) & 0x00FF_00FF_00FF_00FF;
-                    let lo = x | (x >> 8);
-                    *row_ptr.add(px) = ((lo & 0xFFFF) | ((lo >> 16) & 0xFFFF_0000)) as u32;
-                }
-            }
-
-            // 2. 纯整型定点叠加微点阵（仅命中点阵行 ~25% 且仅命中 dot_x_cell 列，零逐像素浮点转换）
-            if (py % spacing_px) < dot_px {
-                let cell_y = (py / spacing_px) as i32;
-                let dot_row = &dot_grid[gy0 * gw..(gy0 + 1) * gw];
-                for &(gx, px0, px1) in runs {
-                    let [t_smoke, dot_edge] = *dot_row.get_unchecked(gx as usize);
-                    if dot_edge <= 0.01 || t_smoke <= 0.24 {
-                        continue;
-                    }
-                    let a_soft = smoothstep(0.24, 0.78, t_smoke) * dot_edge * 0.28 * eff_opacity;
-                    let da_soft = (a_soft * 255.0 + 0.5) as u32;
-                    if da_soft == 0 {
-                        continue;
-                    }
-                    let da_spark = ((a_soft.max(dot_edge * 0.56 * eff_opacity)).clamp(0.0, 0.88) * 255.0 + 0.5) as u32;
-                    for px in (px0 as usize)..(px1 as usize) {
-                        let cell_x = *dot_x_cell.get_unchecked(px);
-                        if cell_x < 0 {
-                            continue;
-                        }
-                        let spark = t_smoke > 0.60
-                            && hash2i(cell_x + 17, cell_y + 31) < (t_smoke - 0.55) * 0.85;
-                        let da = if spark { da_spark } else { da_soft };
-                        let (dr, dg, db) = if spark { (240, 252, 255) } else { dot_rgb_soft };
-                        let inv_da = 255 - da;
-                        let p = (row_ptr.add(px)) as *mut u8;
-                        let b0 = *p as u32;
-                        let g0 = *p.add(1) as u32;
-                        let r0 = *p.add(2) as u32;
-                        let a0 = *p.add(3) as u32;
-                        let a_out = (da + ((a0 * inv_da + 127) / 255)).min(255);
-                        *p = (((db * da + b0 * inv_da + 127) / 255).min(a_out)) as u8;
-                        *p.add(1) = (((dg * da + g0 * inv_da + 127) / 255).min(a_out)) as u8;
-                        *p.add(2) = (((dr * da + r0 * inv_da + 127) / 255).min(a_out)) as u8;
-                        *p.add(3) = a_out as u8;
-                    }
-                }
-            }
-        };
-
-        if 2 * reach_u >= sh_u {
-            for py in 0..sh_u {
-                paint_row_runs(py, full_runs, true, mix);
-            }
-        } else {
-            for py in 0..reach_u {
-                paint_row_runs(py, full_runs, true, mix);
-            }
-            for py in (sh_u - reach_u)..sh_u {
-                paint_row_runs(py, full_runs, true, mix);
-            }
-            if 2 * reach_u >= sw_u {
-                for py in reach_u..(sh_u - reach_u) {
-                    paint_row_runs(py, full_runs, true, mix);
-                }
-            } else {
-                for py in reach_u..(sh_u - reach_u) {
-                    paint_row_runs(py, left_runs, false, mix);
-                    paint_row_runs(py, right_runs, false, mix);
-                }
-            }
-        }
-
-        // 4. 贴边 1.5dp 柔高光线单独后叠加（仅 ~1% 边框像素，不拖慢主采样循环）
-        let rim_alpha_base = eff_opacity * cfg.rim_opacity;
-        if rim_alpha_base > 0.002 {
-            let rim_px = ((1.5 * s).ceil() as usize).min(sw_u / 2).min(sh_u / 2);
-            let inv_255 = 1.0 / 255.0;
-            let blend_rim_px = |py: usize, px: usize| {
-                let dy_edge = (py as f32).min((sh_u - 1 - py) as f32) / s;
-                let dx_edge = (px as f32).min((sw_u - 1 - px) as f32) / s;
-                let d_edge = dy_edge.min(dx_edge);
-                if d_edge >= 1.5 {
-                    return;
-                }
-                let ra = rim_alpha_base * (1.5 - d_edge).min(1.0);
-                let (rh, gh_c, bh) = if tint == HaloTint::Rainbow {
-                    hue_to_rgb((px as f32 / sw_u.max(1) as f32 - ph_conic / std::f32::consts::TAU).rem_euclid(1.0))
-                } else {
-                    hi_col
-                };
-                let rr = rh * ra;
-                let rg = gh_c * ra;
-                let rb = bh * ra;
-                let p = bits.add((py * sw_u + px) * 4);
-                let b0 = *p as f32 * inv_255;
-                let g0 = *p.add(1) as f32 * inv_255;
-                let r0 = *p.add(2) as f32 * inv_255;
-                let a0 = *p.add(3) as f32 * inv_255;
-                let a = a0 + ra - a0 * ra;
-                let a_u8 = (a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                if a_u8 == 0 {
-                    return;
-                }
-                let b_u8 = (((b0 + rb - b0 * rb).clamp(0.0, 1.0) * 255.0 + 0.5) as u8).min(a_u8);
-                let g_u8 = (((g0 + rg - g0 * rg).clamp(0.0, 1.0) * 255.0 + 0.5) as u8).min(a_u8);
-                let r_u8 = (((r0 + rr - r0 * rr).clamp(0.0, 1.0) * 255.0 + 0.5) as u8).min(a_u8);
-                *p = b_u8;
-                *p.add(1) = g_u8;
-                *p.add(2) = r_u8;
-                *p.add(3) = a_u8;
-            };
-            for py in 0..rim_px {
-                for px in 0..sw_u {
-                    blend_rim_px(py, px);
-                }
-            }
-            for py in (sh_u - rim_px)..sh_u {
-                for px in 0..sw_u {
-                    blend_rim_px(py, px);
-                }
-            }
-            for py in rim_px..(sh_u - rim_px) {
-                for px in 0..rim_px {
-                    blend_rim_px(py, px);
-                }
-                for px in (sw_u - rim_px)..sw_u {
-                    blend_rim_px(py, px);
-                }
-            }
-        }
-    });
-}
+use halo::{paint_halo_with_time, paint_halo_with_time_cfg};
 
 /// 细条的文字绘制：**只有正文一行**，垂直居中。
 /// DWrite 资源缓存(T6.4)。
@@ -5001,20 +4375,11 @@ static N_FACTORY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 static N_FORMAT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static N_BRUSH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[derive(Default)]
 struct DwCache {
     factory: Option<windows::Win32::Graphics::DirectWrite::IDWriteFactory>,
     format: Option<(i32, windows::Win32::Graphics::DirectWrite::IDWriteTextFormat)>,
     ink: Option<windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush>,
-}
-
-impl Default for DwCache {
-    fn default() -> Self {
-        Self {
-            factory: None,
-            format: None,
-            ink: None,
-        }
-    }
 }
 
 thread_local! {
@@ -5125,36 +4490,6 @@ fn ensure_text_format() -> Option<windows::Win32::Graphics::DirectWrite::IDWrite
     })
 }
 
-fn draw_bar_text_with_brush(
-    target: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
-    body: &windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F,
-    text: &str,
-    br: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
-) {
-    use windows::Win32::Graphics::Direct2D as d2d;
-    use windows::Win32::Graphics::Direct2D::Common as d2dc;
-    use windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL;
-
-    let Some(f_text) = ensure_text_format() else { return };
-    let tx = wide(text);
-    let rect = d2dc::D2D_RECT_F {
-        left: body.left + px(BAR_PAD_X) as f32,
-        top: body.top,
-        right: body.right - px(BAR_PAD_X) as f32,
-        bottom: body.bottom,
-    };
-    unsafe {
-        let _ = target.DrawText(
-            &tx[..tx.len().saturating_sub(1)],
-            &f_text,
-            &rect,
-            br,
-            d2d::D2D1_DRAW_TEXT_OPTIONS_CLIP,
-            DWRITE_MEASURING_MODE_NATURAL,
-        );
-    }
-}
-
 fn draw_bar_text(
     target: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
     body: &windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F,
@@ -5186,7 +4521,7 @@ fn draw_bar_text(
         bottom: body.bottom,
     };
     unsafe {
-        let _ = target.DrawText(
+        target.DrawText(
             &tx[..tx.len().saturating_sub(1)],
             &f_text,
             &rect,
@@ -5198,767 +4533,5 @@ fn draw_bar_text(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// T6.4:画 N 帧,DWrite 的 factory / TextFormat / 画刷只该各建**一次**。
-    ///
-    /// 判据用**计数**而不是计时:计时在这台机器上会被调度噪声淹没(CI 上更飘),
-    /// 而"重建了几次"是确定的整数 —— 一旦退化回"每帧重建",这条立刻红。
-    // T6.4 的判据**不做成单测**:这个文件里能建的只是内存 DC + D2D 目标,而 DWrite 的
-    // **文字**绘制在那条路上会挂住(实测:测试名打印出来之后 240s 超时)。生产里画字是在
-    // 有窗口、有消息循环的那条线程上 —— 判据因此改成 `examples/dwritecache.rs` 探针:
-    // 真窗口里推 N 帧,再读 `dwrite_create_counts()`。
-    // (这里原来挂着一个 `#[test]`,函数体已被上面那段结论取代 → 它成了重复属性,
-    //  会让下面那个用例被注册两次(实测:同一行 test 结果打印两遍)。已删。)
-
-    /// 回归：D2D 目标失效后必须丢掉缓存，并在下一帧重建。
-    ///
-    /// 真实触发条件是 GPU 驱动报错 / 睡眠唤醒后的设备丢失：旧代码只
-    /// eprintln、继续复用死 target，边缘光会永久消失（用户实测报过）。
-    /// 这里用「已删除的 DC」当替身，让 BindDC 必然失败。
-    #[test]
-    fn d2d_target_cache_recovers_after_failure() {
-        unsafe {
-            let mem_dc = CreateCompatibleDC(0);
-            assert!(mem_dc != 0, "CreateCompatibleDC failed");
-            let bmi = BitmapInfo {
-                header: BitmapInfoHeader {
-                    bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
-                    bi_width: 64,
-                    bi_height: -64,
-                    bi_planes: 1,
-                    bi_bit_count: 32,
-                    bi_compression: 0,
-                    bi_size_image: 64 * 64 * 4,
-                    ..Default::default()
-                },
-                colors: [0; 3],
-            };
-            let mut bits: *mut u8 = ptr::null_mut();
-            let dib = CreateDIBSection(mem_dc, &bmi, 0, &mut bits, 0, 0);
-            assert!(dib != 0 && !bits.is_null(), "CreateDIBSection failed");
-            let old_bmp = SelectObject(mem_dc, dib);
-
-            let rc = Rect {
-                left: 0,
-                top: 0,
-                right: 64,
-                bottom: 64,
-            };
-
-            let mut drew = false;
-            with_target(mem_dc, &rc, std::slice::from_ref(&rc), (0.0, 0.0), |_| drew = true);
-            assert!(drew, "健康 target 应执行绘制");
-            assert!(
-                RT.with(|s| s.borrow().is_some()),
-                "健康绘制后应留下缓存"
-            );
-
-            // 失败替身：先建再删，留下的句柄保证 BindDC 失败
-            let stale = CreateCompatibleDC(0);
-            assert!(stale != 0);
-            DeleteDC(stale);
-            with_target(stale, &rc, std::slice::from_ref(&rc), (0.0, 0.0), |_| {});
-            assert!(
-                RT.with(|s| s.borrow().is_none()),
-                "BindDC 失败后必须丢弃缓存（旧 bug：继续复用死 target）"
-            );
-
-            // 下一帧用健康 DC：必须重建并继续画
-            let mut drew_again = false;
-            with_target(mem_dc, &rc, std::slice::from_ref(&rc), (0.0, 0.0), |_| drew_again = true);
-            assert!(drew_again, "缓存重建后应继续绘制");
-            assert!(RT.with(|s| s.borrow().is_some()));
-
-            // 先清缓存再收尾,别让 target 绑着已删除的 DC
-            RT.with(|s| *s.borrow_mut() = None);
-            SelectObject(mem_dc, old_bmp);
-            DeleteObject(dib);
-            DeleteDC(mem_dc);
-        }
-    }
-
-    /// 回归:`clear_rect` 只抹给定矩形 —— 脏矩形的正确性全押在它身上。
-    ///
-    /// 关键的一条是**裁剪**:矩形可能被屏幕边界钳成负坐标或超出画布,
-    /// 越界写不是"画错"而是踩内存。
-    #[test]
-    fn clear_rect_zeroes_only_that_rect() {
-        let (w, h) = (8i32, 4i32);
-        let mut buf = vec![0xFFu8; (w * h * 4) as usize];
-        unsafe {
-            clear_rect(
-                buf.as_mut_ptr(),
-                w,
-                h,
-                &Rect { left: -2, top: 1, right: 3, bottom: 3 },
-            );
-        }
-        for y in 0..h {
-            for x in 0..w {
-                let a = buf[((y * w + x) * 4 + 3) as usize];
-                let inside = (1..3).contains(&y) && (0..3).contains(&x);
-                assert_eq!(a == 0, inside, "({x},{y}) 该清/不该清判断错了");
-            }
-        }
-        // 空矩形(账本里的"没用到的槽位")必须什么都不做
-        let mut buf2 = vec![0xFFu8; (w * h * 4) as usize];
-        unsafe { clear_rect(buf2.as_mut_ptr(), w, h, &EMPTY_RECT) };
-        assert!(buf2.iter().all(|b| *b == 0xFF));
-    }
-
-    /// 回归:`content_rects` 必须把内容**圈得住**(圈不住 = 屏幕上留残留)。
-    #[test]
-    fn content_rects_covers_drawn_area() {
-        let (sw, sh) = (1920, 1080);
-        // 细条/悬浮球:内容面板本身
-        let panel = Rect { left: 100, top: 200, right: 400, bottom: 260 };
-        let bar = content_rects(Mode::Bar, &panel, sw, sh);
-        assert!(
-            bar[0].left <= panel.left
-                && bar[0].top <= panel.top
-                && bar[0].right >= panel.right
-                && bar[0].bottom >= panel.bottom
-        );
-        assert!(
-            bar[1..].iter().all(|r| r.left >= r.right),
-            "没用到的槽位应该是空矩形"
-        );
-        let orb = content_rects(Mode::Orb, &panel, sw, sh);
-        assert_eq!(
-            (orb[0].left, orb[0].top, orb[0].right, orb[0].bottom),
-            (bar[0].left, bar[0].top, bar[0].right, bar[0].bottom)
-        );
-
-        // 边缘光:四条光带(顺序同 edge_geometry:上/右/下/左),贴边且向内延伸
-        let e = content_rects(Mode::Edge, &Rect::default(), sw, sh);
-        assert!(e[0].left <= 0 && e[0].top <= 0 && e[0].right >= sw && e[0].bottom > 0);
-        assert!(e[1].left > 0 && e[1].left < sw && e[1].right >= sw && e[1].bottom >= sh);
-        assert!(e[2].left <= 0 && e[2].right >= sw && e[2].top > 0 && e[2].bottom >= sh);
-        assert!(e[3].left <= 0 && e[3].right > 0 && e[3].top <= 0 && e[3].bottom >= sh);
-
-        // 流光光晕:同样覆盖四条贴边带
-        let h = content_rects(Mode::Halo, &Rect::default(), sw, sh);
-        assert!(h[0].left <= 0 && h[0].top <= 0 && h[0].right >= sw && h[0].bottom > 0);
-        assert!(h[1].left > 0 && h[1].left < sw && h[1].right >= sw && h[1].bottom >= sh);
-        assert!(h[2].left <= 0 && h[2].right >= sw && h[2].top > 0 && h[2].bottom >= sh);
-        assert!(h[3].left <= 0 && h[3].right > 0 && h[3].top <= 0 && h[3].bottom >= sh);
-    }
-
-    /// 回归:Halo 渲染的像素必须严格落在 content_rects 内、满足预乘 BGRA 约束、且默认参数与电光蓝生效。
-    #[test]
-    fn halo_pixels_stay_inside_content_rects_and_valid_premultiplied() {
-        let (sw, sh) = (960i32, 600i32);
-        let mut buf = vec![0u8; (sw * sh * 4) as usize];
-        set_halo_tint(HaloTint::Blue);
-        set_halo_config(GLOW_CONFIG);
-        unsafe {
-            paint_halo_with_time(buf.as_mut_ptr(), sw, sh, 1.0, 1.5);
-        }
-        let rects = content_rects(Mode::Halo, &Rect::default(), sw, sh);
-        let in_rects = |x: i32, y: i32| {
-            rects.iter().any(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
-        };
-        let mut max_edge_a = 0u8;
-        let mut edge_blue_gt_red = false;
-        for y in 0..sh {
-            for x in 0..sw {
-                let off = ((y * sw + x) * 4) as usize;
-                let (b, g, r, a) = (buf[off], buf[off + 1], buf[off + 2], buf[off + 3]);
-                assert!(b <= a && g <= a && r <= a, "预乘 alpha 越界 ({x},{y}): [{b},{g},{r},{a}]");
-                if !in_rects(x, y) {
-                    assert_eq!((b, g, r, a), (0, 0, 0, 0), "({x},{y}) 超出 content_rects 脏区");
-                }
-                if y == 4 && x == sw / 2 {
-                    max_edge_a = max_edge_a.max(a);
-                    edge_blue_gt_red = b > r;
-                }
-            }
-        }
-        assert!(max_edge_a > 60, "顶部烟雾光晕太暗: a={max_edge_a}");
-        assert!(edge_blue_gt_red, "默认电光蓝应该蓝通道大于红通道");
-
-        // verify organic FBM smoke contrast along top edge (not a flat uniform gradient)
-        let mut row_min = 255u8;
-        let mut row_max = 0u8;
-        for x in 100..(sw - 100) {
-            let a = buf[((14 * sw + x) * 4 + 3) as usize];
-            row_min = row_min.min(a);
-            row_max = row_max.max(a);
-        }
-        assert!(row_max.saturating_sub(row_min) > 25, "烟雾应具有明显明暗云团起伏: min={row_min}, max={row_max}");
-
-        // center must be completely untouched
-        let c_off = (((sh / 2) * sw + (sw / 2)) * 4) as usize;
-        assert_eq!(&buf[c_off..c_off + 4], &[0, 0, 0, 0]);
-
-        // level == 0.0 must draw nothing
-        let mut zero_buf = vec![0u8; (sw * sh * 4) as usize];
-        unsafe {
-            paint_halo_with_time(zero_buf.as_mut_ptr(), sw, sh, 0.0, 1.5);
-        }
-        assert!(zero_buf.iter().all(|&v| v == 0));
-    }
-
-    #[test]
-    fn halo_new_palettes_and_spread_presets_render_distinctly() {
-        let (sw, sh) = (640i32, 400i32);
-        let mut cyber = vec![0u8; (sw * sh * 4) as usize];
-        set_halo_tint(HaloTint::Cyberpunk);
-        let mut cfg = GLOW_CONFIG;
-        cfg.blur_radius = 28.0;
-        cfg.peak_thickness = 20.0;
-        cfg.valley_thickness = 8.0;
-        set_halo_config(cfg);
-        unsafe {
-            paint_halo_with_time(cyber.as_mut_ptr(), sw, sh, 1.0, 1.5);
-        }
-        // 赛博霓虹应在边缘呈现出高饱和品红/青色像素，且不能发黑或全零
-        let non_zero_compact = cyber.chunks_exact(4).filter(|p| p[3] > 12).count();
-        assert!(non_zero_compact > 2000, "赛博霓虹渲染面积过小: {non_zero_compact}");
-
-        let mut wide = vec![0u8; (sw * sh * 4) as usize];
-        set_halo_tint(HaloTint::Sunset);
-        cfg.blur_radius = 86.0;
-        cfg.peak_thickness = 54.0;
-        cfg.valley_thickness = 20.0;
-        set_halo_config(cfg);
-        unsafe {
-            paint_halo_with_time(wide.as_mut_ptr(), sw, sh, 1.0, 1.5);
-        }
-        let non_zero_wide = wide.chunks_exact(4).filter(|p| p[3] > 12).count();
-        assert!(
-            non_zero_wide > non_zero_compact,
-            "宽广范围({non_zero_wide})应显著大于紧凑范围({non_zero_compact})"
-        );
-        // 恢复默认，避免污染同进程其他测试
-        set_halo_tint(HaloTint::Blue);
-        set_halo_config(GLOW_CONFIG);
-    }
-
-    #[test]
-    fn halo_spread_transitions_never_leave_inner_border_line() {
-        // 回归：切换 紧凑 ↔ 标准 ↔ 宽广 或不同分辨率时，l1_u64 不可残留旧帧亮边导致内侧出现竖线
-        let mut wide = GLOW_CONFIG;
-        wide.blur_radius = 86.0;
-        wide.peak_thickness = 54.0;
-        wide.valley_thickness = 20.0;
-        wide.opacity = 0.98;
-        let mut compact = GLOW_CONFIG;
-        compact.blur_radius = 28.0;
-        compact.peak_thickness = 20.0;
-        compact.valley_thickness = 8.0;
-        for &(sw, sh, s) in &[
-            (1920i32, 1080i32, 1.0f32),
-            (2560i32, 1440i32, 1.25f32),
-            (2560i32, 1600i32, 1.50f32),
-            (1440i32, 1088i32, 1.25f32),
-        ] {
-            let mut buf = vec![0u8; (sw * sh * 4) as usize];
-            set_halo_tint(HaloTint::Cyberpunk);
-            for &(cfg, t) in &[(GLOW_CONFIG, 1.0), (wide, 1.2), (compact, 1.4), (GLOW_CONFIG, 1.6), (wide, 1.8)] {
-                set_halo_config(cfg);
-                buf.fill(0);
-                unsafe { paint_halo_with_time_cfg(buf.as_mut_ptr(), sw, sh, 1.0, t, &cfg, s); }
-                let reach = halo_reach_px_cfg(&cfg, sw, sh, s);
-                let py = sh / 2;
-                for px in (sw - reach - 12).max(0)..(sw - reach + 4).min(sw) {
-                    let a = buf[((py * sw + px) * 4 + 3) as usize];
-                    assert!(
-                        a <= 2,
-                        "内边界出现亮线残留: sw={sw} s={s} reach={reach} px={px} (offset={}) alpha={a}",
-                        px - (sw - reach)
-                    );
-                }
-                for px in (reach - 4).max(0)..(reach + 12).min(sw) {
-                    let a = buf[((py * sw + px) * 4 + 3) as usize];
-                    assert!(a <= 2, "左侧内边界出现亮线残留: sw={sw} s={s} reach={reach} px={px} alpha={a}");
-                }
-                let px_mid = sw / 2;
-                for y in (reach - 4).max(0)..(reach + 12).min(sh) {
-                    let a = buf[((y * sw + px_mid) * 4 + 3) as usize];
-                    assert!(a <= 2, "顶部内边界出现亮线残留: sw={sw} s={s} reach={reach} py={y} alpha={a}");
-                }
-            }
-        }
-        set_halo_tint(HaloTint::Blue);
-        set_halo_config(GLOW_CONFIG);
-    }
-    #[test]
-    fn orb_silk_wave_naked_premultiplied_and_palette_sensitive() {
-        let (sw, sh) = (400i32, 160i32);
-        let panel = Rect { left: 100, top: 50, right: 296, bottom: 102 };
-        let mut buf = vec![0u8; (sw * sh * 4) as usize];
-        unsafe {
-            paint_orb_silk_wave_at(
-                buf.as_mut_ptr(),
-                sw,
-                sh,
-                &panel,
-                1.0,
-                0.75,
-                0.70,
-                0.78,
-                0.72,
-                1.2,
-                HaloTint::Cyberpunk,
-                1.0,
-            );
-        }
-        let mut bright_px = 0usize;
-        for y in 0..sh {
-            for x in 0..sw {
-                let off = ((y * sw + x) * 4) as usize;
-                let (b, g, r, a) = (buf[off], buf[off + 1], buf[off + 2], buf[off + 3]);
-                assert!(b <= a && g <= a && r <= a, "预乘 alpha 越界 ({x},{y}): [{b},{g},{r},{a}]");
-                let inside = x >= panel.left && x < panel.right && y >= panel.top && y < panel.bottom;
-                if !inside {
-                    assert_eq!((b, g, r, a), (0, 0, 0, 0), "不应画到 panel 之外");
-                }
-                if a > 80 {
-                    bright_px += 1;
-                }
-            }
-        }
-        assert!(bright_px > 200, "说话时应画出清晰弦波: bright_px={bright_px}");
-        // 顶部与左右边界不能有胶囊框线（border-free 验收）
-        for x in panel.left..panel.right {
-            let top_a = buf[((panel.top * sw + x) * 4 + 3) as usize];
-            assert!(top_a <= 2, "顶部不应有胶囊边框: x={x} a={top_a}");
-        }
-        let left_mid_a = buf[(((panel.top + 26) * sw + panel.left) * 4 + 3) as usize];
-        assert!(left_mid_a <= 2, "左侧不应有胶囊边框: a={left_mid_a}");
-
-        // orb_alpha == 0.0（不说话默认消失）必须全零
-        let mut zero_buf = vec![0u8; (sw * sh * 4) as usize];
-        unsafe {
-            paint_orb_silk_wave_at(
-                zero_buf.as_mut_ptr(),
-                sw,
-                sh,
-                &panel,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                1.2,
-                HaloTint::Cyberpunk,
-                1.0,
-            );
-        }
-        assert!(zero_buf.iter().all(|&v| v == 0));
-
-        // 换配色只改波的颜色：翡翠绿应该绿通道显著高于赛博霓虹
-        let mut emerald_buf = vec![0u8; (sw * sh * 4) as usize];
-        unsafe {
-            paint_orb_silk_wave_at(
-                emerald_buf.as_mut_ptr(),
-                sw,
-                sh,
-                &panel,
-                1.0,
-                0.75,
-                0.70,
-                0.78,
-                0.72,
-                1.2,
-                HaloTint::Emerald,
-                1.0,
-            );
-        }
-        let sum_g_em: u64 = emerald_buf.chunks_exact(4).map(|p| p[1] as u64).sum();
-        let sum_r_em: u64 = emerald_buf.chunks_exact(4).map(|p| p[2] as u64).sum();
-        assert!(sum_g_em > sum_r_em, "翡翠幽光波应绿大于红: g={sum_g_em} r={sum_r_em}");
-    }
-
-    #[test]
-    fn orb_pos_set_and_reset_dirty_roundtrip() {
-        let _ = take_orb_pos_dirty();
-        set_orb_pos(Some((320, 900)));
-        assert_eq!(orb_pos(), Some((320, 900)));
-        reset_orb_pos();
-        assert_eq!(orb_pos(), None);
-        assert_eq!(take_orb_pos_dirty(), Some(None));
-        assert_eq!(take_orb_pos_dirty(), None);
-    }
-
-    #[test]
-    fn orb_adaptive_voice_gate_handles_quiet_mic_and_rejects_floor() {
-        let mut s = State {
-            mode: Mode::Orb,
-            visible: true,
-            orb_noise_floor: 0.0035,
-            orb_peak_agc: 0.075,
-            ..State::default()
-        };
-        // 实机底噪 RMS*6 ≈ 0.0012：不得误触发声波出现
-        for _ in 0..10 {
-            push_level_into(&mut s, 0.0012);
-        }
-        assert!(s.orb_last_voice.is_none(), "底噪不应触发声波淡入");
-        // 实机低增益麦说话 RMS*6 ≈ 0.025（低于旧固定门限 0.055）：应立刻唤醒且归一化高度充沛
-        push_level_into(&mut s, 0.025);
-        assert!(s.orb_last_voice.is_some(), "真实低增益说话帧(0.025)必须唤醒声波");
-        assert!(
-            s.orb_level_norm > 0.35,
-            "AGC 归一化应让柔和语音也有明显起伏: norm={}",
-            s.orb_level_norm
-        );
-    }
-    #[test]
-    fn orb_size_and_ring_size_presets_match_spec() {
-        assert!(orb_dims(IndicatorSize::Small).0 < orb_dims(IndicatorSize::Medium).0);
-        assert!(orb_dims(IndicatorSize::Medium).0 < orb_dims(IndicatorSize::Large).0);
-        assert!(orb_dims(IndicatorSize::Medium).0 <= 160, "默认声波应比旧版更小巧");
-        assert!(ring_dims(IndicatorSize::Small).0 < ring_dims(IndicatorSize::Medium).0);
-        assert!(ring_dims(IndicatorSize::Medium).0 < ring_dims(IndicatorSize::Large).0);
-        assert_eq!(IndicatorSize::from_conf("small"), IndicatorSize::Small);
-        assert_eq!(IndicatorSize::from_conf("large"), IndicatorSize::Large);
-        assert_eq!(IndicatorSize::from_conf("anything"), IndicatorSize::Medium);
-    }
-
-    #[test]
-    fn orb_and_ring_stay_visible_while_hotkey_held_even_when_silent() {
-        let now = std::time::Instant::now();
-        for mode in [Mode::Orb, Mode::Ring] {
-            let mut s = State {
-                mode,
-                visible: true,
-                orb_holding: true,
-                orb_fading: false,
-                orb_noise_floor: 0.0035,
-                orb_peak_agc: 0.075,
-                ..State::default()
-            };
-            // 没有任何声音输入，仅按着快捷键推进多帧：必须淡入到可见且保持 target=1.0
-            for i in 0..25 {
-                let (a, tgt, done) = tick_indicator_state(&mut s, 16.0, i as f32 * 0.016, false, now);
-                assert_eq!(tgt, 1.0, "{mode:?} 按住快捷键即使静音也应保持 target_alpha=1.0");
-                assert!(!done);
-                if i == 24 {
-                    assert!(a > 0.9, "{mode:?} 按住后应平滑淡入接近 1.0: alpha={a}");
-                }
-            }
-            assert!(s.orb_env > 0.06, "{mode:?} 按住时应维持柔和活体呼吸底噪包络: {}", s.orb_env);
-            // 松开快捷键（fade_orb/fade_ring）：应切换为淡出并在结束后归零隐藏
-            s.orb_holding = false;
-            s.orb_fading = true;
-            for _ in 0..80 {
-                let _ = tick_indicator_state(&mut s, 20.0, 1.0, false, now);
-            }
-            assert_eq!(s.orb_alpha, 0.0, "{mode:?} 松开快捷键后必须淡出归零");
-            assert!(!s.visible, "{mode:?} 淡出完成后必须隐藏");
-        }
-    }
-
-    #[test]
-    fn ring_white_luminous_loop_has_transparent_center_and_premultiplied_alpha() {
-        let (sw, sh) = (120i32, 120i32);
-        let panel = Rect { left: 31, top: 31, right: 89, bottom: 89 }; // 58x58 中号白环
-        let mut buf = vec![0u8; (sw * sh * 4) as usize];
-        unsafe {
-            paint_orb_white_ring_at(buf.as_mut_ptr(), sw, sh, &panel, 1.0, 0.45, 1.1, 1.0);
-        }
-        // 中心像素（60, 60）：视觉完全透明（仅允许 <=1 的热区命中保底 alpha，RGB=0）
-        let c_off = ((60 * sw + 60) * 4) as usize;
-        assert_eq!(
-            (buf[c_off], buf[c_off + 1], buf[c_off + 2]),
-            (0, 0, 0),
-            "白环中心必须无任何填充色"
-        );
-        assert!(buf[c_off + 3] <= 1, "白环中心必须完全透明: a={}", buf[c_off + 3]);
-
-        let mut bright_white_px = 0usize;
-        for y in 0..sh {
-            for x in 0..sw {
-                let off = ((y * sw + x) * 4) as usize;
-                let (b, g, r, a) = (buf[off], buf[off + 1], buf[off + 2], buf[off + 3]);
-                assert!(b <= a && g <= a && r <= a, "预乘 alpha 越界 ({x},{y}): [{b},{g},{r},{a}]");
-                let inside = x >= panel.left && x < panel.right && y >= panel.top && y < panel.bottom;
-                if !inside {
-                    assert_eq!((b, g, r, a), (0, 0, 0, 0), "不应画到 panel 之外");
-                }
-                if a > 120 {
-                    assert_eq!((b, g, r), (b, b, b), "白环应该是纯粹白色");
-                    bright_white_px += 1;
-                }
-            }
-        }
-        assert!(bright_white_px > 60, "白环应该画出清晰连续的发光白线: bright={bright_white_px}");
-    }
-
-    #[test]
-    fn ring_sensitivity_presets_scale_quiet_speech_and_reject_floor() {
-        let mut norms = [0.0f32; 3];
-        for (idx, sens) in [RingSens::Low, RingSens::Medium, RingSens::High].iter().enumerate() {
-            let mut s = State {
-                mode: Mode::Ring,
-                visible: true,
-                orb_holding: true,
-                orb_noise_floor: 0.0025,
-                orb_peak_agc: 0.0,
-                ..State::default()
-            };
-            for _ in 0..8 {
-                push_level_with_sens(&mut s, 0.0012, *sens);
-            }
-            assert!(s.orb_last_voice.is_none(), "{sens:?} 不应把底噪 0.0012 误判为说话");
-            push_level_with_sens(&mut s, 0.015, *sens);
-            assert!(s.orb_last_voice.is_some(), "{sens:?} 柔和说话 0.015 应触发");
-            norms[idx] = s.orb_level_norm;
-        }
-        assert!(
-            norms[0] < norms[1] && norms[1] < norms[2],
-            "白环灵敏度应严格递增: low={} < med={} < high={}",
-            norms[0],
-            norms[1],
-            norms[2]
-        );
-        assert!(norms[1] >= 0.45, "中档白环在柔和说话 0.015 下应有充沛起伏: med={}", norms[1]);
-    }
-
-    /// 🔴 实测:被裁剪的 `Clear` 会不会动到画布上**没被清到**的地方。
-    ///
-    /// 这条决定了「脏矩形清零」能不能做。`ID2D1DCRenderTarget` 的官方说明是
-    /// 「先画进一张内部位图,再用 GDI 贴回 DC」,但**没说贴的范围**:
-    /// 万一它每帧把整张内部位图原样贴回来,那"只清脏矩形"就是错的 ——
-    /// 内部位图里上一帧的旧内容会被贴回来,在屏幕上留鬼影,而且会盖掉我们
-    /// 按账本刚擦干净的区域(那样只能用"整块清"或改成累计区域,方案完全不同)。
-    ///
-    /// 做法:第 1 帧在 A 画东西(此后 D2D 内部 A 处有内容);按真实流程把 A
-    /// **自己擦干净**(模拟账本里"清上一帧区域"这一步);第 2 帧只在 B 画、
-    /// 且只让 D2D 清 B —— 然后回头看 A 是不是又被贴上了内容。
-    ///
-    /// 2026-10-31 本机(Direct2D 软件路径)结果:A 保持全透明 ⇒ 没被清到的地方
-    /// 不会被 D2D 改写,裁剪清零成立(AUDIT §5.1 的前提)。
-    #[test]
-    fn clipped_clear_keeps_untouched_area() {
-        use windows::Win32::Graphics::Direct2D::Common as d2dc;
-        unsafe {
-            let n = 64;
-            let mem_dc = CreateCompatibleDC(0);
-            assert!(mem_dc != 0, "CreateCompatibleDC failed");
-            let bmi = BitmapInfo {
-                header: BitmapInfoHeader {
-                    bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
-                    bi_width: n,
-                    bi_height: -n,
-                    bi_planes: 1,
-                    bi_bit_count: 32,
-                    bi_compression: 0,
-                    bi_size_image: (n * n * 4) as u32,
-                    ..Default::default()
-                },
-                colors: [0; 3],
-            };
-            let mut bits: *mut u8 = ptr::null_mut();
-            let dib = CreateDIBSection(mem_dc, &bmi, 0, &mut bits, 0, 0);
-            assert!(dib != 0 && !bits.is_null(), "CreateDIBSection failed");
-            let old_bmp = SelectObject(mem_dc, dib);
-            ptr::write_bytes(bits, 0, (n * n * 4) as usize);
-
-            let canvas = Rect {
-                left: 0,
-                top: 0,
-                right: n,
-                bottom: n,
-            };
-            let a = Rect { left: 8, top: 8, right: 24, bottom: 24 };
-            let b = Rect { left: 40, top: 40, right: 56, bottom: 56 };
-            // 画布上 (x,y) 处的 4 个字节(BGRA),第 4 个是 alpha
-            let at = |x: i32, y: i32| -> [u8; 4] {
-                let mut out = [0u8; 4];
-                for (k, slot) in out.iter_mut().enumerate() {
-                    *slot = *bits.add((y as usize * n as usize + x as usize) * 4 + k);
-                }
-                out
-            };
-            let fill = |r: &Rect, color_word: u32| {
-                with_target(mem_dc, &canvas, std::slice::from_ref(r), (0.0, 0.0), |t| {
-                    if let Ok(br) =
-                        t.target.CreateSolidColorBrush(&argb(color_word) as *const _, None)
-                    {
-                        t.target.FillRectangle(
-                            &d2dc::D2D_RECT_F {
-                                left: r.left as f32,
-                                top: r.top as f32,
-                                right: r.right as f32,
-                                bottom: r.bottom as f32,
-                            },
-                            &br,
-                        );
-                    }
-                });
-            };
-
-            // 第 1 帧:清整块(把 A 写进 D2D 的内部位图),在 A 里画一块不透明的红
-            fill(&a, 0xFF_FF0000);
-            assert!(at(16, 16)[3] > 0, "第 1 帧后 A 应该有内容,否则这条测试没有意义");
-
-            // 真实流程里「账本把上一帧区域擦掉」这一步
-            for y in a.top..a.bottom {
-                ptr::write_bytes(
-                    bits.add((y as usize * n as usize + a.left as usize) * 4),
-                    0,
-                    ((a.right - a.left) * 4) as usize,
-                );
-            }
-            assert_eq!(at(16, 16)[3], 0, "A 应该已被账本擦干净");
-
-            // 第 2 帧:只让 D2D 清 B,并在 B 里画东西(保证这一帧确实有绘制、有回贴)
-            fill(&b, 0xFF_00FF00);
-            assert_eq!(
-                at(16, 16)[3], 0,
-                "A 又被贴上了内容 —— D2D 把整张内部位图回贴了,脏矩形清零不成立"
-            );
-            assert_eq!(at(48, 48), [0, 255, 0, 255], "B 里应该画上了不透明的绿");
-
-            RT.with(|s| *s.borrow_mut() = None);
-            SelectObject(mem_dc, old_bmp);
-            DeleteObject(dib);
-            DeleteDC(mem_dc);
-        }
-    }
-
-    #[test]
-    fn hud_anim_streams_smoothly_keeps_width_and_fades_out() {
-        let mut hs = HudAnimState::new();
-        let t0 = std::time::Instant::now();
-        let (anim1, w1, _, vis1) = hs.tick(
-            "你好世界这是一个很长的测试句子用来验证逐字淡入和宽度稳定",
-            &[],
-            false,
-            t0,
-        );
-        assert!(anim1 && vis1);
-        assert!(hs.displayed.len() < 26, "should pace instead of dumping entire burst");
-        let t1 = t0 + Duration::from_millis(60);
-        let (_, w2, _, _) = hs.tick(
-            "你好世界这是一个很长的测试句子用来验证逐字淡入和宽度稳定",
-            &[],
-            false,
-            t1,
-        );
-        assert!(w2 >= w1, "width must expand smoothly");
-        // Newly added characters start warm amber; after settling >= 0.7s they turn crisp white.
-        let c_fresh = HudAnimState::char_color(&hs.displayed[0], false, t0 + Duration::from_millis(10));
-        assert!(c_fresh.2 < 0.65, "fresh char should start warm amber, got {c_fresh:?}");
-        let c_settled = HudAnimState::char_color(&hs.displayed[0], false, t0 + Duration::from_millis(900));
-        assert!(c_settled.2 > 0.88, "untouched char should cool to white, got {c_settled:?}");
-        // Short revision must NOT shrink card width mid-utterance (prevents horizontal jump)
-        let (_, w3, _, _) = hs.tick("你好", &[], false, t1 + Duration::from_millis(30));
-        assert!(w3 >= w2, "width must not shrink mid-utterance: {w3} < {w2}");
-        // Final immediately locks non-cloud chars white and emits any remaining backlog
-        let (_, _, _, vis_fin) = hs.tick("你好完成", &[], true, t1 + Duration::from_millis(40));
-        assert!(vis_fin && hs.is_final && hs.displayed.len() == 4);
-        let c_fin = HudAnimState::char_color(&hs.displayed[3], true, t1 + Duration::from_millis(40));
-        assert!(c_fin.2 > 0.88, "final char must turn white immediately, got {c_fin:?}");
-        // Clear triggers fade-out while staying briefly visible, then settles to idle
-        let (anim_fade, _, _, vis_fade) = hs.tick("", &[], false, t1 + Duration::from_millis(60));
-        assert!(anim_fade && vis_fade);
-        assert!(hs.fading_out);
-        let mut t = t1 + Duration::from_millis(80);
-        for _ in 0..40 {
-            let (a, _, _, v) = hs.tick("", &[], false, t);
-            if !a && !v {
-                return;
-            }
-            t += Duration::from_millis(40);
-        }
-        panic!("HudAnimState did not settle to hidden idle after fade-out");
-    }
-
-    #[test]
-    fn hud_anim_cloud_spans_render_red_while_streaming_and_final() {
-        let mut hs = HudAnimState::new();
-        let t0 = std::time::Instant::now();
-        // Stream initial ASR text without cloud rewrite
-        hs.tick("今天天汽很好", &[], false, t0);
-        let mut t = t0;
-        for _ in 0..8 {
-            t += Duration::from_millis(30);
-            hs.tick("今天天汽很好", &[], false, t);
-        }
-        assert_eq!(hs.displayed.len(), 6);
-
-        let local_fresh = HudAnimState::char_color(&hs.displayed[0], false, t0 + Duration::from_millis(40));
-        assert!(local_fresh.1 > 0.65 && local_fresh.2 < 0.65, "normal char starts amber: {local_fresh:?}");
-        let local_settled = HudAnimState::char_color(&hs.displayed[0], false, t0 + Duration::from_millis(1050));
-        assert!(local_settled.2 > 0.88, "normal char settles white: {local_settled:?}");
-
-        // Cloud AI rewrites in place (char 3 changed + chars 2..4 marked as cloud span)
-        let t_cloud = t0 + Duration::from_millis(1100);
-        hs.tick("今天天气很好", &[(2, 4)], false, t_cloud);
-        let cloud_live = HudAnimState::char_color(&hs.displayed[3], false, t_cloud + Duration::from_millis(100));
-        assert!(
-            cloud_live.0 > 0.95 && cloud_live.1 < 0.45 && cloud_live.2 < 0.40,
-            "cloud rewrite char must glow coral-red while speaking: {cloud_live:?}"
-        );
-        let cloud_cooled = HudAnimState::char_color(&hs.displayed[3], false, t_cloud + Duration::from_millis(2500));
-        assert!(
-            cloud_cooled.0 > 0.95 && cloud_cooled.0 - cloud_cooled.2 > 0.35,
-            "cloud rewrite char keeps distinct coral-red tint until release: {cloud_cooled:?}"
-        );
-
-        let t_fin = t_cloud + Duration::from_millis(2600);
-        hs.tick("今天天气很好", &[(2, 4)], true, t_fin);
-        let final_normal = HudAnimState::char_color(&hs.displayed[0], true, t_fin);
-        let final_cloud = HudAnimState::char_color(&hs.displayed[3], true, t_fin);
-        assert!(final_normal.2 > 0.88, "final normal char turns white: {final_normal:?}");
-        assert!(
-            final_cloud.0 > 0.95 && final_cloud.1 < 0.40 && final_cloud.2 < 0.35,
-            "final cloud char stays bright coral-red: {final_cloud:?}"
-        );
-
-        let long_text: String = std::iter::repeat('字').take(270).collect();
-        let (trimmed, shifted) = hud_tail_text_and_spans(&long_text, &[(15, 20), (5, 12)]);
-        assert_eq!(trimmed.chars().count(), 261);
-        assert_eq!(shifted, vec![(6, 11), (1, 3)]);
-    }
-
-    #[test]
-    fn set_hud_text_preserves_active_animation_mode() {
-        let ov = Overlay { enabled: true };
-        for mode in [Mode::Halo, Mode::Orb, Mode::Ring] {
-            match mode {
-                Mode::Halo => ov.show_halo(),
-                Mode::Orb => ov.show_orb(),
-                Mode::Ring => ov.show_ring(),
-                _ => {}
-            }
-            ov.set_hud_text("正在实时修订的句子");
-            let g = state().lock().unwrap();
-            assert_eq!(g.mode, mode, "叠加 HUD 字幕不能覆盖动画模式 {mode:?}");
-            assert_eq!(g.hud_text, "正在实时修订的句子");
-            assert!(g.visible);
-            drop(g);
-            ov.hide();
-        }
-    }
-
-    #[test]
-    fn blend_premul_over_keeps_background_and_valid_premultiplied_alpha() {
-        let mut dst = vec![0u8; 4 * 4 * 4];
-        // 背景填充一层半透明紫色流光（预乘 BGRA：b=120, g=30, r=100, a=140）
-        for px in dst.chunks_exact_mut(4) {
-            px.copy_from_slice(&[120, 30, 100, 140]);
-        }
-        // 2x2 叠加一块半透明暖墨 HUD（预乘 BGRA：b=12, g=14, r=16, a=136）
-        let mut src = vec![0u8; 2 * 2 * 4];
-        for px in src.chunks_exact_mut(4) {
-            px.copy_from_slice(&[12, 14, 16, 136]);
-        }
-        unsafe {
-            blend_premul_over(dst.as_mut_ptr(), 4, 4, 1, 1, src.as_ptr(), 2, 2, 2);
-        }
-        // 未覆盖区域保持原流光像素
-        assert_eq!(&dst[0..4], &[120, 30, 100, 140]);
-        // 覆盖区域既保留背景透出又满足预乘约束 (b,g,r <= a)
-        let center = &dst[(1 * 4 + 1) * 4..(1 * 4 + 1) * 4 + 4];
-        assert!(center[3] > 140 && center[3] <= 255);
-        assert!(center[0] <= center[3] && center[1] <= center[3] && center[2] <= center[3]);
-        assert!(center[0] > 12, "半透明 HUD 下应透出底层紫色流光");
-    }
-}
+#[path = "overlay_tests.rs"]
+mod tests;

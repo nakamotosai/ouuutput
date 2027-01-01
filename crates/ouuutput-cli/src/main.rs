@@ -10,6 +10,8 @@
 //!   selftest inject <text>  只测上屏路径
 
 mod delivery;
+mod diag;
+mod hook;
 use delivery::Delivery;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -64,6 +66,7 @@ fn usage() {
          ouuutput replay <in.wav> [--dry-run]      把 WAV 走完整流水线（离线验收）\n  \
          ouuutput render \"一段文字\"                只跑 ITN + 标点 + 润色\n  \
          ouuutput config                           打印当前生效的配置\n  \
+         ouuutput export-diag [--out <FILE> | --stdout]  导出脱敏诊断包（不含密钥与识别正文）\n  \
          ouuutput overlay-demo [--mode orb|ring|halo] [--seconds N]  预览悬浮显示\n  \
          ouuutput onboard                          打开首次使用新手引导向导\n  \
          ouuutput run [options]                    常驻：按住热键说话，松开上屏\n  \
@@ -105,6 +108,17 @@ fn usage() {
          --twopass              二遍重打（默认关）：松键后用更准的模型整句重解一遍\n  \
          --no-twopass           关掉二遍重打（默认，只用流式结果）\n  \
          --twopass-model-dir <DIR>  二遍重打用的模型目录（默认 models/{DEFAULT_TWOPASS_MODEL}）\n  \
+         --asr-engine <E>       识别引擎：xasr（默认，流式 160ms）/ tinyasr\n  \
+         --rewrite-mode <M>     语义纠错：off / local / cloud\n  \
+         --post-rewrite <M>     贴后云端改写：auto（默认）/ hud / off\n  \
+         --post-rewrite-window-ms <N>  贴后云端改写最长等待窗口（毫秒，默认 4000）\n  \
+         --post-rewrite-max-bs <N>     Tier 2 退格字符上限（默认 24）\n  \
+         --post-rewrite-max-ratio <F>  Tier 2 退格比例上限（默认 0.60）\n  \
+         --post-rewrite-exclude <LIST> 强制 Tier 3 仅 HUD 的进程名（逗号分隔）\n  \
+         --post-rewrite-private <LIST> 零留痕隐私进程名（逗号分隔，空串清除默认名单）\n  \
+         --post-rewrite-strict-private / --no-post-rewrite-strict-private  空进程名按隐私拦截\n  \
+         --auto-learn / --no-auto-learn  开关纠错词自动学习\n  \
+         --post-commit-hook <PATH>       可选上屏后 Hook（.exe / .py，stdin 传 JSON）\n  \
          --focus-guard          记录额外焦点变更诊断日志\n  \
          --python <EXE>         Python 解释器(默认按 PATH 里的绝对路径探测,\n  \
                                  可用 OUUUTPUT_PYTHON 固定)\n  \
@@ -112,10 +126,11 @@ fn usage() {
                                  run + --feed 可离线演练完整链路,不打扰当前窗口)\n\n\
          CONFIG:\n  \
          仓库根下的 {CONF_NAME} 可写日常偏好(key = value),命令行参数优先级更高。\n  \
-        可用键:hotkey / model_dir / punct_dir / hotwords / punct / itn / beam / toggle / tray /\n  hide_console / \
+        可用键:hotkey / asr_engine / model_dir / punct_dir / hotwords / punct / itn / beam / toggle / tray /\n  hide_console / \
         ring_sens / \
         overlay_mode / halo_tint / orb_size / ring_size / orb_pos / stream / lazy_mic / max_backspace / throttle_ms / threads / device /\n         \
-         punct_mode / merge_terms / fix_case / ctx_bias / ime_wmchar /\n         \
+         punct_mode / merge_terms / fix_case / ctx_bias / ime_wmchar / rewrite_mode / auto_learn /\n         \
+         post_rewrite / post_rewrite_window_ms / post_rewrite_max_bs / post_rewrite_max_ratio / post_rewrite_exclude / post_rewrite_private / post_rewrite_strict_private / post_commit_hook /\n         \
          twopass / twopass_model_dir / focus_guard",
         env!("CARGO_PKG_VERSION")
     );
@@ -138,8 +153,10 @@ fn flag(args: &[String], key: &str) -> bool {
 /// 不能要求重开。所以这几个开关放在共享原子量里，每句开始时问一次当前值。
 static PUNCT_SPACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static MERGE_TERMS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static AUTO_LEARN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static ASR_ENGINE_IDX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static REWRITE_MODE_IDX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static POST_REWRITE_IDX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn tinyasr_ready(dll: &Path, dir: &Path) -> bool {
     dll.is_file() && dir.join("zh.tzf").is_file() && dir.join("silero_vad.onnx").is_file()
@@ -149,11 +166,34 @@ fn find_rewrite_server(root: &Path, explicit: Option<String>) -> PathBuf {
     if let Some(p) = explicit.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
         return resolve_path(root, &p);
     }
+    if let Some(env_p) = std::env::var_os("OUUUTPUT_LLAMA_SERVER")
+        .map(|s| s.to_string_lossy().trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        let p = resolve_path(root, &env_p);
+        if p.is_file() {
+            return p;
+        }
+    }
     let bundled = root.join("tools").join("llama-server.exe");
     if bundled.is_file() {
         return bundled;
     }
-    PathBuf::from(r"F:\Tools\llama-embed\bin\llama-server.exe")
+    if let Some(parent) = root.parent() {
+        let sibling = parent.join("llama-embed").join("bin").join("llama-server.exe");
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join("llama-server.exe");
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    bundled
 }
 
 fn rewrite_local_ready(model: &Path, server: &Path) -> bool {
@@ -166,6 +206,120 @@ fn rewrite_mode_idx_of(mode: &str) -> usize {
         "cloud" => 2,
         _ => 0,
     }
+}
+
+fn post_rewrite_idx_of(mode: &str) -> usize {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "hud" => 1,
+        "off" => 2,
+        _ => 0,
+    }
+}
+
+fn current_tray_flags(silence_sec: u32, asr_engine_idx: usize, rewrite_mode_idx: usize) -> tray::TrayFlags {
+    use std::sync::atomic::Ordering as O;
+    tray::TrayFlags {
+        punct_to_space: PUNCT_SPACE.load(O::Relaxed),
+        merge_terms: MERGE_TERMS.load(O::Relaxed),
+        ctx_bias: CTX_BIAS.load(O::Relaxed),
+        ctx_verbose: VERBOSE_CTX.load(O::Relaxed),
+        leading_space: LEADING_SPACE.load(O::Relaxed),
+        trailing_space: TRAILING_SPACE.load(O::Relaxed),
+        fix_case: FIX_CASE.load(O::Relaxed),
+        silence_sec,
+        overlay_mode: overlay_mode() as usize,
+        edge_tint: tint_code_of(),
+        halo_tint: halo_tint_code_of(),
+        orb_size_idx: ouuutput_core::overlay::orb_size_preset().idx(),
+        ring_size_idx: ouuutput_core::overlay::ring_size_preset().idx(),
+        ring_sens_idx: ouuutput_core::overlay::ring_sens_preset().idx(),
+        halo_spread_idx: halo_param_idxs().0,
+        halo_speed_idx: halo_param_idxs().1,
+        halo_opacity_idx: halo_param_idxs().2,
+        edge_spread_idx: edge_param_idxs().0,
+        edge_peak_idx: edge_param_idxs().1,
+        edge_speed_idx: edge_param_idxs().2,
+        edge_fps_idx: edge_fps_idx(),
+        hotkey: CUR_HOTKEY.lock().map(|g| *g).unwrap_or("rightctrl"),
+        autostart: autostart::is_enabled(),
+        asr_engine_idx,
+        rewrite_mode_idx,
+        post_rewrite_idx: POST_REWRITE_IDX.load(O::Relaxed),
+        auto_learn: AUTO_LEARN.load(O::Relaxed),
+        can_revert_rewrite: tray::can_revert_rewrite(),
+    }
+}
+
+/// 异步引擎热切换结果收口：仅当 `succeeded == true` 时采纳新引擎并写回配置；失败/断开时回滚索引与托盘勾选。
+fn apply_engine_switch_outcome(
+    cfg: &mut Cfg,
+    next_eng: &str,
+    prev_eng: &str,
+    succeeded: bool,
+    conf_path: Option<&Path>,
+) -> usize {
+    use std::sync::atomic::Ordering as O;
+    let chosen = if succeeded { next_eng } else { prev_eng };
+    cfg.asr_engine = chosen.to_string();
+    let idx = if chosen == "tinyasr" { 1 } else { 0 };
+    ASR_ENGINE_IDX.store(idx, O::Relaxed);
+    if succeeded {
+        if let Some(cp) = conf_path {
+            if let Err(e) = config::save_key(cp, "asr_engine", chosen) {
+                eprintln!("[ouuutput] asr_engine 写回失败（本次仍生效）: {e}");
+            } else {
+                println!(
+                    "[ouuutput] 托盘切换识别模型 → {}（已写入 ouuutput.conf）",
+                    tray::ASR_ENGINE_NAMES[idx]
+                );
+            }
+        }
+    }
+    tray::set_flags(current_tray_flags(
+        SILENCE_SEC.load(O::Relaxed),
+        idx,
+        REWRITE_MODE_IDX.load(O::Relaxed),
+    ));
+    idx
+}
+
+fn should_enter_tail_on_down(recording: bool, side_dead: bool) -> bool {
+    recording && !side_dead
+}
+
+#[allow(clippy::too_many_arguments)]
+fn can_request_post_rewrite(
+    dry: bool,
+    practice: bool,
+    sensitive: bool,
+    failed: bool,
+    wr_stopped: bool,
+    written: bool,
+    onboarding_off: bool,
+    side_sequenced: bool,
+    side_dead: bool,
+    guard_hwnd: isize,
+    streaming: bool,
+    release: bool,
+    cfg: &Cfg,
+    base_hud: &str,
+) -> bool {
+    !dry
+        && !practice
+        && !sensitive
+        && !failed
+        && !wr_stopped
+        && written
+        && onboarding_off
+        && side_sequenced
+        && !side_dead
+        && guard_hwnd != 0
+        && !streaming
+        && release
+        && cfg.rewrite_mode == "cloud"
+        && cfg.effective_post_rewrite(streaming) != "off"
+        && cfg.cloud_ready()
+        && !base_hud.is_empty()
 }
 static CTX_BIAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static VERBOSE_CTX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -400,6 +554,9 @@ struct Args<'a> {
 }
 
 impl<'a> Args<'a> {
+    fn raw(&self, key: &str, cli_key: &str) -> Option<String> {
+        opt(self.cli, cli_key).or_else(|| self.st.raw(key))
+    }
     fn s(&self, key: &str, cli_key: &str) -> Option<String> {
         opt(self.cli, cli_key).or_else(|| self.st.s(key))
     }
@@ -471,6 +628,20 @@ fn parse_lenient_f64(key: &str, raw: Option<&str>, dflt: f64, lo: f64, hi: f64) 
     }
 }
 
+const DEFAULT_PRIVATE_EXES: &[&str] = &[
+    "1password.exe",
+    "keepass.exe",
+    "keepassxc.exe",
+    "bitwarden.exe",
+    "enpass.exe",
+    "dashlane.exe",
+    "lastpass.exe",
+];
+
+fn default_private_exes() -> Vec<String> {
+    DEFAULT_PRIVATE_EXES.iter().map(|s| (*s).to_string()).collect()
+}
+
 fn parse_exe_list(raw: Option<&str>) -> Vec<String> {
     raw.unwrap_or("")
         .split([',', ';'])
@@ -479,6 +650,7 @@ fn parse_exe_list(raw: Option<&str>) -> Vec<String> {
         .collect()
 }
 
+#[derive(Clone)]
 struct Cfg {
     python: PathBuf,
     script: PathBuf,
@@ -537,6 +709,9 @@ struct Cfg {
     post_rewrite_window_ms: u64,
     post_rewrite_exclude: Vec<String>,
     post_rewrite_private: Vec<String>,
+    post_rewrite_strict_private: bool,
+    /// 可选上屏后 Hook（默认 None 关闭；显式配置后经 stdin 传 JSON，无 shell，2s 硬超时）。
+    post_commit_hook: Option<String>,
 }
 
 impl Cfg {
@@ -648,10 +823,6 @@ impl Cfg {
             v.push("--rewrite-cloud-key-env".to_string());
             v.push(self.rewrite_cloud_key_env.clone());
         }
-        if !self.rewrite_cloud_key_cmd.is_empty() {
-            v.push("--rewrite-cloud-key-cmd".to_string());
-            v.push(self.rewrite_cloud_key_cmd.clone());
-        }
         if !self.auto_learn {
             v.push("--no-auto-learn".to_string());
         }
@@ -659,11 +830,13 @@ impl Cfg {
     }
 
     fn spawn(&self, streaming: bool) -> Result<Sidecar> {
-        let extra: Vec<(&str, &str)> = if !self.rewrite_cloud_api_key.is_empty() {
-            vec![(self.rewrite_cloud_key_env.as_str(), self.rewrite_cloud_api_key.as_str())]
-        } else {
-            Vec::new()
-        };
+        let mut extra: Vec<(&str, &str)> = Vec::new();
+        if !self.rewrite_cloud_api_key.is_empty() {
+            extra.push((self.rewrite_cloud_key_env.as_str(), self.rewrite_cloud_api_key.as_str()));
+        }
+        if !self.rewrite_cloud_key_cmd.is_empty() {
+            extra.push(("OUUUTPUT_REWRITE_KEY_CMD", self.rewrite_cloud_key_cmd.as_str()));
+        }
         let mut s = Sidecar::spawn_with_env(
             &self.python,
             &self.script,
@@ -851,7 +1024,7 @@ fn cfg(a: &Args) -> Result<Cfg> {
     let post_rewrite_max_bs = parse_lenient_usize(
         "post_rewrite_max_bs",
         a.s("post_rewrite_max_bs", "--post-rewrite-max-bs").as_deref(),
-        18,
+        24,
         1,
         64,
     );
@@ -865,14 +1038,43 @@ fn cfg(a: &Args) -> Result<Cfg> {
     let post_rewrite_window_ms = parse_lenient_usize(
         "post_rewrite_window_ms",
         a.s("post_rewrite_window_ms", "--post-rewrite-window-ms").as_deref(),
-        3000,
+        4000,
         500,
         8000,
     ) as u64;
     let post_rewrite_exclude =
         parse_exe_list(a.s("post_rewrite_exclude", "--post-rewrite-exclude").as_deref());
-    let post_rewrite_private =
-        parse_exe_list(a.s("post_rewrite_private", "--post-rewrite-private").as_deref());
+    let (post_rewrite_private, default_strict_private) =
+        match a.raw("post_rewrite_private", "--post-rewrite-private") {
+            None => (default_private_exes(), false),
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty()
+                    || matches!(trimmed.to_ascii_lowercase().as_str(), "none" | "-")
+                {
+                    (Vec::new(), false)
+                } else {
+                    (parse_exe_list(Some(trimmed)), true)
+                }
+            }
+        };
+    let post_rewrite_strict_private = a.b(
+        "post_rewrite_strict_private",
+        "--post-rewrite-strict-private",
+        "--no-post-rewrite-strict-private",
+        default_strict_private,
+    );
+    let post_commit_hook = a
+        .s("post_commit_hook", "--post-commit-hook")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if s.contains(['\r', '\n', '\0']) {
+                s
+            } else {
+                resolve_path(&root, &s).display().to_string()
+            }
+        });
 
     Ok(Cfg {
         python,
@@ -924,6 +1126,8 @@ fn cfg(a: &Args) -> Result<Cfg> {
         post_rewrite_window_ms,
         post_rewrite_exclude,
         post_rewrite_private,
+        post_rewrite_strict_private,
+        post_commit_hook,
         ctx_bias,
         personal_words: None,
         // 上下文偏置的临时热词文件：默认放仓库根下 .ctx_hotwords.txt，由 run 主循环写。
@@ -944,135 +1148,8 @@ fn args_of() -> (Settings, PathBuf) {
     (st, root)
 }
 
-// ---------------------------------------------------------------- devices
-fn cmd_devices() -> Result<()> {
-    let mics = audio::list_mics()?;
-    if mics.is_empty() {
-        println!("没有找到输入设备");
-        return Ok(());
-    }
-    println!("{:<3} {:<46} {:>3} {:>7} {:<10}", "#", "NAME", "CH", "RATE", "FORMAT");
-    for (i, m) in mics.iter().enumerate() {
-        println!(
-            "{:<3} {:<46} {:>3} {:>7} {:<10}{}",
-            i,
-            clip(&m.name, 46),
-            m.channels,
-            m.sample_rate,
-            m.sample_format,
-            if m.is_default { "  [默认]" } else { "" }
-        );
-    }
-    Ok(())
-}
-
-// ------------------------------------------------------------ probe/record
-fn report_stats(cap: &audio::Capture) {
-    println!(
-        "[stats] 出帧={} 原始样本={} 丢帧={} 流错误={} 回调内新开缓冲={}",
-        cap.stats.frames_out.load(Ordering::Relaxed),
-        cap.stats.samples_in.load(Ordering::Relaxed),
-        cap.stats.frames_dropped.load(Ordering::Relaxed),
-        cap.stats.stream_errors.load(Ordering::Relaxed),
-        // T6.3 的判据:这个数**只在开头涨几下**(帧池先装满),之后就不再涨 ——
-        // 涨个不停说明下游没把缓冲还回来,实时回调又变成会分配的地方了。
-        cap.stats.pool_misses.load(Ordering::Relaxed),
-    );
-}
-
-fn cmd_record(args: &[String], a: &Args) -> Result<()> {
-    let out = args
-        .iter()
-        .find(|x| !x.starts_with("--"))
-        .ok_or_else(|| anyhow::anyhow!("缺少输出路径：ouuutput record <out.wav>"))?
-        .clone();
-    let seconds = match a.s("seconds", "--seconds") {
-        Some(v) => v.trim().parse::<f64>()?,
-        None => 5.0,
-    };
-    let device = a.s("device", "--device");
-    let cap = audio::start(device.as_deref())?;
-    println!(
-        "[record] 设备={} 源={}Hz/{}ch → {}Hz/mono {:.1}s",
-        cap.device_name,
-        cap.src_sample_rate,
-        cap.src_channels,
-        audio::TARGET_RATE,
-        seconds
-    );
-    let deadline = Instant::now() + Duration::from_secs_f64(seconds);
-    let mut samples = Vec::new();
-    while Instant::now() < deadline {
-        match cap.rx.recv_timeout(Duration::from_millis(250)) {
-            Ok(f) => samples.extend_from_slice(&f),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        }
-    }
-    wav::write_pcm16_mono(&out, audio::TARGET_RATE, &samples)?;
-    println!(
-        "[record] 写出 {} 样本 / {:.2}s → {}",
-        samples.len(),
-        samples.len() as f64 / audio::TARGET_RATE as f64,
-        out
-    );
-    report_stats(&cap);
-    Ok(())
-}
-
-fn cmd_probe(a: &Args) -> Result<()> {
-    let seconds = match a.s("seconds", "--seconds") {
-        Some(v) => v.trim().parse::<f64>()?,
-        None => 10.0,
-    };
-    let device = a.s("device", "--device");
-    let cap = audio::start(device.as_deref())?;
-    println!(
-        "[probe] 设备={} 源={}Hz/{}ch → {}Hz/mono  期望帧间隔={}ms",
-        cap.device_name,
-        cap.src_sample_rate,
-        cap.src_channels,
-        audio::TARGET_RATE,
-        audio::FRAME_MS
-    );
-    println!("[probe] 开始采集，请正常说话……");
-    let deadline = Instant::now() + Duration::from_secs_f64(seconds);
-    let mut last: Option<Instant> = None;
-    let mut deltas: Vec<f64> = Vec::new();
-    while Instant::now() < deadline {
-        match cap.rx.recv_timeout(Duration::from_millis(250)) {
-            Ok(f) => {
-                // 探针也是**下游**,用完就得还 —— 帧池靠这个循环起来(T6.3 零分配)。
-                cap.recycle(f);
-                let now = Instant::now();
-                if let Some(p) = last {
-                    deltas.push((now - p).as_secs_f64() * 1000.0);
-                }
-                last = Some(now);
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        }
-    }
-    match metrics::summarize(deltas) {
-        Some(s) => {
-            let e = audio::FRAME_MS as f64;
-            println!("[probe] 帧间隔(ms): {s}");
-            println!(
-                "[probe] 相对期望 {e:.0}ms 的偏差: p50={:+.1}ms p95={:+.1}ms max={:+.1}ms",
-                s.p50 - e,
-                s.p95 - e,
-                s.max - e
-            );
-            if s.max - e > 100.0 {
-                println!("[probe] ⚠ 最大间隔超标，采集路径有卡顿");
-            }
-        }
-        None => println!("[probe] 没有采到任何帧"),
-    }
-    report_stats(&cap);
-    Ok(())
-}
+mod commands;
+use commands::{cmd_config, cmd_devices, cmd_probe, cmd_record, cmd_render, cmd_replay};
 
 // ------------------------------------------------------------------ 上屏
 /// 悬浮条当前是否该显示（托盘开关的实时值）。
@@ -1562,16 +1639,17 @@ struct DeliveryReceipt {
 
 fn is_sensitive_target(hwnd: isize, cfg: &Cfg) -> bool {
     if hwnd == 0 {
-        return !cfg.post_rewrite_private.is_empty();
+        return cfg.post_rewrite_strict_private && !cfg.post_rewrite_private.is_empty();
     }
     if inject::is_password_control(hwnd) {
         return true;
     }
     if !cfg.post_rewrite_private.is_empty() {
         let exe = inject::target_exe(hwnd);
-        // 配置了隐私名单时若无法取得进程名（提权/受保护进程），保守 Fail-Closed 禁联网禁留痕。
+        // 仅当用户开启 post_rewrite_strict_private（或显式配置了隐私名单）时，无法读取 exe 名才 Fail-Closed；
+        // 默认内置密码管理器名单不会误伤提权普通软件的本地恢复稿与历史。
         if exe.trim().is_empty() {
-            return true;
+            return cfg.post_rewrite_strict_private;
         }
         return inject::exe_matches_list(&exe, &cfg.post_rewrite_private);
     }
@@ -1586,6 +1664,7 @@ fn replay_sidecar_settings(side: &mut Sidecar, cfg: &Cfg, streaming: bool) {
     let _ = side.send_set("merge_terms", MERGE_TERMS.load(Relaxed).into());
     let _ = side.send_set("silence_sec", SILENCE_SEC.load(Relaxed).into());
     let _ = side.send_set("ctx_bias", CTX_BIAS.load(Relaxed).into());
+    let _ = side.send_set("auto_learn", AUTO_LEARN.load(Relaxed).into());
     let _ = side.send_set("rewrite_mode", cfg.rewrite_mode.clone().into());
     let _ = side.send_set(
         "post_rewrite",
@@ -1625,6 +1704,7 @@ fn show_post_rewrite_hud(
 /// Only the hotkey path owns the clipboard. CLI replay, practice, a cap and
 /// an empty utterance cannot enter the write branch. A lost acknowledgement
 /// must never cause a replay or a second paste.
+#[allow(clippy::too_many_arguments)]
 fn complete_delivery(
     d: &mut Delivery,
     wr: &inject::StreamWriter,
@@ -1707,6 +1787,15 @@ fn complete_delivery(
     } else if !written {
         notify_writer(o, label);
     }
+    hook::spawn_post_commit_hook(
+        o.cfg.post_commit_hook.as_deref(),
+        &o.cfg.python,
+        &text,
+        hwnd,
+        sensitive,
+        ui.dry || ui.practice,
+        written,
+    );
     Some(DeliveryReceipt {
         written,
         base_hud: text,
@@ -1769,12 +1858,20 @@ fn begin_writer(
 /// A fast second press must not rebind A's remaining final to B's target.
 /// Consume only A's stamped results with A's original writer; after a small
 /// budget, close on the latest hypothesis. B's audio stays in the capture queue.
+type CloudSpans = Vec<(usize, usize)>;
+type PartialBest = (String, String, CloudSpans);
+type RecoveredSlot = (Instant, String, bool, Option<u64>);
+type LastSentSlot = (Instant, isize, inject::KeyMode, usize, u64, Option<u64>);
+type PendingSnapSlot = (isize, String, u64, Instant, Option<u64>);
+type PendingEditSlot = (isize, String, String, u64, Option<u64>);
+type CapTrigger = (u128, String, String, CloudSpans);
+
 fn close_previous(
     side: &mut Sidecar,
     turn: &mut ouuutput_core::asr::Turn,
     wr: &mut inject::StreamWriter,
     ui: &Ui,
-    mut best: Option<(String, String, Vec<(usize, usize)>)>,
+    mut best: Option<PartialBest>,
     capped: bool,
     delivery: &mut Delivery,
 ) -> Option<(String, String, bool)> {
@@ -1875,321 +1972,6 @@ fn close_previous(
     }
     best.map(|(text, raw, _)| (delivery.preview(&text), raw, false))
 }
-// ------------------------------------------------------------------ replay
-fn cmd_replay(args: &[String], a: &Args) -> Result<()> {
-    let path = args
-        .iter()
-        .find(|x| !x.starts_with("--"))
-        .ok_or_else(|| anyhow::anyhow!("缺少 WAV：ouuutput replay <in.wav>"))?
-        .clone();
-    let c = cfg(a)?;
-    let dry = a.b("dry_run", "--dry-run", "--no-dry-run", false);
-    let streaming = a.b("stream", "--stream", "--no-stream", true);
-    let max_bs = a.u("max_backspace", "--max-backspace", 8)?;
-
-    let mut side = c.spawn(streaming)?;
-    let samples =
-        wav::read_as_pcm16_mono_16k(&path).with_context(|| format!("读取 WAV 失败: {path}"))?;
-    println!(
-        "[replay] {}  {:.2}s  {} 样本  dry_run={} stream={}",
-        Path::new(&path)
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default(),
-        samples.len() as f64 / audio::TARGET_RATE as f64,
-        samples.len(),
-        dry,
-        streaming
-    );
-
-    let mut wr = inject::StreamWriter::new(max_bs, streaming);
-    let hwnd = if dry { 0 } else { inject::focused_window() };
-    let replay_sensitive = !dry && is_sensitive_target(hwnd, &c);
-    let mut turn = side.begin_turn_with_sensitivity(1, replay_sensitive)?;
-    let epoch = hotkey::user_epoch();
-    if !dry {
-        anyhow::ensure!(side.sequenced, "旧侧车仅支持 --dry-run 回放");
-        wr.set_mode(inject::target_key_mode("auto"));
-        wr.bind(hwnd, epoch)?;
-    }
-    let t0 = Instant::now();
-    let ui = Ui {
-        log: None,
-        dry,
-        max_bs,
-        t0,
-        focus_ok: true,
-        user_ok: true,
-        practice: false,
-        sensitive: replay_sensitive,
-    };
-    let mut consume = |m: Msg| -> Result<bool> {
-        let finish = matches!(&m,Msg::Final{reason,..} if reason=="finish");
-        let endpoint = matches!(&m,Msg::Final{reason,..} if reason=="endpoint");
-        anyhow::ensure!(!matches!(&m, Msg::Error { .. }), "回放识别中止，未重新投递");
-        anyhow::ensure!(!handle_msg(m, &mut wr, &ui), "回放写入未核验，已停止");
-        if endpoint && !dry {
-            wr.abandon();
-            wr.reset()?;
-            wr.bind(hwnd, epoch)?;
-        }
-        Ok(finish)
-    };
-    let mut buf: Vec<Msg> = Vec::new();
-
-    for chunk in samples.chunks(audio::FRAME_SAMPLES) {
-        side.send_audio(chunk)?;
-        side.drain(&mut buf);
-        for m in turn.accept_batch(buf.drain(..), false) {
-            consume(m)?;
-        }
-        // 按采样的真实节奏喂（半速，够逼近实时又不至于太慢）
-        std::thread::sleep(Duration::from_millis(audio::FRAME_MS as u64 / 2));
-    }
-    // Same model-specific right context as the worker, but no microphone involved.
-    side.pad_silence(tail_of(a)?.pad_ms, 0.0005)?;
-    side.finish()?;
-
-    let deadline = Instant::now() + Duration::from_secs(8);
-    let mut got_final = false;
-    while Instant::now() < deadline && !got_final {
-        side.drain(&mut buf);
-        for m in turn.accept_batch(buf.drain(..), true) {
-            got_final |= consume(m)?;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    anyhow::ensure!(got_final, "识别侧车未按期返回 finish，未重发");
-    println!(
-        "[replay] 完成：上屏 {} 字，退格 {} 次，最终屏幕内容 = \"{}\"",
-        wr.typed_chars,
-        wr.backspaces,
-        if replay_sensitive { "[sensitive redacted]" } else { wr.injected() }
-    );
-    Ok(())
-}
-
-// ------------------------------------------------------------------ render
-fn cmd_render(args: &[String], a: &Args) -> Result<()> {
-    // 只收真正的文本参数：跳过 --选项 以及它后面紧跟的值
-    let mut text: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        if args[i].starts_with("--") {
-            i += 1;
-            if i < args.len() && !args[i].starts_with("--") {
-                i += 1;
-            }
-            continue;
-        }
-        text.push(args[i].clone());
-        i += 1;
-    }
-    let text = if text.is_empty() {
-        "二零二五年三月十五日下午三点十五分开会我们讨论百分之三十七的增长".to_string()
-    } else {
-        text.join(" ")
-    };
-    let c = cfg(a)?;
-    let mut side = c.spawn(false)?;
-    println!(
-        "[render] 模型={} 标点={} ITN={}",
-        side.model,
-        if side.punct { "开" } else { "关" },
-        if side.itn { "开" } else { "关" }
-    );
-    println!("[render] 输入: {text}");
-    side.send_render(&text)?;
-    match side.wait_rendered(Duration::from_secs(20)) {
-        Some(Msg::Rendered { text, ms }) => {
-            println!("[render] 输出: {text}   ({ms:.1}ms)");
-        }
-        _ => eprintln!("[render] 没等到结果"),
-    }
-    Ok(())
-}
-
-// ------------------------------------------------------------------ config
-fn cmd_config(a: &Args, root: &Path) -> Result<()> {
-    let c = cfg(a)?;
-    println!("仓库根    : {}", root.display());
-    println!(
-        "配置文件  : {}",
-        a.st
-            .source
-            .clone()
-            .unwrap_or_else(|| format!("(无，可新建 {})", root.join(CONF_NAME).display()))
-    );
-    if !a.st.is_empty() {
-        println!("配置项    : {}", a.st.keys().join(", "));
-    }
-    println!("Python    : {}", c.python.display());
-    println!("sidecar   : {}", c.script.display());
-    println!("ASR 引擎  : {}", c.asr_engine);
-    println!("ASR 模型  : {}", c.model_dir.display());
-    println!(
-        "语义纠错  : {} (本地模型={})",
-        c.rewrite_mode,
-        if rewrite_local_ready(&c.rewrite_local_model, &c.rewrite_local_server) {
-            "就绪"
-        } else {
-            "未安装"
-        }
-    );
-    println!(
-        "标点模型  : {}",
-        c.punct_dir
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "(关闭)".into())
-    );
-    println!(
-        "热词表    : {}",
-        c.hotwords
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "(无)".into())
-    );
-    println!("线程数    : {}", c.threads);
-    println!("beam      : {}", if c.beam { "开" } else { "关" });
-    println!("ITN       : {}", if c.itn { "开" } else { "关" });
-    println!(
-        "标点策略  : {}",
-        if c.punct_mode == "space" {
-            "space（中文标点转空格，问号保留）"
-        } else {
-            "keep（原样）"
-        }
-    );
-    println!("英文合并  : {}", if c.merge_terms { "开" } else { "关" });
-    println!(
-        "二遍重打  : {}",
-        if c.twopass {
-            format!(
-                "开(松键后用 {} 整句重解)",
-                c.twopass_model_dir
-                    .file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_default()
-            )
-        } else {
-            "关(流式一次成型)".to_string()
-        }
-    );
-    println!(
-        "目标核验  : 开；额外诊断 {}",
-        if c.focus_guard { "开" } else { "关" }
-    );
-    // 上屏方式:把原始策略原样打出来 —— 名单形式(on:pebrel.exe)光看标签看不出是谁
-    let (label, list) = match c.ime_wmchar.split_once(':') {
-        Some((h, l)) => (h.trim(), l.trim()),
-        None => (c.ime_wmchar.trim(), ""),
-    };
-    let label = match label {
-        "on" | "wmchar" => "消息通道(流式)",
-        "nostream" | "final" => "消息通道(整句一次,不流式)",
-        "pebrel" | "compose" => "Pebrel 控制面(组合态缓冲层),其余窗口按 auto 判",
-        "tsf" => "TSF 组合态(写进应用的编辑上下文;没被激活的窗口按 auto 判)",
-        "off" | "keys" | "input" => "键盘注入(强制)",
-        _ => "auto(输入法吃字母的窗口改走消息通道:经典控件 / Qt 窗口)",
-    };
-    if list.is_empty() {
-        println!("上屏方式  : {label}");
-    } else {
-        println!("上屏方式  : {label},名单 {list}(名单外按 auto 判)");
-    }
-    // 边缘光三项:显示**配置里那份**(命令行 > conf > 默认),和别的项一个口径。
-    // 这里不能用 overlay 的运行时值 —— 那是 `run` 启动时才设的,`config` 不跑那条路。
-    // 越界按 overlay 的上下限夹住后再显示:写 `9999` 与实际生效不一致时,得看得出来。
-    {
-        use ouuutput_core::overlay as ov;
-        let raw_spread = a.u("edge_spread", "--edge-spread", 56)? as i32;
-        let raw_peak = a.f("edge_peak", "--edge-peak", 0.42)? as f32;
-        let raw_speed = a.f("edge_speed", "--edge-speed", 1.0)? as f32;
-        let spread = raw_spread.clamp(ov::EDGE_SPREAD_MIN, ov::EDGE_SPREAD_MAX);
-        let peak = raw_peak.clamp(ov::EDGE_PEAK_MIN, ov::EDGE_PEAK_MAX);
-        let speed = raw_speed.clamp(ov::EDGE_SPEED_MIN, ov::EDGE_SPEED_MAX);
-        let clamped = if spread != raw_spread || peak != raw_peak || speed != raw_speed {
-            "(越界已夹到上下限)"
-        } else {
-            ""
-        };
-        println!(
-            "边缘光参数: 带宽 {spread}px / 亮度 {peak:.2} / 速度 {speed:.1}× / 帧率 {fps}(托盘改前三项;帧率与越界值都会就近夹到合法档){clamped}",
-            fps = if a.u("edge_fps", "--edge-fps", 60)? <= 45 { 30 } else { 60 },
-        );
-    }
-    {
-        let h_tint = HaloTint::from_conf(&a.s("halo_tint", "--halo-tint").unwrap_or_else(|| "blue".into()));
-        let hc = halo_cfg_of(a)?;
-        println!(
-            "流光光晕  : 配色 {} / 模糊 {:.0}px / 流速 {:.2}× / 波峰 {:.0}px / 波谷 {:.0}px / 起伏 {:.2} / 亮度 {:.2} / 外线 {:.2}",
-            h_tint.label(), hc.blur_radius, hc.flow_speed, hc.peak_thickness, hc.valley_thickness, hc.dynamics, hc.opacity, hc.rim_opacity
-        );
-    }
-    println!("上下文偏置: {}", if c.ctx_bias { "开" } else { "关" });
-    println!("渲染节拍  : {}ms", c.throttle_ms);
-    {
-        let t = tail_of(a)?;
-        println!(
-            "尾巴      : 松手后最少收 {}ms / 安静 {}ms 收工 / 上限 {}ms / 补 {}ms 底噪（RMS {:.3}）",
-            t.min_ms, t.quiet_ms, t.max_ms, t.pad_ms, t.rms
-        );
-    }
-    println!(
-        "热键      : {}",
-        a.s("hotkey", "--hotkey").unwrap_or_else(|| "rightctrl".into())
-    );
-    println!(
-        "说话方式  : {}",
-        if a.b("toggle", "--toggle", "--hold", false) {
-            "按一下开始/再按一下结束"
-        } else {
-            "按住说话"
-        }
-    );
-    println!(
-        "流式上屏  : {}",
-        if a.b("stream", "--stream", "--no-stream", false) {
-            "开（直接逐字写入目标窗口）"
-        } else {
-            "关（默认：HUD 内实时流式修订，松键一次直投）"
-        }
-    );
-    let om = match a.s("overlay_mode", "--overlay-mode").as_deref() {
-        // Some("bar") => 1,  // 细条已注释停用
-        Some("orb") => 2,
-        // Some("edge") => 3, // 边缘光已注释停用
-        Some("halo") => 4,
-        Some("ring") => 5,
-        Some("off") => 0,
-        _ => 4,
-    };
-    println!(
-        "悬浮显示  : {}",
-        match om {
-            // 1 => "细条（只显示文字，半透明）",
-            2 => "悬浮声波（流体弦波）",
-            // 3 => "屏幕边缘光",
-            4 => "流光光晕（柔波环绕）",
-            5 => "纯白流体圆环（透明中心）",
-            _ => "关",
-        }
-    );
-    println!(
-        "麦克风    : {}",
-        match a.b("lazy_mic", "--lazy-mic", "--warm-mic", false) {
-            true => "按需开麦",
-            false => "常驻预热",
-        }
-    );
-    let streaming = a.b("stream", "--stream", "--no-stream", false);
-    println!("贴后改写  : {} (max_bs={}, ratio={:.2}, window={}ms)", c.effective_post_rewrite(streaming), c.post_rewrite_max_bs, c.post_rewrite_max_ratio, c.post_rewrite_window_ms);
-    println!("sidecar   : {}", c.asr_args(streaming).join(" "));
-    Ok(())
-}
-
-
 // ---------------------------------------------------------------- 文件日志
 /// 用系统默认关联程序打开一个文件(托盘「显示日志」用)。
 ///
@@ -2243,6 +2025,7 @@ fn open_with_shell(path: &Path) {
 static WORDS_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static COPY_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static UNDO_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static REVERT_REWRITE_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub struct Logger {
     file: std::sync::Mutex<std::fs::File>,
@@ -2331,6 +2114,8 @@ struct RunOpts {
     /// 起 sidecar 的全部参数 —— sidecar 挂掉后由 worker **原地**重新 spawn
     /// (看门狗用它,见体检报告 §2)。
     cfg: Cfg,
+    /// 可写配置路径（`Some` 且非 dry/feed 时才将运行时确认成功的托盘模型切换写回磁盘）。
+    conf_path: Option<PathBuf>,
     /// worker → 主线程的提示通道(sidecar 挂了这类事要弹托盘气泡)。
     /// worker 手里没有 `Tray` 句柄(托盘窗口在别处),只能借主线程的 tick 去弹。
     notify: Option<mpsc::Sender<String>>,
@@ -2341,7 +2126,7 @@ struct RunOpts {
 /// 为什么需要：松键那一刻，麦克风里往往还有最后几个字没送进模型 ——
 /// 无线麦自己的缓冲 + Windows 采集缓冲（本机实测 30~40ms 一块）
 /// + 模型 160ms 分块需要右上下文才能把最后一个字吐出来。
-/// 立刻 finish 就等于把这几个字扔掉，用户实测到的「吞尾/吞字」就是这么来的。
+///   立刻 finish 就等于把这几个字扔掉，用户实测到的「吞尾/吞字」就是这么来的。
 #[derive(Clone, Copy, Debug)]
 struct TailCfg {
     /// 最短尾巴：松键后至少再喂这么多毫秒的音频。
@@ -2380,8 +2165,6 @@ struct Tail {
     /// 松手时刻,`hotkey::input_clock_ms` 那口钟的口径 —— 和钩子记的"用户动手时刻"
     /// 必须同源才能比大小(见 worker 里 `user_interrupted`)。
     start_tick: u64,
-    /// 到点之后才允许因为「已经安静了」提前结束。
-    until_min: Instant,
     /// 硬上限。
     until_max: Instant,
     /// 尾巴里最近连续安静了多久（毫秒）。
@@ -2564,7 +2347,6 @@ fn begin_tail(tail: &mut Option<Tail>, o: &RunOpts) {
     *tail = Some(Tail {
         start: now,
         start_tick: hotkey::input_clock_ms(),
-        until_min: now + Duration::from_millis(c.min_ms as u64),
         until_max: now + Duration::from_millis(c.max_ms.max(c.min_ms) as u64),
         quiet: 0.0,
         quiet_rms_sum: 0.0,
@@ -2577,6 +2359,7 @@ fn begin_tail(tail: &mut Option<Tail>, o: &RunOpts) {
 
 /// 尾巴阶段的一拍:把能拿到的音频喂进去,够安静了(或到硬上限)就 finish。
 /// 返回值 = 这一拍里 finish 了。
+#[allow(clippy::too_many_arguments)]
 fn tail_tick(
     side: &mut Sidecar,
     corpus: &mut Corpus,
@@ -2596,10 +2379,8 @@ fn tail_tick(
     if o.feed.is_some() {
         frames = feed_tick(o, fst);
     } else if let Some(c) = cap {
-        match c.rx.recv_timeout(Duration::from_millis(audio::FRAME_MS as u64)) {
-            Ok(f) => frames.push(f),
-            // 超时/断开都只是「这一拍没有真音频」:尾巴按时间到点自己会收工
-            Err(_) => {}
+        if let Ok(f) = c.rx.recv_timeout(Duration::from_millis(audio::FRAME_MS as u64)) {
+            frames.push(f);
         }
         while let Ok(f) = c.rx.try_recv() {
             frames.push(f);
@@ -2609,12 +2390,12 @@ fn tail_tick(
     for fr in frames {
         let rms = frame_rms(&fr);
         let ms = fr.len() as f64 * 1000.0 / audio::TARGET_RATE as f64;
+        if rms > t.rms_max {
+            t.rms_max = rms;
+        }
         if rms >= o.tail.rms {
             t.quiet = 0.0;
             t.voiced_frames += 1;
-            if rms > t.rms_max {
-                t.rms_max = rms;
-            }
         } else {
             t.quiet += ms;
             t.quiet_rms_sum += rms as f64;
@@ -2658,6 +2439,14 @@ fn tail_tick(
 ///
 /// 今天有两条收尾路径：正常尾巴到点（`tail_tick`）和**尾巴没收完又按下热键**（打断）。
 /// 后者原本直接 `finish()` 没补底噪，等于在打断这条路上把冻结的修复又丢了。
+fn effective_pad_ms(o: &RunOpts) -> u32 {
+    if o.cfg.asr_engine == "tinyasr" {
+        0
+    } else {
+        o.tail.pad_ms
+    }
+}
+
 fn finish_with_pad(side: &mut Sidecar, o: &RunOpts, t: &mut Tail, text_idle_ms: f64) {
     let rms = if t.quiet_frames > 0 {
         (t.quiet_rms_sum / t.quiet_frames as f64) as f32
@@ -2665,7 +2454,7 @@ fn finish_with_pad(side: &mut Sidecar, o: &RunOpts, t: &mut Tail, text_idle_ms: 
         0.003
     };
     t.text_idle_at_end = text_idle_ms;
-    let _ = side.pad_silence(o.tail.pad_ms, rms.max(0.0005));
+    let _ = side.pad_silence(effective_pad_ms(o), rms.max(0.0005));
     let _ = side.finish();
 }
 
@@ -2675,6 +2464,7 @@ fn finish_with_pad(side: &mut Sidecar, o: &RunOpts, t: &mut Tail, text_idle_ms: 
 /// 只有 `--lazy-mic`（松手就释放麦克风）才是每句重新起算。
 /// 以前这个数字只在 `probe` 子命令里打印，run 模式里丢了帧也看不出来 ——
 /// 「吞字」排查的第一个问题就是「音频到底丢没丢」，不能没有它。
+#[allow(clippy::too_many_arguments)]
 fn report_tail(
     o: &RunOpts,
     t: &Tail,
@@ -2687,6 +2477,7 @@ fn report_tail(
     out: u64,
 ) {
     let dur = t.start.elapsed().as_millis();
+    let pad_ms = effective_pad_ms(o);
     let quiet_rms = if t.quiet_frames > 0 {
         t.quiet_rms_sum / t.quiet_frames as f64
     } else {
@@ -2694,386 +2485,19 @@ fn report_tail(
     };
     if let Some(l) = &o.log {
         l.line(&format!(
-            "T {abs_ms:6}ms  松键→收尾 {dur}ms | 尾巴真音频 {} 帧 | 连续安静 {:.0}ms | 底噪 RMS {:.4} | 补 {}ms 底噪 | 模型停吐 {:.0}ms | 峰值 RMS {:.4} | 累计丢帧 {dropped} | 帧池 出{out} 未命中{misses} 复用{reuse} 回收失败{recycle_failed} | {why}",
-            t.voiced_frames, t.quiet, quiet_rms, o.tail.pad_ms, t.text_idle_at_end, t.rms_max
+            "T {abs_ms:6}ms  松键→收尾 {dur}ms | 尾巴真音频 {} 帧 | 连续安静 {:.0}ms | 底噪 RMS {:.4} | 补 {pad_ms}ms 底噪 | 模型停吐 {:.0}ms | 峰值 RMS {:.4} | 累计丢帧 {dropped} | 帧池 出{out} 未命中{misses} 复用{reuse} 回收失败{recycle_failed} | {why}",
+            t.voiced_frames, t.quiet, quiet_rms, t.text_idle_at_end, t.rms_max
         ));
     }
     println!(
-        "[ouuutput] ~ 尾巴 {dur}ms（真音频 {} 帧 / 安静 {:.0}ms / 底噪 {:.4}）→ 补 {}ms 底噪后定稿（累计丢帧 {dropped}）",
-        t.voiced_frames, t.quiet, quiet_rms, o.tail.pad_ms
+        "[ouuutput] ~ 尾巴 {dur}ms（真音频 {} 帧 / 安静 {:.0}ms / 底噪 {:.4}）→ 补 {pad_ms}ms 底噪后定稿（累计丢帧 {dropped}）",
+        t.voiced_frames, t.quiet, quiet_rms
     );
 }
 
-#[derive(Debug, Clone)]
-struct PostRewriteMsg {
-    post_id: u64,
-    base: String,
-    text: String,
-    cloud_spans: Vec<(usize, usize)>,
-    changed: bool,
-    status: String,
-    ms: f64,
-}
+mod post_rewrite;
+use post_rewrite::{apply_post_rewrite, flush_pending_learn, revert_last_rewrite, set_last_revert, LastRewriteRevert, PendingLearn, PendingPostRewrite, PostRewriteMsg};
 
-struct PendingPostRewrite {
-    post_id: u64,
-    hwnd: isize,
-    mode: inject::KeyMode,
-    base_hud: String,
-    base_injected: String,
-    prefix: String,
-    trailing_space: bool,
-    user_epoch: u64,
-    key_epoch: u64,
-    trigger_epoch: u64,
-    expected_sel_end: Option<u32>,
-    not_before: Instant,
-    expires_at: Instant,
-    deferred_msg: Option<PostRewriteMsg>,
-}
-
-struct PendingLearn {
-    post_id: u64,
-    before: String,
-    after: String,
-    commit_at: Instant,
-}
-
-fn flush_pending_learn(
-    pending_learn: &mut Option<PendingLearn>,
-    side: &mut Sidecar,
-    o: &RunOpts,
-    side_dead: bool,
-    force: bool,
-) {
-    if side_dead || o.dry || !o.cfg.auto_learn {
-        if side_dead {
-            *pending_learn = None;
-        }
-        return;
-    }
-    let ready = pending_learn
-        .as_ref()
-        .is_some_and(|pl| force || Instant::now() >= pl.commit_at);
-    if !ready {
-        return;
-    }
-    if let Some(pl) = pending_learn.take() {
-        let _ = side.send_learn(&pl.before, &pl.after, "cloud_post");
-        if let Some(l) = &o.log {
-            l.line(&format!(
-                "L cloud_post post_id={} len={}->{}",
-                pl.post_id,
-                pl.before.chars().count(),
-                pl.after.chars().count()
-            ));
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn apply_post_rewrite(
-    pending: PendingPostRewrite,
-    msg: PostRewriteMsg,
-    o: &RunOpts,
-    stage: Stage,
-    recording: bool,
-    tail_active: bool,
-    recovered: &mut Option<(Instant, String, bool, Option<u64>)>,
-    last_sent: &mut Option<(Instant, isize, inject::KeyMode, usize, u64, Option<u64>)>,
-    last_gap: &mut Option<(isize, u64)>,
-    pending_snap: &mut Option<(isize, String, u64, Instant, Option<u64>)>,
-    pending_edit: &mut Option<(isize, String, String, u64, Option<u64>)>,
-    history: &mut context::SendHistory,
-    pending_learn: &mut Option<PendingLearn>,
-) {
-    let log_meta = |tier: &str, status: &str, bs: usize, ins: usize| {
-        if let Some(l) = &o.log {
-            l.line(&format!(
-                "P post_id={} tier={} status={} bs={} ins={} ms={:.1} spans={:?}",
-                pending.post_id, tier, status, bs, ins, msg.ms, msg.cloud_spans
-            ));
-        }
-    };
-
-    if o.dry || stage != Stage::Idle || tail_active || recording || onboarding::capture_mode() != ObCapture::Off {
-        log_meta("none", "cancelled_interrupted", 0, 0);
-        return;
-    }
-    if Instant::now() > pending.expires_at {
-        log_meta("none", "cancelled_timeout", 0, 0);
-        return;
-    }
-    if inject::focused_window() != pending.hwnd {
-        log_meta("none", "cancelled_focus", 0, 0);
-        return;
-    }
-    if hotkey::user_epoch() != pending.user_epoch
-        || hotkey::key_epoch() != pending.key_epoch
-        || hotkey::trigger_epoch() != pending.trigger_epoch
-        || inject::modifiers_down()
-    {
-        log_meta("none", "cancelled_user", 0, 0);
-        return;
-    }
-    if is_sensitive_target(pending.hwnd, &o.cfg) {
-        log_meta("none", "cancelled_sensitive", 0, 0);
-        return;
-    }
-
-    let target_injected = inject::format_injection(
-        &pending.prefix,
-        pending.trailing_space,
-        &msg.text,
-        true,
-    );
-    if !inject::valid_text(&pending.base_injected) || !inject::valid_text(&target_injected) {
-        log_meta("none", "verify_failed", 0, 0);
-        return;
-    }
-    if target_injected == pending.base_injected {
-        log_meta("none", "unchanged", 0, 0);
-        return;
-    }
-
-    let mut fallback_hud = |tier: &str, status: &str| {
-        *recovered = Some((Instant::now(), msg.text.clone(), true, Some(pending.post_id)));
-        let (line, shifted) = format_ai_suggestion(&msg.text, &msg.cloud_spans);
-        show_post_rewrite_hud(
-            o,
-            &line,
-            &shifted,
-            2200,
-            Some("AI 建议已放入托盘可复制"),
-        );
-        log_meta(tier, status, 0, 0);
-    };
-
-    let mark_uncertain = |tier: &str,
-                          bs: usize,
-                          ins: usize,
-                          recovered: &mut Option<(Instant, String, bool, Option<u64>)>,
-                          last_sent: &mut Option<(Instant, isize, inject::KeyMode, usize, u64, Option<u64>)>,
-                          last_gap: &mut Option<(isize, u64)>,
-                          pending_snap: &mut Option<(isize, String, u64, Instant, Option<u64>)>,
-                          pending_edit: &mut Option<(isize, String, String, u64, Option<u64>)>| {
-        *last_sent = None;
-        *last_gap = None;
-        *pending_snap = None;
-        *pending_edit = None;
-        *recovered = Some((Instant::now(), msg.text.clone(), true, Some(pending.post_id)));
-        show_post_rewrite_hud(
-            o,
-            "改写未确认完成，新稿已在托盘",
-            &[],
-            2400,
-            Some("改写未确认完成，新稿已在托盘"),
-        );
-        log_meta(tier, "uncertain", bs, ins);
-    };
-
-    let on_patched = |tier: &str,
-                      is_tier1: bool,
-                      bs: usize,
-                      ins: usize,
-                      recovered: &mut Option<(Instant, String, bool, Option<u64>)>,
-                      last_sent: &mut Option<(Instant, isize, inject::KeyMode, usize, u64, Option<u64>)>,
-                      last_gap: &mut Option<(isize, u64)>,
-                      pending_snap: &mut Option<(isize, String, u64, Instant, Option<u64>)>,
-                      pending_edit: &mut Option<(isize, String, String, u64, Option<u64>)>,
-                      history: &mut context::SendHistory,
-                      pending_learn: &mut Option<PendingLearn>| {
-        let trimmed = msg.text.trim().to_string();
-        if let Some((_, del_txt, _, _, pid)) = pending_snap.as_mut() {
-            if *pid == Some(pending.post_id) {
-                if is_tier1 {
-                    *del_txt = trimmed.clone();
-                } else {
-                    *pending_snap = None;
-                }
-            }
-        }
-        if let Some((ehwnd, delivered, before_txt, _, pid)) = pending_edit.as_mut() {
-            if *pid == Some(pending.post_id) {
-                if is_tier1 {
-                    if let Some(snap) = caretctx::read_text_and_sel_for(*ehwnd) {
-                        if !trimmed.is_empty() && snap.text.matches(&trimmed).count() == 1 {
-                            *delivered = trimmed.clone();
-                            *before_txt = snap.text;
-                        } else {
-                            *pending_edit = None;
-                        }
-                    } else {
-                        *pending_edit = None;
-                    }
-                } else {
-                    *pending_edit = None;
-                }
-            }
-        }
-        if let Some((_, _, _, chars, _, pid)) = last_sent.as_mut() {
-            if *pid == Some(pending.post_id) {
-                *chars = target_injected.chars().count();
-            }
-        }
-        *last_gap = target_injected
-            .ends_with(char::is_whitespace)
-            .then_some((pending.hwnd, pending.user_epoch));
-        *recovered = Some((Instant::now(), msg.text.clone(), true, Some(pending.post_id)));
-        let _ = history.replace_last(pending.post_id, &msg.text);
-        if o.cfg.auto_learn {
-            *pending_learn = Some(PendingLearn {
-                post_id: pending.post_id,
-                before: pending.base_hud.clone(),
-                after: msg.text.clone(),
-                commit_at: Instant::now() + Duration::from_secs(8),
-            });
-        }
-        show_post_rewrite_hud(o, &msg.text, &msg.cloud_spans, 1450, None);
-        log_meta(tier, "patched", bs, ins);
-        println!(
-            "[ouuutput] 云端贴后改写完成 ({tier}): {}",
-            clip(&msg.text, 40)
-        );
-    };
-
-    let eff_mode = o.cfg.effective_post_rewrite(o.streaming);
-    let tier = inject::classify_post_rewrite_hwnd(
-        eff_mode,
-        pending.mode,
-        pending.hwnd,
-        &o.cfg.post_rewrite_exclude,
-    );
-
-    match tier {
-        inject::PostRewriteTier::Tier3HudOnly => {
-            fallback_hud("tier3", "hud_only");
-        }
-        inject::PostRewriteTier::Tier1Verified => {
-            if inject::focused_window() != pending.hwnd
-                || hotkey::user_epoch() != pending.user_epoch
-                || hotkey::key_epoch() != pending.key_epoch
-                || hotkey::trigger_epoch() != pending.trigger_epoch
-                || inject::modifiers_down()
-            {
-                log_meta("tier1", "cancelled_user", 0, 0);
-                return;
-            }
-            let cut = inject::common_prefix(&pending.base_injected, &target_injected);
-            let bs = pending.base_injected[cut..].chars().count();
-            let ins = target_injected[cut..].chars().count();
-            match caretctx::replace_edit_range(
-                pending.hwnd,
-                &pending.base_injected,
-                &target_injected,
-                pending.expected_sel_end,
-            ) {
-                caretctx::EditPatchOutcome::Patched => {
-                    on_patched(
-                        "tier1",
-                        true,
-                        bs,
-                        ins,
-                        recovered,
-                        last_sent,
-                        last_gap,
-                        pending_snap,
-                        pending_edit,
-                        history,
-                        pending_learn,
-                    );
-                }
-                caretctx::EditPatchOutcome::VerifyFailed => {
-                    fallback_hud("tier1", "verify_failed");
-                }
-                caretctx::EditPatchOutcome::Uncertain => {
-                    mark_uncertain(
-                        "tier1",
-                        bs,
-                        ins,
-                        recovered,
-                        last_sent,
-                        last_gap,
-                        pending_snap,
-                        pending_edit,
-                    );
-                }
-            }
-        }
-        inject::PostRewriteTier::Tier2Blind => {
-            let cut = inject::common_prefix(&pending.base_injected, &target_injected);
-            let deleted = &pending.base_injected[cut..];
-            let inserted = &target_injected[cut..];
-            let bs = deleted.chars().count();
-            let ins = inserted.chars().count();
-            if let Err(reason) = inject::check_tier2_budget(
-                &pending.base_injected,
-                deleted,
-                o.cfg.post_rewrite_max_bs,
-                o.cfg.post_rewrite_max_ratio,
-            ) {
-                fallback_hud("tier2", reason);
-                return;
-            }
-            if hotkey::trigger_epoch() != pending.trigger_epoch {
-                log_meta("tier2", "cancelled_user", 0, 0);
-                return;
-            }
-            let res = match pending.mode {
-                inject::KeyMode::Keys => inject::send_replace_keys(
-                    pending.hwnd,
-                    pending.user_epoch,
-                    pending.key_epoch,
-                    bs,
-                    inserted,
-                ),
-                inject::KeyMode::WmChar(h) => inject::post_replace_wmchar(
-                    h,
-                    pending.user_epoch,
-                    pending.key_epoch,
-                    bs,
-                    inserted,
-                ),
-                _ => {
-                    fallback_hud("tier3", "hud_only");
-                    return;
-                }
-            };
-            match res {
-                inject::PostPatchOutcome::Patched => {
-                    on_patched(
-                        "tier2",
-                        false,
-                        bs,
-                        ins,
-                        recovered,
-                        last_sent,
-                        last_gap,
-                        pending_snap,
-                        pending_edit,
-                        history,
-                        pending_learn,
-                    );
-                }
-                inject::PostPatchOutcome::CancelledBeforeWrite => {
-                    log_meta("tier2", "cancelled_user", 0, 0);
-                }
-                inject::PostPatchOutcome::Uncertain => {
-                    mark_uncertain(
-                        "tier2",
-                        bs,
-                        ins,
-                        recovered,
-                        last_sent,
-                        last_gap,
-                        pending_snap,
-                        pending_edit,
-                    );
-                }
-            }
-        }
-    }
-}
 
 fn worker(
     rx: mpsc::Receiver<hotkey::HookEvent>,
@@ -3099,6 +2523,8 @@ fn worker(
     let mut pending_edit: Option<(isize, String, String, u64, Option<u64>)> = None;
     let mut pending_post: Option<PendingPostRewrite> = None;
     let mut pending_learn: Option<PendingLearn> = None;
+    let mut last_revert: Option<LastRewriteRevert> = None;
+    tray::set_can_revert_rewrite(false);
     let mut next_post_id: u64 = 1;
     let mut utterance_pre_sel: Option<u32> = None;
     let mut last_delivered_target: Option<(isize, Instant)> = None;
@@ -3118,7 +2544,7 @@ fn worker(
     let mut await_since: Option<Instant> = None;
     // 最后一条 streaming partial = "当前最好的一版"。上限到点就拿它定稿。
     // 只留一条、每句清空,不累积。
-    let mut last_partial: Option<(String, String, Vec<(usize, usize)>)> = None;
+    let mut last_partial: Option<PartialBest> = None;
     // 上限已经触发过(别再触发第二次)。
     let mut cap_fired = false;
     // 语料留存(见 crates/ouuutput-core/src/corpus.rs):落在**和会话日志同一个目录**的
@@ -3171,6 +2597,7 @@ fn worker(
     // 连续写失败帧数(和 try_wait 互为旁证)。
     let mut side_fails: u32 = 0;
     let mut pending_engine: Option<String> = None;
+    let mut pending_spawn: Option<(String, String, mpsc::Receiver<Result<Sidecar>>)> = None;
     // 焦点守卫(体检报告 §4.3):按下那一刻的前台窗口,整句以它为准。
     // `focus_lost` = 中途复核发现不一致 → 本句不再注入。
     let mut guard_hwnd: isize = 0;
@@ -3182,6 +2609,10 @@ fn worker(
     // 私有桌面上没有托盘可点,回归靠它驱动。
     let mut diag_undo_at: Option<std::time::Instant> = None;
     let diag_undo_ms: Option<u64> = std::env::var("OUUUTPUT_DIAG_UNDO_AFTER_MS")
+        .ok()
+        .and_then(|s| s.trim().parse().ok());
+    let mut diag_revert_at: Option<std::time::Instant> = None;
+    let diag_revert_ms: Option<u64> = std::env::var("OUUUTPUT_DIAG_REVERT_AFTER_MS")
         .ok()
         .and_then(|s| s.trim().parse().ok());
     let mut focus_lost = false;
@@ -3230,6 +2661,7 @@ fn worker(
             focus_lost = true;
             pending_post = None;
             pending_learn = None;
+            set_last_revert(&mut last_revert, None);
             turn_sensitive |= !o.dry && is_sensitive_target(guard_hwnd, &o.cfg);
             if !o.dry && !practice_utterance && !turn_sensitive {
                 if let Some((best, _, _)) = last_partial.take().filter(|_| delivery.can_copy) {
@@ -3275,6 +2707,14 @@ fn worker(
             last_sent = None;
             last_gap = None;
         }
+        if last_revert.as_ref().is_some_and(|r| {
+            r.created_at.elapsed() >= Duration::from_secs(120)
+                || hotkey::key_epoch() != r.key_epoch
+                || hotkey::trigger_epoch() != r.trigger_epoch
+                || hotkey::doc_input_epoch() != r.doc_epoch
+        }) {
+            set_last_revert(&mut last_revert, None);
+        }
         if onboarding::capture_mode() != ObCapture::Off {
             if let Some(p) = pending_post.take() {
                 if !side_dead {
@@ -3297,6 +2737,9 @@ fn worker(
                 }
             } else if Instant::now() > p.expires_at {
                 if let Some(expired) = pending_post.take() {
+                    if !side_dead {
+                        let _ = side.cancel_post_rewrite(expired.post_id);
+                    }
                     if let Some(l) = &o.log {
                         l.line(&format!(
                             "P post_id={} tier=none status=expired bs=0 ins=0 ms=0.0",
@@ -3307,7 +2750,7 @@ fn worker(
             } else if p.deferred_msg.is_some() && Instant::now() >= p.not_before {
                 if let Some(mut ready_p) = pending_post.take() {
                     if let Some(pm) = ready_p.deferred_msg.take() {
-                        apply_post_rewrite(
+                        if let Some(rev) = apply_post_rewrite(
                             ready_p,
                             pm,
                             &o,
@@ -3321,12 +2764,23 @@ fn worker(
                             &mut pending_edit,
                             &mut history,
                             &mut pending_learn,
-                        );
+                        ) {
+                            set_last_revert(&mut last_revert, Some(rev));
+                            diag_revert_at = diag_revert_ms
+                                .and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
+                        }
                     }
                 }
             }
         }
-        flush_pending_learn(&mut pending_learn, &mut side, &o, side_dead, false);
+        flush_pending_learn(
+            &mut pending_learn,
+            &mut side,
+            &o,
+            side_dead,
+            last_revert.as_ref().map(|r| r.post_id),
+            false,
+        );
         if WORDS_REQUEST.swap(false, std::sync::atomic::Ordering::SeqCst) && !o.dry {
             if stage == Stage::Idle && onboarding::capture_mode() == ObCapture::Off {
                 let recent = recovered.as_ref()
@@ -3346,9 +2800,29 @@ fn worker(
             };
             notify_writer(&o, status);
         }
+        let diag_revert_due = diag_revert_at.is_some_and(|t| Instant::now() >= t);
+        if REVERT_REWRITE_REQUEST.swap(false, std::sync::atomic::Ordering::SeqCst) || diag_revert_due {
+            diag_revert_at = None;
+            revert_last_rewrite(
+                &mut last_revert,
+                &o,
+                stage,
+                recording,
+                tail.is_some(),
+                &mut recovered,
+                &mut last_sent,
+                &mut last_gap,
+                &mut pending_snap,
+                &mut pending_edit,
+                &mut history,
+                &mut pending_learn,
+            );
+        }
         let diag_due = diag_undo_at.is_some_and(|t| Instant::now() >= t);
         if UNDO_REQUEST.swap(false, std::sync::atomic::Ordering::SeqCst) || diag_due {
             diag_undo_at = None;
+            set_last_revert(&mut last_revert, None);
+            diag_revert_at = None;
             // 撤回不递增 KEY_EPOCH/USER_EPOCH，必须在退格前第一时间取消未完成的贴后改写与延迟学习。
             if let Some(p) = pending_post.take() {
                 if !side_dead {
@@ -3386,14 +2860,16 @@ fn worker(
                 println!("[ouuutput] {status}");
             }
         }
-        if !o.dry && o.cfg.auto_learn && stage == Stage::Idle {
-            if pending_snap.as_ref().is_some_and(|(_, _, _, at, _)| Instant::now() >= *at) {
-                if let Some((ehwnd, del_txt, eepoch, _, snap_pid)) = pending_snap.take() {
-                    if hotkey::user_epoch() == eepoch && !is_sensitive_target(ehwnd, &o.cfg) {
-                        if let Some(before_txt) = caretctx::read_text_for(ehwnd) {
-                            if before_txt.matches(&del_txt).count() == 1 {
-                                pending_edit = Some((ehwnd, del_txt, before_txt, eepoch, snap_pid));
-                            }
+        if !o.dry
+            && o.cfg.auto_learn
+            && stage == Stage::Idle
+            && pending_snap.as_ref().is_some_and(|(_, _, _, at, _)| Instant::now() >= *at)
+        {
+            if let Some((ehwnd, del_txt, eepoch, _, snap_pid)) = pending_snap.take() {
+                if hotkey::user_epoch() == eepoch && !is_sensitive_target(ehwnd, &o.cfg) {
+                    if let Some(before_txt) = caretctx::read_text_for(ehwnd) {
+                        if before_txt.matches(&del_txt).count() == 1 {
+                            pending_edit = Some((ehwnd, del_txt, before_txt, eepoch, snap_pid));
                         }
                     }
                 }
@@ -3405,7 +2881,7 @@ fn worker(
                 Ok(e) => Some(e),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    flush_pending_learn(&mut pending_learn, &mut side, &o, side_dead, true);
+                    flush_pending_learn(&mut pending_learn, &mut side, &o, side_dead, None, true);
                     return Ok(());
                 }
             }
@@ -3414,7 +2890,7 @@ fn worker(
                 Ok(e) => Some(e),
                 Err(mpsc::TryRecvError::Empty) => None,
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    flush_pending_learn(&mut pending_learn, &mut side, &o, side_dead, true);
+                    flush_pending_learn(&mut pending_learn, &mut side, &o, side_dead, None, true);
                     return Ok(());
                 }
             }
@@ -3431,11 +2907,21 @@ fn worker(
                     continue;
                 }
                 let mut start = if o.toggle { !recording } else { true };
-                if start && side_dead {
+                if start && pending_spawn.is_some() {
+                    if let Some(tx) = &o.notify {
+                        let _ = tx.send("正在切换识别模型，请稍候两秒再按".to_string());
+                    }
+                    start = false;
+                } else if start && side_dead {
                     let cur_rw_idx = REWRITE_MODE_IDX
                         .load(Ordering::Relaxed)
                         .min(tray::REWRITE_MODE_CONF.len() - 1);
                     o.cfg.rewrite_mode = tray::REWRITE_MODE_CONF[cur_rw_idx].to_string();
+                    let cur_pr_idx = POST_REWRITE_IDX
+                        .load(Ordering::Relaxed)
+                        .min(tray::POST_REWRITE_CONF.len() - 1);
+                    o.cfg.post_rewrite = tray::POST_REWRITE_CONF[cur_pr_idx].to_string();
+                    o.cfg.auto_learn = AUTO_LEARN.load(Ordering::Relaxed);
                     match o.cfg.spawn(o.streaming) {
                         Ok(s) => {
                             side = s;
@@ -3467,7 +2953,8 @@ fn worker(
                 if start {
                     // Snapshot before closing A: A keeps the old target and context.
                     let pressed = if o.dry { 0 } else { inject::focused_window() };
-                    flush_pending_learn(&mut pending_learn, &mut side, &o, side_dead, true);
+                    flush_pending_learn(&mut pending_learn, &mut side, &o, side_dead, None, true);
+                    set_last_revert(&mut last_revert, None);
                     if let Some(p) = pending_post.take() {
                         if !side_dead {
                             let _ = side.cancel_post_rewrite(p.post_id);
@@ -3585,6 +3072,8 @@ fn worker(
                     wr.abandon();
                     reset_writer(&mut wr);
                     diag_undo_at = None;
+                    diag_revert_at = None;
+                    set_last_revert(&mut last_revert, None);
                     last_sent = None;
                     utterance_pre_sel = None;
                     // A quick re-press must not discard A's unconfirmed copy.
@@ -3664,6 +3153,7 @@ fn worker(
                         }
                     };
                     stage = Stage::Recording;
+                    last_text_at = Instant::now();
                     user_interrupted = false;
                     released_tick = 0;
                     // 新的一句:上限重新起算,上一句的 partial 不能带过来定稿。
@@ -3680,10 +3170,10 @@ fn worker(
                     println!("[ouuutput] ● 第 {utterances} 句 开始采集");
                     // 录音中用**悬浮球**（只表示"正在听"+波形），细条留给识别出来的文字。
                     ov_record_start(&o.overlay);
-                } else if !side_dead {
-                    // 注意这个 `!side_dead`:sidecar 重启失败时上面那条 Err 分支
-                    // 已经把 start 置回 false,不能再走这里 —— 否则会开出
-                    // 一条永远定稿不了的尾巴(每次都往死管道里写)。
+                } else if should_enter_tail_on_down(recording, side_dead) {
+                    // 仅当确实处于录音中（toggle 再按停止）且 sidecar 存活时才进尾巴收尾；
+                    // 异步切换模型期间（pending_spawn.is_some()）或 sidecar 重启失败时
+                    // start=false 且 recording=false，绝不能误开 Tail/AwaitFinal 导致永久假死。
                     recording = false;
                     stage = Stage::Tail;
                     begin_tail(&mut tail, &o);
@@ -3798,7 +3288,7 @@ fn worker(
                     //      「输入法彻底卡死、还关不掉」。
                     recording = false;
                     stage = Stage::AwaitFinal;
-                    let _ = side.pad_silence(o.tail.pad_ms, 0.0005);
+                    let _ = side.pad_silence(effective_pad_ms(&o), 0.0005);
                     let _ = side.finish();
                     ov_record_end(&o.overlay);
                     cap_dead = true;
@@ -3933,6 +3423,24 @@ fn worker(
                 let _ = side.send_set("rewrite_mode", serde_json::Value::String(norm.to_string()));
                 continue;
             }
+            if let Some(pr) = key.strip_prefix("post_rewrite:") {
+                let norm = match pr {
+                    "hud" => "hud",
+                    "off" => "off",
+                    _ => "auto",
+                };
+                o.cfg.post_rewrite = norm.to_string();
+                if norm == "off" {
+                    if let Some(p) = pending_post.take() {
+                        if !side_dead {
+                            let _ = side.cancel_post_rewrite(p.post_id);
+                        }
+                    }
+                }
+                let eff = o.cfg.effective_post_rewrite(o.streaming).to_string();
+                let _ = side.send_set("post_rewrite", serde_json::Value::String(eff));
+                continue;
+            }
             // 静音门槛是"值"而不是"开关"，单独一条格式：silence_sec:15
             if let Some(sec) = key.strip_prefix("silence_sec:") {
                 let _ = side.send_set("silence_sec", serde_json::Value::String(sec.to_string()));
@@ -3955,41 +3463,139 @@ fn worker(
                 "ctx_bias" => {
                     serde_json::Value::Bool(CTX_BIAS.load(std::sync::atomic::Ordering::Relaxed))
                 }
+                "auto_learn" => {
+                    let on = AUTO_LEARN.load(std::sync::atomic::Ordering::Relaxed);
+                    o.cfg.auto_learn = on;
+                    if !on {
+                        pending_snap = None;
+                        pending_edit = None;
+                        pending_learn = None;
+                    }
+                    serde_json::Value::Bool(on)
+                }
                 _ => continue,
             };
             let _ = side.send_set(&key, v);
         }
         if stage == Stage::Idle && tail.is_none() && !recording {
-            if let Some(next_eng) = pending_engine.take() {
-                if next_eng != o.cfg.asr_engine || side_dead {
-                    let prev_eng = o.cfg.asr_engine.clone();
-                    o.cfg.asr_engine = next_eng.clone();
-                    let cur_rw_idx = REWRITE_MODE_IDX.load(Ordering::Relaxed).min(tray::REWRITE_MODE_CONF.len() - 1);
-                    o.cfg.rewrite_mode = tray::REWRITE_MODE_CONF[cur_rw_idx].to_string();
-                    pending_post = None;
-                    match o.cfg.spawn(o.streaming) {
-                        Ok(s) => {
-                            side = s;
-                            side_dead = false;
-                            side_fails = 0;
-                            replay_sidecar_settings(&mut side, &o.cfg, o.streaming);
-                            let idx = if next_eng == "tinyasr" { 1 } else { 0 };
-                            ASR_ENGINE_IDX.store(idx, Ordering::Relaxed);
-                            let name = tray::ASR_ENGINE_NAMES[idx];
-                            println!("[ouuutput] 已切换识别模型 → {name} ({})", side.model);
-                            if let Some(tx) = &o.notify {
-                                let _ = tx.send(format!("已切换识别模型：{name}"));
+            if let Some((next_eng, prev_eng, spawn_rx)) = pending_spawn.take() {
+                match spawn_rx.try_recv() {
+                    Ok(Ok(mut s)) => {
+                        let idx = apply_engine_switch_outcome(
+                            &mut o.cfg,
+                            &next_eng,
+                            &prev_eng,
+                            true,
+                            if !o.dry && o.feed.is_none() {
+                                o.conf_path.as_deref()
+                            } else {
+                                None
+                            },
+                        );
+                        let cur_rw_idx = REWRITE_MODE_IDX
+                            .load(Ordering::Relaxed)
+                            .min(tray::REWRITE_MODE_CONF.len() - 1);
+                        o.cfg.rewrite_mode = tray::REWRITE_MODE_CONF[cur_rw_idx].to_string();
+                        let cur_pr_idx = POST_REWRITE_IDX
+                            .load(Ordering::Relaxed)
+                            .min(tray::POST_REWRITE_CONF.len() - 1);
+                        o.cfg.post_rewrite = tray::POST_REWRITE_CONF[cur_pr_idx].to_string();
+                        o.cfg.auto_learn = AUTO_LEARN.load(Ordering::Relaxed);
+                        replay_sidecar_settings(&mut s, &o.cfg, o.streaming);
+                        side = s;
+                        side_dead = false;
+                        side_fails = 0;
+                        pending_post = None;
+                        let name = tray::ASR_ENGINE_NAMES[idx];
+                        let line = format!("[ouuutput] 已切换识别模型 → {name} ({})", side.model);
+                        println!("{line}");
+                        if let Some(l) = &o.log {
+                            l.line(&format!("! {line}"));
+                        }
+                        if let Some(tx) = &o.notify {
+                            let _ = tx.send(format!("已切换识别模型：{name}"));
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        let prev_idx = apply_engine_switch_outcome(
+                            &mut o.cfg,
+                            &next_eng,
+                            &prev_eng,
+                            false,
+                            None,
+                        );
+                        let line = format!("[ouuutput] ✗ 切换识别模型失败，已保留 {prev_eng}: {e}");
+                        eprintln!("{line}");
+                        if let Some(l) = &o.log {
+                            l.line(&format!("! {line}"));
+                        }
+                        if let Some(tx) = &o.notify {
+                            let _ = tx.send(format!(
+                                "切换模型失败，已保留 {}",
+                                tray::ASR_ENGINE_NAMES[prev_idx]
+                            ));
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        pending_spawn = Some((next_eng, prev_eng, spawn_rx));
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        let _ = apply_engine_switch_outcome(
+                            &mut o.cfg,
+                            &next_eng,
+                            &prev_eng,
+                            false,
+                            None,
+                        );
+                    }
+                }
+            }
+            if pending_spawn.is_none() {
+                if let Some(next_eng) = pending_engine.take() {
+                    if next_eng != o.cfg.asr_engine || side_dead {
+                        let prev_eng = o.cfg.asr_engine.clone();
+                        let mut spawn_cfg = o.cfg.clone();
+                        spawn_cfg.asr_engine = next_eng.clone();
+                        let cur_rw_idx = REWRITE_MODE_IDX
+                            .load(Ordering::Relaxed)
+                            .min(tray::REWRITE_MODE_CONF.len() - 1);
+                        spawn_cfg.rewrite_mode = tray::REWRITE_MODE_CONF[cur_rw_idx].to_string();
+                        let cur_pr_idx = POST_REWRITE_IDX
+                            .load(Ordering::Relaxed)
+                            .min(tray::POST_REWRITE_CONF.len() - 1);
+                        spawn_cfg.post_rewrite = tray::POST_REWRITE_CONF[cur_pr_idx].to_string();
+                        spawn_cfg.auto_learn = AUTO_LEARN.load(Ordering::Relaxed);
+                        let streaming = o.streaming;
+                        let (tx, rx_sp) = mpsc::sync_channel(1);
+                        match std::thread::Builder::new()
+                            .name("ouuutput-sidecar-switch".into())
+                            .spawn(move || {
+                                let _ = tx.send(spawn_cfg.spawn(streaming));
+                            })
+                        {
+                            Ok(_) => {
+                                println!("[ouuutput] 正在后台切换识别模型 → {next_eng}...");
+                                pending_spawn = Some((next_eng, prev_eng, rx_sp));
+                            }
+                            Err(e) => {
+                                let _ = apply_engine_switch_outcome(
+                                    &mut o.cfg,
+                                    &next_eng,
+                                    &prev_eng,
+                                    false,
+                                    None,
+                                );
+                                eprintln!("[ouuutput] ✗ 启动切换线程失败: {e}");
                             }
                         }
-                        Err(e) => {
-                            o.cfg.asr_engine = prev_eng.clone();
-                            let prev_idx = if prev_eng == "tinyasr" { 1 } else { 0 };
-                            ASR_ENGINE_IDX.store(prev_idx, Ordering::Relaxed);
-                            eprintln!("[ouuutput] ✗ 切换识别模型失败，已保留 {prev_eng}: {e}");
-                            if let Some(tx) = &o.notify {
-                                let _ = tx.send(format!("切换模型失败，已保留 {}", tray::ASR_ENGINE_NAMES[prev_idx]));
-                            }
-                        }
+                    } else {
+                        let cur_idx = if o.cfg.asr_engine == "tinyasr" { 1 } else { 0 };
+                        ASR_ENGINE_IDX.store(cur_idx, Ordering::Relaxed);
+                        tray::set_flags(current_tray_flags(
+                            SILENCE_SEC.load(Ordering::Relaxed),
+                            cur_idx,
+                            REWRITE_MODE_IDX.load(Ordering::Relaxed),
+                        ));
                     }
                 }
             }
@@ -4261,22 +3867,22 @@ fn worker(
                         if rcpt.written && guard_hwnd != 0 {
                             last_delivered_target = Some((guard_hwnd, Instant::now()));
                         }
-                        let post_allowed = !o.dry
-                            && !practice_utterance
-                            && !sensitive
-                            && !failed
-                            && !wr.stopped()
-                            && rcpt.written
-                            && onboarding::capture_mode() == ObCapture::Off
-                            && side.sequenced
-                            && !side_dead
-                            && guard_hwnd != 0
-                            && !o.streaming
-                            && delivery.release
-                            && o.cfg.rewrite_mode == "cloud"
-                            && o.cfg.effective_post_rewrite(o.streaming) != "off"
-                            && o.cfg.cloud_ready()
-                            && !rcpt.base_hud.is_empty();
+                        let post_allowed = can_request_post_rewrite(
+                            o.dry,
+                            practice_utterance,
+                            sensitive,
+                            failed,
+                            wr.stopped(),
+                            rcpt.written,
+                            onboarding::capture_mode() == ObCapture::Off,
+                            side.sequenced,
+                            side_dead,
+                            guard_hwnd,
+                            o.streaming,
+                            delivery.release,
+                            &o.cfg,
+                            &rcpt.base_hud,
+                        );
                         if post_allowed {
                             let cls = inject::target_class(guard_hwnd);
                             let expected_sel_end = if rcpt.mode == inject::KeyMode::Keys
@@ -4344,6 +3950,13 @@ fn worker(
                 .as_ref()
                 .is_some_and(|p| p.post_id == pm.post_id && p.base_hud == pm.base);
             if !matches_pending {
+                if let Some(l) = &o.log {
+                    let cur_pid = pending_post.as_ref().map(|p| p.post_id).unwrap_or(0);
+                    l.line(&format!(
+                        "P post_id={} tier=none status=late_drop cur_pending={} remote_status={} changed={} ms={:.1}",
+                        pm.post_id, cur_pid, pm.status, pm.changed, pm.ms
+                    ));
+                }
                 continue;
             }
             if pm.status != "ok" || !pm.changed || pm.text == pm.base {
@@ -4364,7 +3977,7 @@ fn worker(
                 }
             }
             if let Some(ready_p) = pending_post.take() {
-                apply_post_rewrite(
+                if let Some(rev) = apply_post_rewrite(
                     ready_p,
                     pm,
                     &o,
@@ -4378,7 +3991,11 @@ fn worker(
                     &mut pending_edit,
                     &mut history,
                     &mut pending_learn,
-                );
+                ) {
+                    set_last_revert(&mut last_revert, Some(rev));
+                    diag_revert_at = diag_revert_ms
+                        .and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
+                }
             }
         }
         // Only the ASR sidecar produces wire finals. Decide on a provisional
@@ -4432,8 +4049,8 @@ fn cap_due(
     already: bool,
     limit: u128,
     elapsed: Option<u128>,
-    best: Option<&(String, String, Vec<(usize, usize)>)>,
-) -> Option<(u128, String, String, Vec<(usize, usize)>)> {
+    best: Option<&PartialBest>,
+) -> Option<CapTrigger> {
     let waited = elapsed?;
     if stage != Stage::AwaitFinal || already || limit == 0 || waited < limit {
         return None;
@@ -4979,8 +4596,10 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
         FIX_CASE.store(c.fix_case, O::Relaxed);
         SILENCE_SEC.store(c.rule2.round() as u32, O::Relaxed);
         OVERLAY_MODE.store(overlay_mode_init, O::Relaxed);
+        AUTO_LEARN.store(c.auto_learn, O::Relaxed);
         ASR_ENGINE_IDX.store(if c.asr_engine == "tinyasr" { 1 } else { 0 }, O::Relaxed);
         REWRITE_MODE_IDX.store(rewrite_mode_idx_of(&c.rewrite_mode), O::Relaxed);
+        POST_REWRITE_IDX.store(post_rewrite_idx_of(&c.post_rewrite), O::Relaxed);
         // 光色从配置读；没配就白
         let tint = EdgeTint::from_conf(
             &a.s("edge_tint", "--edge-tint").unwrap_or_else(|| "white".to_string()),
@@ -5003,33 +4622,11 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
                 .and_then(|(xs, ys)| Some((xs.trim().parse::<i32>().ok()?, ys.trim().parse::<i32>().ok()?)));
             ouuutput_core::overlay::set_orb_pos(parsed);
         }
-        tray::set_flags(tray::TrayFlags {
-            punct_to_space: c.punct_mode == "space",
-            merge_terms: c.merge_terms,
-            ctx_bias: c.ctx_bias,
-            ctx_verbose: verbose_ctx_init,
-            leading_space: leading_space_init,
-            trailing_space: trailing_space_init,
-            fix_case: c.fix_case,
-            silence_sec: c.rule2.round() as u32,
-            overlay_mode: overlay_mode_init as usize,
-            edge_tint: tint_code_of(),
-            halo_tint: halo_tint_code_of(),
-            orb_size_idx: ouuutput_core::overlay::orb_size_preset().idx(),
-            ring_size_idx: ouuutput_core::overlay::ring_size_preset().idx(),
-            ring_sens_idx: ouuutput_core::overlay::ring_sens_preset().idx(),
-            halo_spread_idx: halo_param_idxs().0,
-            halo_speed_idx: halo_param_idxs().1,
-            halo_opacity_idx: halo_param_idxs().2,
-            edge_spread_idx: edge_param_idxs().0,
-            edge_peak_idx: edge_param_idxs().1,
-            edge_speed_idx: edge_param_idxs().2,
-            edge_fps_idx: edge_fps_idx(),
-            hotkey: cur_hotkey_conf,
-            autostart: autostart::is_enabled(),
-            asr_engine_idx: ASR_ENGINE_IDX.load(O::Relaxed),
-            rewrite_mode_idx: REWRITE_MODE_IDX.load(O::Relaxed),
-        });
+        tray::set_flags(current_tray_flags(
+            c.rule2.round() as u32,
+            ASR_ENGINE_IDX.load(O::Relaxed),
+            REWRITE_MODE_IDX.load(O::Relaxed),
+        ));
     }
     // Live recognition/HUD is always incremental; by default the target sees
     // one final after release. Explicit --stream keeps verified live revision.
@@ -5213,6 +4810,7 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
         feed_restart: a.b("feed_restart", "--feed-restart", "--no-feed-restart", false),
         dry: a.b("dry_run", "--dry-run", "--no-dry-run", false),
         focus_guard: c.focus_guard,
+        conf_path: Some(find_root().join(CONF_NAME)),
         notify: Some(notify_tx),
         // 注意:必须放在最后 —— 上面几项都在读 `c` 的字段(结构体字面量按书写顺序求值,
         // 这里 move 了就不能再借了)。
@@ -5356,33 +4954,11 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
                 if let Err(e) = config::save_key(&conf_path, "rule2", &sec.to_string()) {
                     eprintln!("[ouuutput] rule2 写回失败（本次仍生效）: {e}");
                 }
-                tray::set_flags(tray::TrayFlags {
-                    punct_to_space: PUNCT_SPACE.load(O::Relaxed),
-                    merge_terms: MERGE_TERMS.load(O::Relaxed),
-                    ctx_bias: CTX_BIAS.load(O::Relaxed),
-                    ctx_verbose: VERBOSE_CTX.load(O::Relaxed),
-                    leading_space: LEADING_SPACE.load(O::Relaxed),
-                    trailing_space: TRAILING_SPACE.load(O::Relaxed),
-                    fix_case: FIX_CASE.load(O::Relaxed),
-                    silence_sec: sec,
-                    overlay_mode: overlay_mode() as usize,
-                    edge_tint: tint_code_of(),
-                    halo_tint: halo_tint_code_of(),
-                    orb_size_idx: ouuutput_core::overlay::orb_size_preset().idx(),
-                    ring_size_idx: ouuutput_core::overlay::ring_size_preset().idx(),
-                    ring_sens_idx: ouuutput_core::overlay::ring_sens_preset().idx(),
-                    halo_spread_idx: halo_param_idxs().0,
-                    halo_speed_idx: halo_param_idxs().1,
-                    halo_opacity_idx: halo_param_idxs().2,
-                    edge_spread_idx: edge_param_idxs().0,
-                    edge_peak_idx: edge_param_idxs().1,
-                    edge_speed_idx: edge_param_idxs().2,
-                    edge_fps_idx: edge_fps_idx(),
-                    hotkey: CUR_HOTKEY.lock().map(|g| *g).unwrap_or("rightctrl"),
-                    autostart: autostart::is_enabled(),
-                    asr_engine_idx: ASR_ENGINE_IDX.load(O::Relaxed),
-                    rewrite_mode_idx: REWRITE_MODE_IDX.load(O::Relaxed),
-                });
+                tray::set_flags(current_tray_flags(
+                    sec,
+                    ASR_ENGINE_IDX.load(O::Relaxed),
+                    REWRITE_MODE_IDX.load(O::Relaxed),
+                ));
                 return;
             }
             tray::TrayToggle::FixCase => {
@@ -5417,10 +4993,8 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
                         }
                         // 细条(1)与边缘光(3)已按需求停用
                     }
-                } else {
-                    if let Some(o) = ov_get() {
-                        o.hide();
-                    }
+                } else if let Some(o) = ov_get() {
+                    o.hide();
                 }
                 let human = match m {
                     // 1 => "悬浮显示:细条".to_string(),
@@ -5461,6 +5035,34 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
                 // 动作型:与"释放卡住的键"同款 —— 不写配置、不进开关表,直接返回
                 return;
             }
+            tray::TrayToggle::RevertRewrite => {
+                REVERT_REWRITE_REQUEST.store(true, std::sync::atomic::Ordering::SeqCst);
+                println!("[ouuutput] 托盘 → 还原上一句 AI 改写(交给 worker 执行)");
+                return;
+            }
+            tray::TrayToggle::AutoLearn => {
+                let v = !AUTO_LEARN.load(O::Relaxed);
+                AUTO_LEARN.store(v, O::Relaxed);
+                ("auto_learn", if v { "true" } else { "false" },
+                 if v { "自动学习纠错词:开" } else { "自动学习纠错词:关" }.to_string())
+            }
+            tray::TrayToggle::SetPostRewrite(i) => {
+                let Some(&conf) = tray::POST_REWRITE_CONF.get(i) else { return; };
+                POST_REWRITE_IDX.store(i, O::Relaxed);
+                let _ = side_tx.send(format!("post_rewrite:{conf}"));
+                let name = tray::POST_REWRITE_NAMES[i];
+                if let Err(e) = config::save_key(&conf_path, "post_rewrite", conf) {
+                    eprintln!("[ouuutput] post_rewrite 写回失败（本次仍生效）: {e}");
+                } else {
+                    println!("[ouuutput] 托盘切换贴后改写 → {name}（已写入 ouuutput.conf）");
+                }
+                tray::set_flags(current_tray_flags(
+                    SILENCE_SEC.load(O::Relaxed),
+                    ASR_ENGINE_IDX.load(O::Relaxed),
+                    REWRITE_MODE_IDX.load(O::Relaxed),
+                ));
+                return;
+            }
             tray::TrayToggle::ReleaseKeys => {
                 // 键盘失灵时的自救：把可能卡在「按下」的修饰键全部补 keyup。
                 //
@@ -5498,33 +5100,11 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
                     Err(e) => eprintln!("[ouuutput] 开机自启设置失败: {e}"),
                 }
                 // 自启是注册表状态，不落 ouuutput.conf；重推一次勾选即可
-                tray::set_flags(tray::TrayFlags {
-                    punct_to_space: PUNCT_SPACE.load(O::Relaxed),
-                    merge_terms: MERGE_TERMS.load(O::Relaxed),
-                    ctx_bias: CTX_BIAS.load(O::Relaxed),
-                    ctx_verbose: VERBOSE_CTX.load(O::Relaxed),
-                    leading_space: LEADING_SPACE.load(O::Relaxed),
-                    trailing_space: TRAILING_SPACE.load(O::Relaxed),
-                    fix_case: FIX_CASE.load(O::Relaxed),
-                    silence_sec: SILENCE_SEC.load(O::Relaxed),
-                    overlay_mode: overlay_mode() as usize,
-                    edge_tint: tint_code_of(),
-                    halo_tint: halo_tint_code_of(),
-                    orb_size_idx: ouuutput_core::overlay::orb_size_preset().idx(),
-                    ring_size_idx: ouuutput_core::overlay::ring_size_preset().idx(),
-                    ring_sens_idx: ouuutput_core::overlay::ring_sens_preset().idx(),
-                    halo_spread_idx: halo_param_idxs().0,
-                    halo_speed_idx: halo_param_idxs().1,
-                    halo_opacity_idx: halo_param_idxs().2,
-                    edge_spread_idx: edge_param_idxs().0,
-                    edge_peak_idx: edge_param_idxs().1,
-                    edge_speed_idx: edge_param_idxs().2,
-                    edge_fps_idx: edge_fps_idx(),
-                    hotkey: CUR_HOTKEY.lock().map(|g| *g).unwrap_or("rightctrl"),
-                    autostart: autostart::is_enabled(),
-                    asr_engine_idx: ASR_ENGINE_IDX.load(O::Relaxed),
-                    rewrite_mode_idx: REWRITE_MODE_IDX.load(O::Relaxed),
-                });
+                tray::set_flags(current_tray_flags(
+                    SILENCE_SEC.load(O::Relaxed),
+                    ASR_ENGINE_IDX.load(O::Relaxed),
+                    REWRITE_MODE_IDX.load(O::Relaxed),
+                ));
                 onboarding::sync_external(
                     hotkey_idx_of(CUR_HOTKEY.lock().map(|g| *g).unwrap_or("rightctrl")),
                     overlay_mode() as usize,
@@ -5639,33 +5219,11 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
                     }
                 }
                 println!("[ouuutput] 流光范围 → {} (模糊 {blur}px / 波峰 {peak}px / 波谷 {valley}px)", tray::HALO_SPREAD_SHORT[i]);
-                tray::set_flags(tray::TrayFlags {
-                    punct_to_space: PUNCT_SPACE.load(O::Relaxed),
-                    merge_terms: MERGE_TERMS.load(O::Relaxed),
-                    ctx_bias: CTX_BIAS.load(O::Relaxed),
-                    ctx_verbose: VERBOSE_CTX.load(O::Relaxed),
-                    leading_space: LEADING_SPACE.load(O::Relaxed),
-                    trailing_space: TRAILING_SPACE.load(O::Relaxed),
-                    fix_case: FIX_CASE.load(O::Relaxed),
-                    silence_sec: SILENCE_SEC.load(O::Relaxed),
-                    overlay_mode: overlay_mode() as usize,
-                    edge_tint: tint_code_of(),
-                    halo_tint: halo_tint_code_of(),
-                    orb_size_idx: ouuutput_core::overlay::orb_size_preset().idx(),
-                    ring_size_idx: ouuutput_core::overlay::ring_size_preset().idx(),
-                    ring_sens_idx: ouuutput_core::overlay::ring_sens_preset().idx(),
-                    halo_spread_idx: halo_param_idxs().0,
-                    halo_speed_idx: halo_param_idxs().1,
-                    halo_opacity_idx: halo_param_idxs().2,
-                    edge_spread_idx: edge_param_idxs().0,
-                    edge_peak_idx: edge_param_idxs().1,
-                    edge_speed_idx: edge_param_idxs().2,
-                    edge_fps_idx: edge_fps_idx(),
-                    hotkey: CUR_HOTKEY.lock().map(|g| *g).unwrap_or("rightctrl"),
-                    autostart: autostart::is_enabled(),
-                    asr_engine_idx: ASR_ENGINE_IDX.load(O::Relaxed),
-                    rewrite_mode_idx: REWRITE_MODE_IDX.load(O::Relaxed),
-                });
+                tray::set_flags(current_tray_flags(
+                    SILENCE_SEC.load(O::Relaxed),
+                    ASR_ENGINE_IDX.load(O::Relaxed),
+                    REWRITE_MODE_IDX.load(O::Relaxed),
+                ));
                 return;
             }
             tray::TrayToggle::SetHaloSpeed(i) => {
@@ -5736,44 +5294,17 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
                         if let Some(t) = settings_tray.as_ref() {
                             t.balloon("缺少 TinyASR 文件", "请确认 tools\\tinyasr.dll 与 models\\tinyasr-zh\\ 存在");
                         }
+                        tray::set_flags(current_tray_flags(
+                            SILENCE_SEC.load(O::Relaxed),
+                            ASR_ENGINE_IDX.load(O::Relaxed),
+                            REWRITE_MODE_IDX.load(O::Relaxed),
+                        ));
                         return;
                     }
                 }
-                ASR_ENGINE_IDX.store(i, O::Relaxed);
-                let _ = side_tx.send(format!("asr_engine:{conf}"));
                 let name = tray::ASR_ENGINE_NAMES[i];
-                if let Err(e) = config::save_key(&conf_path, "asr_engine", conf) {
-                    eprintln!("[ouuutput] asr_engine 写回失败（本次仍生效）: {e}");
-                } else {
-                    println!("[ouuutput] 托盘切换识别模型 → {name}（已写入 ouuutput.conf）");
-                }
-                tray::set_flags(tray::TrayFlags {
-                    punct_to_space: PUNCT_SPACE.load(O::Relaxed),
-                    merge_terms: MERGE_TERMS.load(O::Relaxed),
-                    ctx_bias: CTX_BIAS.load(O::Relaxed),
-                    ctx_verbose: VERBOSE_CTX.load(O::Relaxed),
-                    leading_space: LEADING_SPACE.load(O::Relaxed),
-                    trailing_space: TRAILING_SPACE.load(O::Relaxed),
-                    fix_case: FIX_CASE.load(O::Relaxed),
-                    silence_sec: SILENCE_SEC.load(O::Relaxed),
-                    overlay_mode: overlay_mode() as usize,
-                    edge_tint: tint_code_of(),
-                    halo_tint: halo_tint_code_of(),
-                    orb_size_idx: ouuutput_core::overlay::orb_size_preset().idx(),
-                    ring_size_idx: ouuutput_core::overlay::ring_size_preset().idx(),
-                    ring_sens_idx: ouuutput_core::overlay::ring_sens_preset().idx(),
-                    halo_spread_idx: halo_param_idxs().0,
-                    halo_speed_idx: halo_param_idxs().1,
-                    halo_opacity_idx: halo_param_idxs().2,
-                    edge_spread_idx: edge_param_idxs().0,
-                    edge_peak_idx: edge_param_idxs().1,
-                    edge_speed_idx: edge_param_idxs().2,
-                    edge_fps_idx: edge_fps_idx(),
-                    hotkey: CUR_HOTKEY.lock().map(|g| *g).unwrap_or("rightctrl"),
-                    autostart: autostart::is_enabled(),
-                    asr_engine_idx: i,
-                    rewrite_mode_idx: REWRITE_MODE_IDX.load(O::Relaxed),
-                });
+                println!("[ouuutput] 正在后台切换识别模型 → {name}（成功后写入 ouuutput.conf）");
+                let _ = side_tx.send(format!("asr_engine:{conf}"));
                 return;
             }
             tray::TrayToggle::SetRewriteMode(i) => {
@@ -5789,6 +5320,11 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
                             "请确认 models\\rewrite\\chinese-text-correction-1.5b.Q4_K_M.gguf 与 llama-server.exe 存在",
                         );
                     }
+                    tray::set_flags(current_tray_flags(
+                        SILENCE_SEC.load(O::Relaxed),
+                        ASR_ENGINE_IDX.load(O::Relaxed),
+                        REWRITE_MODE_IDX.load(O::Relaxed),
+                    ));
                     return;
                 }
                 if conf == "cloud" && !rw_cloud_ready {
@@ -5799,6 +5335,11 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
                             "请在 ouuutput.conf 配置 rewrite_cloud_url 与 rewrite_cloud_model",
                         );
                     }
+                    tray::set_flags(current_tray_flags(
+                        SILENCE_SEC.load(O::Relaxed),
+                        ASR_ENGINE_IDX.load(O::Relaxed),
+                        REWRITE_MODE_IDX.load(O::Relaxed),
+                    ));
                     return;
                 }
                 REWRITE_MODE_IDX.store(i, O::Relaxed);
@@ -5809,33 +5350,11 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
                 } else {
                     println!("[ouuutput] 托盘切换语义纠错 → {name}（已写入 ouuutput.conf）");
                 }
-                tray::set_flags(tray::TrayFlags {
-                    punct_to_space: PUNCT_SPACE.load(O::Relaxed),
-                    merge_terms: MERGE_TERMS.load(O::Relaxed),
-                    ctx_bias: CTX_BIAS.load(O::Relaxed),
-                    ctx_verbose: VERBOSE_CTX.load(O::Relaxed),
-                    leading_space: LEADING_SPACE.load(O::Relaxed),
-                    trailing_space: TRAILING_SPACE.load(O::Relaxed),
-                    fix_case: FIX_CASE.load(O::Relaxed),
-                    silence_sec: SILENCE_SEC.load(O::Relaxed),
-                    overlay_mode: overlay_mode() as usize,
-                    edge_tint: tint_code_of(),
-                    halo_tint: halo_tint_code_of(),
-                    orb_size_idx: ouuutput_core::overlay::orb_size_preset().idx(),
-                    ring_size_idx: ouuutput_core::overlay::ring_size_preset().idx(),
-                    ring_sens_idx: ouuutput_core::overlay::ring_sens_preset().idx(),
-                    halo_spread_idx: halo_param_idxs().0,
-                    halo_speed_idx: halo_param_idxs().1,
-                    halo_opacity_idx: halo_param_idxs().2,
-                    edge_spread_idx: edge_param_idxs().0,
-                    edge_peak_idx: edge_param_idxs().1,
-                    edge_speed_idx: edge_param_idxs().2,
-                    edge_fps_idx: edge_fps_idx(),
-                    hotkey: CUR_HOTKEY.lock().map(|g| *g).unwrap_or("rightctrl"),
-                    autostart: autostart::is_enabled(),
-                    asr_engine_idx: ASR_ENGINE_IDX.load(O::Relaxed),
-                    rewrite_mode_idx: i,
-                });
+                tray::set_flags(current_tray_flags(
+                    SILENCE_SEC.load(O::Relaxed),
+                    ASR_ENGINE_IDX.load(O::Relaxed),
+                    i,
+                ));
                 return;
             }
             tray::TrayToggle::SetHotkey(i) => {
@@ -5883,33 +5402,11 @@ fn cmd_run(args: &[String], a: &Args) -> Result<()> {
         // 通知 sidecar 立刻改用新策略
         let _ = side_tx.send(key.to_string());
         // 推当前状态给托盘，让菜单里的勾跟上
-        tray::set_flags(tray::TrayFlags {
-            punct_to_space: PUNCT_SPACE.load(O::Relaxed),
-            merge_terms: MERGE_TERMS.load(O::Relaxed),
-            ctx_bias: CTX_BIAS.load(O::Relaxed),
-            ctx_verbose: VERBOSE_CTX.load(O::Relaxed),
-            leading_space: LEADING_SPACE.load(O::Relaxed),
-            trailing_space: TRAILING_SPACE.load(O::Relaxed),
-            fix_case: FIX_CASE.load(O::Relaxed),
-            silence_sec: SILENCE_SEC.load(O::Relaxed),
-            overlay_mode: overlay_mode() as usize,
-            edge_tint: tint_code_of(),
-            halo_tint: halo_tint_code_of(),
-            orb_size_idx: ouuutput_core::overlay::orb_size_preset().idx(),
-            ring_size_idx: ouuutput_core::overlay::ring_size_preset().idx(),
-            ring_sens_idx: ouuutput_core::overlay::ring_sens_preset().idx(),
-            halo_spread_idx: halo_param_idxs().0,
-            halo_speed_idx: halo_param_idxs().1,
-            halo_opacity_idx: halo_param_idxs().2,
-            edge_spread_idx: edge_param_idxs().0,
-            edge_peak_idx: edge_param_idxs().1,
-            edge_speed_idx: edge_param_idxs().2,
-            edge_fps_idx: edge_fps_idx(),
-            hotkey: CUR_HOTKEY.lock().map(|g| *g).unwrap_or("rightctrl"),
-            autostart: autostart::is_enabled(),
-            asr_engine_idx: ASR_ENGINE_IDX.load(O::Relaxed),
-            rewrite_mode_idx: REWRITE_MODE_IDX.load(O::Relaxed),
-        });
+        tray::set_flags(current_tray_flags(
+            SILENCE_SEC.load(O::Relaxed),
+            ASR_ENGINE_IDX.load(O::Relaxed),
+            REWRITE_MODE_IDX.load(O::Relaxed),
+        ));
         onboarding::sync_external(
             hotkey_idx_of(CUR_HOTKEY.lock().map(|g| *g).unwrap_or("rightctrl")),
             overlay_mode() as usize,
@@ -6017,7 +5514,7 @@ fn cmd_overlay_demo(a: &Args) -> Result<()> {
     let secs = a.u("seconds", "--seconds", 10)? as u64;
     let cycles = a.u("cycles", "--cycles", 1)?.max(1);
     let ov = Overlay::start().ok_or_else(|| anyhow::anyhow!("悬浮窗起不来"))?;
-    let mode = a.s("mode", "--mode").unwrap_or_else(|| "bar".to_string());
+    let mode = a.s("mode", "--mode").unwrap_or_else(|| "halo".to_string());
 
     // 预览也吃大小/灵敏度档:显式给了才覆盖,没给就保持默认(中)。
     if mode == "ring" || mode == "orb" {
@@ -6042,13 +5539,13 @@ fn cmd_overlay_demo(a: &Args) -> Result<()> {
 
     match mode.as_str() {
         "edge" => {
+            // 边缘光的带宽/亮度/速度:配置给初值,托盘现场改。越界在 set_* 里夹住。
+            ouuutput_core::overlay::set_edge_spread(a.u("edge_spread", "--edge-spread", 56)? as i32);
+            ouuutput_core::overlay::set_edge_peak(a.f("edge_peak", "--edge-peak", 0.42)? as f32);
+            ouuutput_core::overlay::set_edge_speed(a.f("edge_speed", "--edge-speed", 1.0)? as f32);
             if let Some(t) = a.s("tint", "--tint") {
                 let tint = EdgeTint::from_conf(&t);
                 ouuutput_core::overlay::set_edge_tint(tint);
-        // 边缘光的带宽/亮度/速度:配置给初值,托盘现场改。越界在 set_* 里夹住。
-        ouuutput_core::overlay::set_edge_spread(a.u("edge_spread", "--edge-spread", 56)? as i32);
-        ouuutput_core::overlay::set_edge_peak(a.f("edge_peak", "--edge-peak", 0.42)? as f32);
-        ouuutput_core::overlay::set_edge_speed(a.f("edge_speed", "--edge-speed", 1.0)? as f32);
                 println!("[ouuutput] overlay-demo: 边缘光 · {} ×{cycles} 轮", tint.label());
             } else {
                 println!("[ouuutput] overlay-demo: 屏幕边缘光 ×{cycles} 轮(尺寸恒定)");
@@ -6397,6 +5894,7 @@ fn main() -> Result<()> {
         "replay" => cmd_replay(&body, &a),
         "render" => cmd_render(&body, &a),
         "config" => cmd_config(&a, &root),
+        "export-diag" => diag::cmd_export_diag(&body, &root),
         "overlay-demo" => cmd_overlay_demo(&a),
         "guard" => cmd_guard(&a),
         "release-keys" => {
@@ -6425,335 +5923,5 @@ fn main() -> Result<()> {
     }
 }
 #[cfg(test)]
-mod revision_tests {
-    use super::*;
-
-    fn message(w: &mut inject::StreamWriter, ui: &Ui, s: &str, reason: &str) {
-        let m = if reason == "partial" {
-            Msg::Partial {
-                text: s.into(),
-                raw: s.into(),
-                ms: 0.,
-                cloud_spans: Vec::new(),
-            }
-        } else {
-            Msg::Final {
-                text: s.into(),
-                raw: s.into(),
-                reason: reason.into(),
-                cloud_spans: Vec::new(),
-            }
-        };
-        assert!(!handle_msg(m, w, ui));
-    }
-    fn ui(dry: bool) -> Ui<'static> {
-        Ui {
-            log: None,
-            dry,
-            max_bs: 8,
-            t0: Instant::now(),
-            focus_ok: true,
-            user_ok: true,
-            practice: false,
-            sensitive: false,
-        }
-    }
-    #[test]
-    fn dry_never_writes_even_on_cap_or_when_streaming_disabled() {
-        for stream in [false, true] {
-            for mode in [inject::KeyMode::WmChar(0), inject::KeyMode::WmCharFinal(0)] {
-                let mut w = inject::StreamWriter::new(8, stream);
-                w.set_mode(mode);
-                for r in ["partial", "endpoint", "cap", "finish"] {
-                    message(&mut w, &ui(true), "明天见", r);
-                }
-                assert!(w.injected().is_empty());
-                assert_eq!((w.typed_chars, w.backspaces), (0, 0));
-            }
-        }
-    }
-    #[test]
-    fn cap_wins_once_for_one_shot_late_partial_cannot_duplicate() {
-        for (stream, mode) in [
-            (false, inject::KeyMode::WmChar(0)),
-            (true, inject::KeyMode::WmCharFinal(0)),
-        ] {
-            let mut w = inject::StreamWriter::new(8, stream);
-            w.set_mode(mode);
-            for (s, r) in [
-                ("晚安", "partial"),
-                ("晚安", "cap"),
-                ("乱序", "partial"),
-                ("晚安啦", "finish"),
-                ("晚安到明天", "finish"),
-            ] {
-                message(&mut w, &ui(false), s, r);
-            }
-            assert_eq!(w.injected(), "晚安");
-            assert_eq!((w.typed_chars, w.backspaces), (2, 0));
-        }
-    }
-    #[test]
-    fn real_finish_may_revise_owned_cap_but_late_partial_cannot() {
-        let mut w = inject::StreamWriter::new(8, true);
-        w.set_mode(inject::KeyMode::WmChar(0));
-        message(&mut w, &ui(false), "晚安", "cap");
-        message(&mut w, &ui(false), "乱序", "partial");
-        assert_eq!(w.injected(), "晚安");
-        message(&mut w, &ui(false), "晚安啦", "finish");
-        message(&mut w, &ui(false), "迟到的其他字", "finish");
-        assert_eq!(w.injected(), "晚安啦");
-    }
-    #[test]
-    fn interruption_stops_every_later_message_and_has_no_blind_undo() {
-        for focus in [true, false] {
-            let mut w = inject::StreamWriter::new(8, true);
-            w.set_mode(inject::KeyMode::WmChar(0));
-            message(&mut w, &ui(false), "春夏秋冬", "finish");
-            reset_writer(&mut w);
-            message(&mut w, &ui(false), "再见", "partial");
-            assert_eq!(w.typed_chars, 2);
-            let mut lost = ui(false);
-            lost.focus_ok = focus;
-            lost.user_ok = !focus;
-            message(&mut w, &lost, "不要回退", "partial");
-            message(&mut w, &ui(false), "迟到改写", "finish");
-            assert_eq!(w.injected(), "再见");
-            assert_eq!((w.typed_chars, w.backspaces), (2, 0));
-            assert!(w.stopped());
-        }
-    }
-
-    #[test]
-    fn spacing_switches_apply_to_the_exact_release_and_streamed_text() {
-        use caretctx::LeftContext::*;
-        assert!(!needs_prefix(true, AtStart, false));
-        assert!(!needs_prefix(true, Unknown, true));
-        assert!(!needs_prefix(true, HasText, true));
-        for stream in [false, true] {
-            for left in [Unknown, HasText] {
-                for (front, back, expected) in [
-                    (false, false, "你好"),
-                    (true, false, " 你好"),
-                    (false, true, "你好 "),
-                    (true, true, " 你好 "),
-                ] {
-                    let mut w = inject::StreamWriter::new(8, stream);
-                    w.set_mode(inject::KeyMode::WmChar(0));
-                    w.set_prefix(if needs_prefix(front, left, false) { " " } else { "" });
-                    w.set_trailing_space(back);
-                    message(&mut w, &ui(false), "你号", "partial");
-                    if stream {
-                        assert_eq!(w.injected(), if front { " 你号" } else { "你号" });
-                    } else {
-                        assert!(w.injected().is_empty());
-                    }
-                    message(&mut w, &ui(false), "你好", "finish");
-                    assert_eq!(w.injected(), expected);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn hud_first_mode_never_backspaces_and_delivers_final_once() {
-        let mut w = inject::StreamWriter::new(8, false);
-        w.set_mode(inject::KeyMode::WmChar(0));
-        w.set_trailing_space(true);
-        // 说话中任意流式改口/缩短都只在 HUD 预览，目标窗口 0 写入、0 退格
-        for p in ["今天", "今天天", "今天天气", "今天天气不", "今天天", "今天天气真不错"] {
-            message(&mut w, &ui(false), p, "partial");
-            assert!(w.injected().is_empty());
-            assert_eq!((w.typed_chars, w.backspaces), (0, 0));
-        }
-        // 松手定稿：一次性投递完整终稿并保留句尾空格
-        message(&mut w, &ui(false), "今天天气真不错。", "finish");
-        assert_eq!(w.injected(), "今天天气真不错。 ");
-        assert_eq!(w.backspaces, 0);
-        assert_eq!(w.typed_chars, "今天天气真不错。 ".chars().count());
-        // 重复/迟到的 finish 不重复投递
-        message(&mut w, &ui(false), "迟到的重复稿", "finish");
-        assert_eq!(w.injected(), "今天天气真不错。 ");
-    }
-
-    #[test]
-    fn timeout_is_considered_only_after_wire_finals() {
-        let p = ("本句".to_owned(), "".to_owned(), Vec::new());
-        assert!(cap_due(Stage::AwaitFinal, false, 1200, Some(1201), Some(&p)).is_some());
-        assert!(cap_due(Stage::Idle, false, 1200, Some(1201), Some(&p)).is_none());
-        assert!(cap_due(Stage::Recording, false, 1200, Some(1201), Some(&p)).is_none());
-        assert!(cap_due(Stage::AwaitFinal, true, 1200, Some(1201), Some(&p)).is_none());
-        assert!(cap_due(Stage::AwaitFinal, false, 1200, Some(1199), Some(&p)).is_none());
-        assert!(cap_due(Stage::AwaitFinal, false, 0, Some(1201), Some(&p)).is_none());
-        assert!(cap_due(Stage::AwaitFinal, false, 1200, Some(1201), None).is_none());
-    }
-    #[test]
-    fn extra_context_is_only_for_bundled_x160_and_does_not_override_settings() {
-        let st = Settings::default();
-        let parse = |cli: &[String]| tail_of(&Args { cli, st: &st }).unwrap().pad_ms;
-        assert_eq!(parse(&[]), 800);
-        assert_eq!(
-            parse(&["--model-dir".into(), format!("models/{DEFAULT_MODEL}")]),
-            800
-        );
-        assert_eq!(parse(&["--model-dir".into(), "other".into()]), 480);
-        assert_eq!(parse(&["--tail-pad-ms".into(), "320".into()]), 320);
-    }
-
-    #[test]
-    fn post_rewrite_config_parsing_and_streaming_override() {
-        assert_eq!(parse_post_rewrite_mode(None), "auto");
-        assert_eq!(parse_post_rewrite_mode(Some("")), "auto");
-        assert_eq!(parse_post_rewrite_mode(Some("AUTO")), "auto");
-        assert_eq!(parse_post_rewrite_mode(Some("HUD")), "hud");
-        assert_eq!(parse_post_rewrite_mode(Some("off")), "off");
-        assert_eq!(parse_post_rewrite_mode(Some("bogus")), "hud");
-
-        assert_eq!(parse_lenient_usize("k", Some("80"), 18, 1, 64), 64);
-        assert_eq!(parse_lenient_usize("k", Some("0"), 18, 1, 64), 1);
-        assert_eq!(parse_lenient_usize("k", Some("not-a-num"), 18, 1, 64), 18);
-
-        assert!((parse_lenient_f64("k", Some("NaN"), 0.6, 0.1, 1.0) - 0.6).abs() < 1e-9);
-        assert!((parse_lenient_f64("k", Some("inf"), 0.6, 0.1, 1.0) - 0.6).abs() < 1e-9);
-        assert!((parse_lenient_f64("k", Some("2.0"), 0.6, 0.1, 1.0) - 1.0).abs() < 1e-9);
-        assert!((parse_lenient_f64("k", Some("0.01"), 0.6, 0.1, 1.0) - 0.1).abs() < 1e-9);
-
-        let exes = parse_exe_list(Some("1Password.exe,  KeePass.exe ; bitwarden.exe "));
-        assert_eq!(exes, vec!["1password.exe", "keepass.exe", "bitwarden.exe"]);
-
-        let (line, spans) = format_ai_suggestion("你好流式输出", &[(2, 6)]);
-        assert_eq!(line, "AI 建议 · 你好流式输出");
-        assert_eq!("AI 建议 · ".chars().count(), 8);
-        assert_eq!(spans, vec![(10, 14)]);
-        let chars: Vec<char> = line.chars().collect();
-        let hi: String = chars[spans[0].0..spans[0].1].iter().collect();
-        assert_eq!(hi, "流式输出");
-    }
-
-    fn headless_cfg_args() -> Vec<String> {
-        let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let script = crate_dir
-            .parent()
-            .and_then(Path::parent)
-            .unwrap_or(&crate_dir)
-            .join("tools")
-            .join("asr_sidecar.py");
-        vec![
-            "--model-dir".into(),
-            crate_dir.display().to_string(),
-            "--no-punct".into(),
-            "--script".into(),
-            script.display().to_string(),
-            "--python".into(),
-            "python".into(),
-        ]
-    }
-
-    #[test]
-    fn post_rewrite_cfg_effective_mode_and_asr_args() {
-        let st = Settings::default();
-        let mut cli = headless_cfg_args();
-        cli.extend([
-            "--rewrite-mode".into(),
-            "cloud".into(),
-            "--rewrite-cloud-url".into(),
-            "https://api.example.com/v1/chat/completions".into(),
-            "--rewrite-cloud-model".into(),
-            "gpt-4o-mini".into(),
-            "--post-rewrite".into(),
-            "auto".into(),
-            "--post-rewrite-window-ms".into(),
-            "99999".into(),
-        ]);
-        let a = Args { cli: &cli, st: &st };
-        let c = cfg(&a).expect("cfg should build");
-        assert!(c.cloud_ready());
-        assert_eq!(c.post_rewrite, "auto");
-        assert_eq!(c.post_rewrite_window_ms, 8000);
-        assert_eq!(c.effective_post_rewrite(false), "auto");
-        assert_eq!(c.effective_post_rewrite(true), "off");
-        let args_hud = c.asr_args(false);
-        assert!(args_hud.windows(2).any(|w| w == ["--post-rewrite", "auto"]));
-        let args_stream = c.asr_args(true);
-        assert!(args_stream.windows(2).any(|w| w == ["--post-rewrite", "off"]));
-    }
-
-    #[test]
-    fn post_rewrite_complete_delivery_receipt_and_sensitive_zero_trace() {
-        let mut delivery = Delivery::start(true, true);
-        let mut w = inject::StreamWriter::new(8, false);
-        w.set_mode(inject::KeyMode::WmChar(0));
-        w.set_prefix(" ");
-        w.set_trailing_space(true);
-        let m = Msg::Final {
-            text: "测试流逝输出".into(),
-            raw: "测试流逝输出".into(),
-            reason: "finish".into(),
-            cloud_spans: Vec::new(),
-        };
-        assert!(delivery.next(m.clone()).is_some());
-        assert!(!handle_msg(m, &mut w, &ui(false)));
-
-        let st = Settings::default();
-        let cli = headless_cfg_args();
-        let a = Args { cli: &cli, st: &st };
-        let opts = RunOpts {
-            cfg: cfg(&a).expect("default cfg"),
-            device: None,
-            max_backspace: 8,
-            streaming: false,
-            toggle: false,
-            dry: false,
-            log: None,
-            ime_wmchar: "auto".into(),
-            tail: TailCfg {
-                min_ms: 200,
-                max_ms: 1200,
-                quiet_ms: 250,
-                pad_ms: 480,
-                rms: 0.012,
-            },
-            feed: None,
-            feed_release: None,
-            feed_restart: false,
-            ctx_hotwords: None,
-            overlay: None,
-            notify: None,
-            focus_guard: false,
-            lazy_mic: false,
-        };
-
-        // Non-sensitive: receipt returned, recovered populated with post_id
-        let mut rec = None;
-        let rcpt = complete_delivery(&mut delivery, &w, &ui(false), &opts, 0, false, false, Some(42), &mut rec);
-        let rcpt = rcpt.expect("should return receipt");
-        assert!(rcpt.written);
-        assert_eq!(rcpt.base_hud, "测试流逝输出");
-        assert_eq!(rcpt.base_injected, " 测试流逝输出 ");
-        assert_eq!(rcpt.prefix, " ");
-        assert!(rcpt.trailing_space);
-        assert_eq!(rec.as_ref().map(|r| (r.1.as_str(), r.2, r.3)), Some(("测试流逝输出", true, Some(42))));
-
-        // Sensitive: recovered stays None (zero trace)
-        let mut delivery2 = Delivery::start(true, true);
-        let m2 = Msg::Final {
-            text: "密码123".into(),
-            raw: "密码123".into(),
-            reason: "finish".into(),
-            cloud_spans: Vec::new(),
-        };
-        assert!(delivery2.next(m2.clone()).is_some());
-        let mut w2 = inject::StreamWriter::new(8, false);
-        w2.set_mode(inject::KeyMode::WmChar(0));
-        assert!(!handle_msg(m2, &mut w2, &ui(false)));
-        let mut rec2 = None;
-        let _ = complete_delivery(&mut delivery2, &w2, &ui(false), &opts, 0, false, true, Some(43), &mut rec2);
-        assert!(rec2.is_none());
-
-        // Fail-Closed when post_rewrite_private is configured and hwnd == 0.
-        assert!(!is_sensitive_target(0, &opts.cfg));
-        let mut priv_cfg = opts.cfg;
-        priv_cfg.post_rewrite_private = vec!["1password.exe".into()];
-        assert!(is_sensitive_target(0, &priv_cfg));
-    }
-}
+#[path = "revision_tests.rs"]
+mod revision_tests;

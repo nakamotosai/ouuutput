@@ -12,14 +12,15 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use crate::tray::{
     self, ASR_ENGINE_NAMES, EDGE_FPS_CHOICES, HALO_OPACITY_NAMES,
-    HALO_SPEED_NAMES, HALO_SPREAD_SHORT, HOTKEY_CANDIDATES, ID_AUTOSTART, ID_CTX_BIAS,
+    HALO_SPEED_NAMES, HALO_SPREAD_SHORT, HOTKEY_CANDIDATES, ID_AUTO_LEARN, ID_AUTOSTART, ID_CTX_BIAS,
     ID_CTX_VERBOSE, ID_EDGE_FPS_BASE, ID_EDGE_PEAK_BASE, ID_EDGE_SPEED_BASE, ID_EDGE_SPREAD_BASE,
     ID_EDGE_TINT_BASE, ID_ENGINE_BASE, ID_EXIT, ID_FIX_CASE, ID_HALO_OPACITY_BASE, ID_HALO_SPEED_BASE,
     ID_HALO_SPREAD_BASE, ID_HALO_TINT_BASE, ID_HOTKEY_BASE, ID_LEADING_SPACE, ID_MERGE_TERMS,
-    ID_ONBOARD, ID_ORB_RESET, ID_ORB_SIZE_BASE, ID_OVERLAY_BASE, ID_PUNCT_SPACE, ID_RELEASE_KEYS,
-    ID_RESTART, ID_REWRITE_BASE, ID_RING_SENS_BASE, ID_RING_SIZE_BASE, ID_SHOW_CONSOLE, ID_SILENCE_BASE,
+    ID_ONBOARD, ID_ORB_RESET, ID_ORB_SIZE_BASE, ID_OVERLAY_BASE, ID_POST_REWRITE_BASE,
+    ID_PUNCT_SPACE, ID_RELEASE_KEYS, ID_RESTART, ID_REVERT_REWRITE, ID_REWRITE_BASE,
+    ID_RING_SENS_BASE, ID_RING_SIZE_BASE, ID_SHOW_CONSOLE, ID_SILENCE_BASE,
     ID_TRAILING_SPACE, ID_UNDO_LAST, ID_COPY_RECOVERED, ID_PERSONAL_WORDS, INDICATOR_SIZE_NAMES,
-    REWRITE_MODE_NAMES, RING_SENS_NAMES, SILENCE_CHOICES,
+    POST_REWRITE_NAMES, REWRITE_MODE_NAMES, RING_SENS_NAMES, SILENCE_CHOICES,
     TrayFlags,
 };
 
@@ -183,6 +184,9 @@ extern "system" {
     ) -> i32;
     fn SetForegroundWindow(hwnd: isize) -> i32;
     fn SetFocus(hwnd: isize) -> isize;
+    fn IsWindow(hwnd: isize) -> i32;
+    fn GetAncestor(hwnd: isize, ga_flags: u32) -> isize;
+    fn GetWindowRect(hwnd: isize, rect: *mut crate::win32_ffi::Rect) -> i32;
     fn GetCursorPos(pt: *mut Point) -> i32;
     fn PostMessageW(hwnd: isize, msg: u32, wp: usize, lp: isize) -> i32;
     fn GetModuleHandleW(name: *const u16) -> isize;
@@ -997,8 +1001,8 @@ fn build_layout(f: &TrayFlags, open: Option<Drawer>, title_ver: &str) -> Layout 
     }
     y += eng_card_h + 8.0;
 
-    // 6.6) 语义纠错模式（关闭 / 本地小模型 / 云端快模型，支持边说边改热切换）
-    let rw_card_h = 64.0;
+    // 6.6) 语义纠错模式（关闭 / 本地小模型 / 云端快模型，支持边说边改、贴后策略与自动学习热切换）
+    let rw_card_h = 94.0;
     w.push(Widget {
         rect: RectF { l: inner_l, t: y, r: inner_r, b: y + rw_card_h },
         kind: WidgetKind::CardBg,
@@ -1053,29 +1057,61 @@ fn build_layout(f: &TrayFlags, open: Option<Drawer>, title_ver: &str) -> Layout 
             action: Some(Action::CommandKeepOpen(ID_REWRITE_BASE + idx)),
         });
     }
+    let pr_y = y + 61.0;
+    w.push(Widget {
+        rect: RectF { l: inner_l + 10.0, t: pr_y + 2.0, r: inner_l + 40.0, b: pr_y + 22.0 },
+        kind: WidgetKind::Text {
+            text: "贴后".into(),
+            size: 10.8,
+            bold: false,
+            tone: Tone::Muted,
+            align: Align::Left,
+        },
+        action: None,
+    });
+    for (idx, lbl) in POST_REWRITE_NAMES.iter().enumerate() {
+        let cl = inner_l + 42.0 + idx as f32 * 54.0;
+        w.push(Widget {
+            rect: RectF { l: cl, t: pr_y, r: cl + 50.0, b: pr_y + 23.0 },
+            kind: WidgetKind::Chip {
+                text: (*lbl).into(),
+                on: f.post_rewrite_idx == idx,
+            },
+            action: Some(Action::CommandKeepOpen(ID_POST_REWRITE_BASE + idx)),
+        });
+    }
+    w.push(Widget {
+        rect: RectF { l: inner_r - 104.0, t: pr_y, r: inner_r - 10.0, b: pr_y + 23.0 },
+        kind: WidgetKind::Chip {
+            text: if f.auto_learn { "自动学习: 开" } else { "自动学习: 关" }.into(),
+            on: f.auto_learn,
+        },
+        action: Some(Action::CommandKeepOpen(ID_AUTO_LEARN)),
+    });
     y += rw_card_h + 10.0;
 
-    // 7) 底部操作行：撤回上一句 + 复制识别稿 + 退出
-    let exit_w = 72.0;
-    let undo_w = (inner_w - exit_w - 16.0) / 2.0;
-    w.push(Widget {
-        rect: RectF {
-            l: inner_l + undo_w + 8.0,
-            t: y,
-            r: inner_r - exit_w - 8.0,
-            b: y + 32.0,
-        },
-        kind: WidgetKind::FooterBtn {
-            text: "复制识别稿".into(),
-            danger: false,
-        },
-        action: Some(Action::CommandClose(ID_COPY_RECOVERED)),
-    });
+    // 7) 底部操作行：还原改写 + 撤回上一句 + 复制识别稿 + 退出
+    let revert_w = 70.0;
+    let exit_w = 60.0;
+    let mid_w = (inner_w - revert_w - exit_w - 18.0) / 2.0;
     w.push(Widget {
         rect: RectF {
             l: inner_l,
             t: y,
-            r: inner_l + undo_w,
+            r: inner_l + revert_w,
+            b: y + 32.0,
+        },
+        kind: WidgetKind::PillButton {
+            text: "还原改写".into(),
+            active: f.can_revert_rewrite,
+        },
+        action: Some(Action::CommandClose(ID_REVERT_REWRITE)),
+    });
+    w.push(Widget {
+        rect: RectF {
+            l: inner_l + revert_w + 6.0,
+            t: y,
+            r: inner_l + revert_w + 6.0 + mid_w,
             b: y + 32.0,
         },
         kind: WidgetKind::FooterBtn {
@@ -1083,6 +1119,19 @@ fn build_layout(f: &TrayFlags, open: Option<Drawer>, title_ver: &str) -> Layout 
             danger: false,
         },
         action: Some(Action::CommandClose(ID_UNDO_LAST)),
+    });
+    w.push(Widget {
+        rect: RectF {
+            l: inner_l + revert_w + 6.0 + mid_w + 6.0,
+            t: y,
+            r: inner_r - exit_w - 6.0,
+            b: y + 32.0,
+        },
+        kind: WidgetKind::FooterBtn {
+            text: "复制识别稿".into(),
+            danger: false,
+        },
+        action: Some(Action::CommandClose(ID_COPY_RECOVERED)),
     });
     w.push(Widget {
         rect: RectF {
@@ -1103,6 +1152,7 @@ fn build_layout(f: &TrayFlags, open: Option<Drawer>, title_ver: &str) -> Layout 
 }
 
 /// 将浮窗精确锚定在点击坐标附近（通常在右下角任务栏上方），并严格夹在工作区内。
+#[allow(clippy::too_many_arguments)]
 pub fn anchor_in_work_area(
     cursor_x: i32,
     cursor_y: i32,
@@ -1390,6 +1440,7 @@ unsafe fn solid_brush(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn draw_text_line(
     target: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
     dw: &windows::Win32::Graphics::DirectWrite::IDWriteFactory,
@@ -1457,6 +1508,7 @@ unsafe fn draw_text_line(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn draw_swatch(
     target: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
     cx: f32,
@@ -1901,55 +1953,59 @@ fn apply_local_optimistic(st: &mut MenuState, id: usize) {
         ID_LEADING_SPACE => st.flags.leading_space = !st.flags.leading_space,
         ID_TRAILING_SPACE => st.flags.trailing_space = !st.flags.trailing_space,
         ID_CTX_VERBOSE => st.flags.ctx_verbose = !st.flags.ctx_verbose,
-        _ if id >= ID_OVERLAY_BASE && id <= ID_OVERLAY_BASE + 5 => {
+        _ if (ID_OVERLAY_BASE..=ID_OVERLAY_BASE + 5).contains(&id) => {
             st.flags.overlay_mode = id - ID_OVERLAY_BASE;
         }
-        _ if id >= ID_ENGINE_BASE && id < ID_ENGINE_BASE + ASR_ENGINE_NAMES.len() => {
+        _ if (ID_ENGINE_BASE..ID_ENGINE_BASE + ASR_ENGINE_NAMES.len()).contains(&id) => {
             st.flags.asr_engine_idx = id - ID_ENGINE_BASE;
         }
-        _ if id >= ID_REWRITE_BASE && id < ID_REWRITE_BASE + REWRITE_MODE_NAMES.len() => {
+        _ if (ID_REWRITE_BASE..ID_REWRITE_BASE + REWRITE_MODE_NAMES.len()).contains(&id) => {
             st.flags.rewrite_mode_idx = id - ID_REWRITE_BASE;
         }
-        _ if id >= ID_ORB_SIZE_BASE && id < ID_ORB_SIZE_BASE + 3 => {
+        _ if (ID_POST_REWRITE_BASE..ID_POST_REWRITE_BASE + POST_REWRITE_NAMES.len()).contains(&id) => {
+            st.flags.post_rewrite_idx = id - ID_POST_REWRITE_BASE;
+        }
+        ID_AUTO_LEARN => st.flags.auto_learn = !st.flags.auto_learn,
+        _ if (ID_ORB_SIZE_BASE..ID_ORB_SIZE_BASE + 3).contains(&id) => {
             st.flags.orb_size_idx = id - ID_ORB_SIZE_BASE;
         }
-        _ if id >= ID_RING_SIZE_BASE && id < ID_RING_SIZE_BASE + 3 => {
+        _ if (ID_RING_SIZE_BASE..ID_RING_SIZE_BASE + 3).contains(&id) => {
             st.flags.ring_size_idx = id - ID_RING_SIZE_BASE;
         }
-        _ if id >= ID_RING_SENS_BASE && id < ID_RING_SENS_BASE + 3 => {
+        _ if (ID_RING_SENS_BASE..ID_RING_SENS_BASE + 3).contains(&id) => {
             st.flags.ring_sens_idx = id - ID_RING_SENS_BASE;
         }
-        _ if id >= ID_HALO_TINT_BASE && id < ID_HALO_TINT_BASE + 8 => {
+        _ if (ID_HALO_TINT_BASE..ID_HALO_TINT_BASE + 8).contains(&id) => {
             st.flags.halo_tint = id - ID_HALO_TINT_BASE;
         }
-        _ if id >= ID_HALO_SPREAD_BASE && id < ID_HALO_SPREAD_BASE + 3 => {
+        _ if (ID_HALO_SPREAD_BASE..ID_HALO_SPREAD_BASE + 3).contains(&id) => {
             st.flags.halo_spread_idx = id - ID_HALO_SPREAD_BASE;
         }
-        _ if id >= ID_HALO_SPEED_BASE && id < ID_HALO_SPEED_BASE + 3 => {
+        _ if (ID_HALO_SPEED_BASE..ID_HALO_SPEED_BASE + 3).contains(&id) => {
             st.flags.halo_speed_idx = id - ID_HALO_SPEED_BASE;
         }
-        _ if id >= ID_HALO_OPACITY_BASE && id < ID_HALO_OPACITY_BASE + 3 => {
+        _ if (ID_HALO_OPACITY_BASE..ID_HALO_OPACITY_BASE + 3).contains(&id) => {
             st.flags.halo_opacity_idx = id - ID_HALO_OPACITY_BASE;
         }
-        _ if id >= ID_EDGE_TINT_BASE && id < ID_EDGE_TINT_BASE + 5 => {
+        _ if (ID_EDGE_TINT_BASE..ID_EDGE_TINT_BASE + 5).contains(&id) => {
             st.flags.edge_tint = id - ID_EDGE_TINT_BASE;
         }
-        _ if id >= ID_HOTKEY_BASE && id < ID_HOTKEY_BASE + HOTKEY_CANDIDATES.len() => {
+        _ if (ID_HOTKEY_BASE..ID_HOTKEY_BASE + HOTKEY_CANDIDATES.len()).contains(&id) => {
             st.flags.hotkey = HOTKEY_CANDIDATES[id - ID_HOTKEY_BASE].0;
         }
-        _ if id >= ID_SILENCE_BASE && id < ID_SILENCE_BASE + SILENCE_CHOICES.len() => {
+        _ if (ID_SILENCE_BASE..ID_SILENCE_BASE + SILENCE_CHOICES.len()).contains(&id) => {
             st.flags.silence_sec = SILENCE_CHOICES[id - ID_SILENCE_BASE];
         }
-        _ if id >= ID_EDGE_SPREAD_BASE && id < ID_EDGE_SPREAD_BASE + 3 => {
+        _ if (ID_EDGE_SPREAD_BASE..ID_EDGE_SPREAD_BASE + 3).contains(&id) => {
             st.flags.edge_spread_idx = id - ID_EDGE_SPREAD_BASE;
         }
-        _ if id >= ID_EDGE_PEAK_BASE && id < ID_EDGE_PEAK_BASE + 3 => {
+        _ if (ID_EDGE_PEAK_BASE..ID_EDGE_PEAK_BASE + 3).contains(&id) => {
             st.flags.edge_peak_idx = id - ID_EDGE_PEAK_BASE;
         }
-        _ if id >= ID_EDGE_SPEED_BASE && id < ID_EDGE_SPEED_BASE + 3 => {
+        _ if (ID_EDGE_SPEED_BASE..ID_EDGE_SPEED_BASE + 3).contains(&id) => {
             st.flags.edge_speed_idx = id - ID_EDGE_SPEED_BASE;
         }
-        _ if id >= ID_EDGE_FPS_BASE && id < ID_EDGE_FPS_BASE + 2 => {
+        _ if (ID_EDGE_FPS_BASE..ID_EDGE_FPS_BASE + 2).contains(&id) => {
             st.flags.edge_fps_idx = id - ID_EDGE_FPS_BASE;
         }
         _ => {}
@@ -2074,6 +2130,14 @@ unsafe extern "system" fn menu_wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: is
                         render_and_present(hwnd);
                     }
                     Action::CommandClose(id) => {
+                        if id == ID_REVERT_REWRITE {
+                            let target = crate::tray::revert_target_hwnd();
+                            if target != 0 && IsWindow(target) != 0 {
+                                let root = GetAncestor(target, 2); // GA_ROOT
+                                let fg = if root != 0 { root } else { target };
+                                SetForegroundWindow(fg);
+                            }
+                        }
                         hide_menu(hwnd);
                         tray::trigger_action(id);
                     }
@@ -2271,6 +2335,25 @@ pub(crate) fn notify_refresh() {
     }
 }
 
+pub(crate) fn is_menu_hwnd(hwnd: isize) -> bool {
+    hwnd != 0 && MENU_HWND.load(Ordering::Relaxed) == hwnd
+}
+
+pub(crate) fn menu_contains_screen_pt(x: i32, y: i32) -> bool {
+    if !MENU_VISIBLE.load(Ordering::Relaxed) {
+        return false;
+    }
+    let hwnd = MENU_HWND.load(Ordering::Relaxed);
+    if hwnd == 0 {
+        return false;
+    }
+    let mut rc = crate::win32_ffi::Rect::default();
+    if unsafe { GetWindowRect(hwnd, &mut rc) } == 0 {
+        return false;
+    }
+    x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
+}
+
 pub(crate) unsafe fn destroy() {
     let hwnd = MENU_HWND.swap(0, Ordering::Relaxed);
     if hwnd != 0 {
@@ -2309,6 +2392,9 @@ mod tests {
             autostart: false,
             asr_engine_idx: 0,
             rewrite_mode_idx: 0,
+            post_rewrite_idx: 0,
+            auto_learn: true,
+            can_revert_rewrite: false,
         }
     }
 
@@ -2322,6 +2408,9 @@ mod tests {
         assert_eq!(l_halo.widgets.iter().filter(|w| matches!(w.kind, WidgetKind::MiniCycleBtn(_))).count(), 4);
         assert_eq!(l_halo.widgets.iter().filter(|w| matches!(w.action, Some(Action::CommandKeepOpen(id)) if (ID_ENGINE_BASE..ID_ENGINE_BASE + 2).contains(&id))).count(), 2);
         assert_eq!(l_halo.widgets.iter().filter(|w| matches!(w.action, Some(Action::CommandKeepOpen(id)) if (ID_REWRITE_BASE..ID_REWRITE_BASE + 3).contains(&id))).count(), 3);
+        assert_eq!(l_halo.widgets.iter().filter(|w| matches!(w.action, Some(Action::CommandKeepOpen(id)) if (ID_POST_REWRITE_BASE..ID_POST_REWRITE_BASE + 3).contains(&id))).count(), 3);
+        assert!(l_halo.widgets.iter().any(|w| matches!(w.action, Some(Action::CommandKeepOpen(ID_AUTO_LEARN)))));
+        assert!(l_halo.widgets.iter().any(|w| matches!(w.action, Some(Action::CommandClose(ID_REVERT_REWRITE)))));
 
         f.overlay_mode = 2;
         let l_orb = build_layout(&f, None, "v0.3.2");
@@ -2391,5 +2480,27 @@ mod tests {
         let (x, y) = anchor_in_work_area(3820, 2140, 750, 900, 0, 0, 3840, 2100, 16);
         assert!(x >= 16 && x + 750 <= 3840 - 16, "x={x}");
         assert!(y >= 16 && y + 900 <= 2100 - 16, "y={y}");
+    }
+
+    #[test]
+    fn interactive_widgets_do_not_overlap_and_revert_highlights() {
+        let mut f = sample_flags();
+        f.can_revert_rewrite = true;
+        for drawer in [None, Some(Drawer::Hotkey), Some(Drawer::Typography), Some(Drawer::Tools)] {
+            let l = build_layout(&f, drawer, "v0.4.14");
+            let acts: Vec<_> = l.widgets.iter().filter(|w| w.action.is_some()).collect();
+            for i in 0..acts.len() {
+                for j in (i + 1)..acts.len() {
+                    let a = acts[i].rect;
+                    let b = acts[j].rect;
+                    let sep = a.r <= b.l + 0.5 || b.r <= a.l + 0.5 || a.b <= b.t + 0.5 || b.b <= a.t + 0.5;
+                    assert!(sep, "overlapping actions: {:?} ({:?}) vs {:?} ({:?})", acts[i].action, a, acts[j].action, b);
+                }
+            }
+            assert!(l.widgets.iter().any(|w| matches!(
+                (&w.kind, w.action),
+                (WidgetKind::PillButton { active: true, .. }, Some(Action::CommandClose(ID_REVERT_REWRITE)))
+            )));
+        }
     }
 }

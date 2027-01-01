@@ -226,6 +226,7 @@ mod tests {
             initial: None,
             reference: "not in the file".into(),
         };
+        assert_eq!(e.reference, "not in the file");
         assert!(!path.exists());
         e.save("词库").unwrap();
         assert!(e.save("覆盖").is_err());

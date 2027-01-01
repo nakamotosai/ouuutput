@@ -11,7 +11,8 @@
 use std::ptr;
 use std::sync::Mutex;
 
-static D2D_MARK_CACHE: Mutex<Vec<((u32, bool), Vec<u8>)>> = Mutex::new(Vec::new());
+type D2dMarkCache = Vec<((u32, bool), Vec<u8>)>;
+static D2D_MARK_CACHE: Mutex<D2dMarkCache> = Mutex::new(Vec::new());
 /// 深色背景色板（深色任务栏 / 深色 Fluent 面板），来自 `ouuut-mark-square.svg` dark media。
 /// 顺序：青磁 w1 / 琥珀 w2 / 朱红 w3 / 群青 w4 / 抹茶 w5 / 紫藤 w6（RGB）。
 pub const COLORS_DARK: [(u8, u8, u8); 6] = [
@@ -136,7 +137,7 @@ pub fn rasterize_mark_bgra(size: u32, dark: bool, premul: bool, ss: u32) -> Vec<
     let mut out = vec![0u8; (s * s * 4) as usize];
     let inv = 64.0 / (s as f32);
     let inv_ss = 1.0 / (ss as f32);
-    let total = (ss * ss) as u32;
+    let total = ss * ss;
 
     for py in 0..s {
         for px in 0..s {
@@ -297,6 +298,9 @@ pub fn taskbar_is_dark() -> bool {
 }
 
 /// 构造 Win32 32bpp 透明六色 ouuut `HICON`（调用方负责 `DestroyIcon`）。
+///
+/// # Safety
+/// 调用方须在有 Win32 GDI/User 环境的线程上调用，并在不再使用时对返回的非零 `HICON` 调用 `DestroyIcon`。
 pub unsafe fn make_hicon(size: i32, dark: bool) -> isize {
     let s = size.clamp(16, 256);
     let mut bits_ptr: *mut u8 = ptr::null_mut();
@@ -343,6 +347,9 @@ pub unsafe fn make_hicon(size: i32, dark: bool) -> isize {
 // ------------------------------------------------------------------ Direct2D 绘制
 
 /// 在 Direct2D 目标矩形内绘制清晰的六色 ouuut 品牌标记（4×4 超采样，自动匹配深浅主题）。
+///
+/// # Safety
+/// `target` 须为当前处于 `BeginDraw` 状态的有效 Direct2D 渲染目标，调用方须位于拥有该目标的 UI/渲染线程。
 pub unsafe fn draw_d2d_mark(
     target: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
     rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F,

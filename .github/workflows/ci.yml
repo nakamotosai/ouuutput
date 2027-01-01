@@ -40,6 +40,9 @@ jobs:
       - name: Build workspace (release)
         run: cargo build --locked --release --workspace
 
+      - name: Clippy (-D warnings)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
       - name: Unit tests (core and delivery)
         run: cargo test --locked --release -p ouuutput-core -p ouuutput-cli
 
@@ -53,3 +56,18 @@ jobs:
       # 注意别用 `python -m py_compile tools/*.py`：PowerShell 不会替原生程序展开通配符。
       - name: Python syntax check (tools)
         run: python -m compileall -q tools
+
+      - name: Python zero-dep regression tests
+        run: |
+          $scripts = @(
+            @("tools/itn.py"),
+            @("tools/repair.py"),
+            @("tools/_selftest_textfix.py"),
+            @("tools/test_text_contract.py"),
+            @("tools/test_tsf_register.py"),
+            @("-m", "unittest", "tools/test_semantic_rewrite.py", "-k", "PinyinAndGateTests", "-k", "StreamingRewriteAsyncTests", "-k", "test_diff_rewritten_spans", "-k", "test_post_rewrite_worker_isolation", "-k", "test_keepalive_reused_timeout_recovery_key_resilience_and_filtered_status")
+          )
+          foreach ($pyArgs in $scripts) {
+            python -X utf8 @pyArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

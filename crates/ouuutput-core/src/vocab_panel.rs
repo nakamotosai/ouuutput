@@ -2,7 +2,7 @@
 //! Actual native single-line Edit controls retain system IME and caret behavior.
 use super::*;
 use crate::vocabulary::{self, Editor};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D as d;
 use windows::Win32::Graphics::Direct2D::Common as dc;
@@ -33,16 +33,8 @@ const HWND_NOTOPMOST: isize = -2;
 static OPEN: AtomicBool = AtomicBool::new(false);
 static HWND: AtomicIsize = AtomicIsize::new(0);
 
-#[repr(C)]
-struct Msg {
-    hwnd: isize,
-    msg: u32,
-    wp: usize,
-    lp: isize,
-    time: u32,
-    point: Point,
-    private: u32,
-}
+use crate::win32_ffi::{DispatchMessageW, GetMessageW, Msg, TranslateMessage};
+
 #[repr(C)]
 struct MonitorInfo {
     size: u32,
@@ -52,9 +44,6 @@ struct MonitorInfo {
 }
 #[link(name = "user32")]
 extern "system" {
-    fn GetMessageW(msg: *mut Msg, h: isize, lo: u32, hi: u32) -> i32;
-    fn TranslateMessage(msg: *const Msg) -> i32;
-    fn DispatchMessageW(msg: *const Msg) -> isize;
     fn PostQuitMessage(code: i32);
     fn GetClientRect(h: isize, r: *mut RectI) -> i32;
     fn InvalidateRect(h: isize, r: *const RectI, erase: i32) -> i32;
@@ -238,15 +227,225 @@ enum Hit {
     Edit(usize),
     Delete(usize),
     AliasDelete(usize),
+    AutoRefresh,
+    AutoClearPending,
+    AutoPrimary(usize),
+    AutoSecondary(usize),
     Prev,
     Next,
 }
+
+#[derive(Clone, Debug, PartialEq)]
+struct AutoLearnedEntry {
+    src: String,
+    dst: String,
+    count: u64,
+    source: String,
+    user_verified: bool,
+    blocked: bool,
+    contexts: Vec<String>,
+    last_seen: f64,
+}
+
+impl AutoLearnedEntry {
+    fn all_cjk(s: &str) -> bool {
+        !s.is_empty() && s.chars().all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+    }
+
+    fn promoted(&self) -> bool {
+        if self.blocked {
+            return false;
+        }
+        if self.user_verified || self.source == "user_edit" {
+            return self.count >= 1;
+        }
+        if self.source.ends_with("_bg") {
+            return false;
+        }
+        if matches!(self.source.as_str(), "cloud" | "cloud_post")
+            && self.src.chars().count() >= 4
+            && self.src.chars().count() == self.dst.chars().count()
+            && Self::all_cjk(&self.src)
+            && Self::all_cjk(&self.dst)
+        {
+            return self.count >= 2;
+        }
+        self.count >= 3 && self.contexts.len() >= 2
+    }
+
+    fn source_label(&self) -> &'static str {
+        match self.source.as_str() {
+            "user_edit" => "手工改写",
+            "cloud_post" => "贴后云改写",
+            "cloud" => "云端流式",
+            "cloud_bg" | "local_bg" => "后台候选",
+            "local" => "本地改写",
+            _ => "自动记录",
+        }
+    }
+}
+
+fn auto_learned_path(words_path: &Path) -> PathBuf {
+    words_path.with_file_name("auto-learned.json")
+}
+
+fn read_auto_learned(path: &Path) -> Vec<AutoLearnedEntry> {
+    let Ok(txt) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.get("entries").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut by_src: std::collections::HashMap<String, AutoLearnedEntry> = std::collections::HashMap::new();
+    for item in arr {
+        let Some(obj) = item.as_object() else { continue };
+        let src = obj.get("src").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let dst = obj.get("dst").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if src.is_empty() || dst.is_empty() || src == dst {
+            continue;
+        }
+        let count = obj.get("count").and_then(|v| v.as_u64()).unwrap_or(1).max(1);
+        let source = obj.get("source").and_then(|v| v.as_str()).unwrap_or("cloud").to_string();
+        let user_verified = obj.get("user_verified").and_then(|v| v.as_bool()).unwrap_or(false);
+        let blocked = obj.get("blocked").and_then(|v| v.as_bool()).unwrap_or(false);
+        let contexts: Vec<String> = obj
+            .get("contexts")
+            .and_then(|v| v.as_array())
+            .map(|xs| {
+                xs.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .filter(|s| !s.is_empty())
+                    .take(8)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let last_seen = obj.get("last_seen").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let cand = AutoLearnedEntry {
+            src: src.to_string(),
+            dst: dst.to_string(),
+            count,
+            source,
+            user_verified,
+            blocked,
+            contexts,
+            last_seen,
+        };
+        match by_src.get_mut(src) {
+            None => {
+                by_src.insert(src.to_string(), cand);
+            }
+            Some(prev) => {
+                let take_new = (cand.blocked && !prev.blocked)
+                    || (!prev.blocked && cand.user_verified && !prev.user_verified)
+                    || (!prev.blocked && cand.blocked == prev.blocked && cand.last_seen > prev.last_seen);
+                let merged_count = prev.count.max(cand.count);
+                let mut merged_ctx = prev.contexts.clone();
+                for ctx in &cand.contexts {
+                    if !merged_ctx.contains(ctx) && merged_ctx.len() < 8 {
+                        merged_ctx.push(ctx.clone());
+                    }
+                }
+                if take_new {
+                    *prev = cand;
+                }
+                prev.count = merged_count;
+                prev.contexts = merged_ctx;
+            }
+        }
+    }
+    let mut out: Vec<AutoLearnedEntry> = by_src.into_values().collect();
+    out.sort_by(|a, b| {
+        b.promoted()
+            .cmp(&a.promoted())
+            .then_with(|| b.blocked.cmp(&a.blocked))
+            .then_with(|| b.count.cmp(&a.count))
+            .then_with(|| b.last_seen.total_cmp(&a.last_seen))
+    });
+    out
+}
+
+fn with_auto_lock<T>(path: &Path, f: impl FnOnce() -> T) -> Result<T, &'static str> {
+    use std::fs::OpenOptions;
+    let lock_path = PathBuf::from(format!("{}.lock", path.display()));
+    if let Some(parent) = lock_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|_| "打开自动学习锁文件失败")?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => return Err("自动学习词库正被后台更新，请稍后重试"),
+        }
+    }
+    let res = f();
+    let _ = file.unlock();
+    Ok(res)
+}
+
+fn write_auto_learned(path: &Path, entries: &[AutoLearnedEntry]) -> Result<(), &'static str> {
+    let mut sorted = entries.to_vec();
+    sorted.sort_by(|a, b| {
+        b.promoted()
+            .cmp(&a.promoted())
+            .then_with(|| b.blocked.cmp(&a.blocked))
+            .then_with(|| b.count.cmp(&a.count))
+            .then_with(|| b.last_seen.total_cmp(&a.last_seen))
+    });
+    sorted.truncate(200);
+    let json_entries: Vec<serde_json::Value> = sorted
+        .iter()
+        .map(|e| {
+            serde_json::json!({
+                "src": e.src,
+                "dst": e.dst,
+                "count": e.count,
+                "source": e.source,
+                "user_verified": e.user_verified,
+                "blocked": e.blocked,
+                "contexts": e.contexts,
+                "last_seen": e.last_seen,
+            })
+        })
+        .collect();
+    let payload = serde_json::json!({
+        "version": 1,
+        "entries": json_entries,
+    });
+    let serialized = serde_json::to_string_pretty(&payload).map_err(|_| "序列化自动学习词条失败")? + "\n";
+    let tmp = PathBuf::from(format!("{}.tmp.{}", path.display(), std::process::id()));
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(&tmp, serialized.as_bytes()).map_err(|_| "写入自动学习文件失败")?;
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err("更新自动学习文件失败");
+    }
+    Ok(())
+}
+
 struct Model {
     editor: Editor,
     rules: Vec<Rule>,
+    auto_path: PathBuf,
+    auto_entries: Vec<AutoLearnedEntry>,
     mode: usize,
     page: usize,
     alias_page: usize,
+    auto_page: usize,
     editing: Option<usize>,
     status: String,
     error: bool,
@@ -255,6 +454,8 @@ impl Model {
     fn new(editor: Editor) -> Result<Self, &'static str> {
         let text = vocabulary::normalize(editor.initial.as_deref().unwrap_or(""))?;
         let rules = parse_rows(&text);
+        let auto_path = auto_learned_path(&editor.path);
+        let auto_entries = read_auto_learned(&auto_path);
         let case_conflict = rules.iter().enumerate().any(|(i,r)| {
             if let Rule::Word{target,..}=r {
                 rules[i+1..].iter().any(|other| matches!(other, Rule::Word{target:t,..} if t!=target && vocabulary::match_key(t)==vocabulary::match_key(target)))
@@ -263,9 +464,12 @@ impl Model {
         Ok(Self {
             editor,
             rules,
+            auto_path,
+            auto_entries,
             mode: 0,
             page: 0,
             alias_page: 0,
+            auto_page: 0,
             editing: None,
             status: if case_conflict {
                 "旧词库有不同写法，请编辑或删除其中一条"
@@ -275,6 +479,42 @@ impl Model {
             .into(),
             error: case_conflict,
         })
+    }
+    fn auto_pages(&self) -> usize {
+        self.auto_entries.len().div_ceil(PER_PAGE).max(1)
+    }
+    fn refresh_auto(&mut self) {
+        let path = self.auto_path.clone();
+        if let Ok(entries) = with_auto_lock(&path, || read_auto_learned(&path)) {
+            self.auto_entries = entries;
+        } else {
+            self.auto_entries = read_auto_learned(&path);
+        }
+        self.auto_page = self.auto_page.min(self.auto_pages() - 1);
+    }
+    fn mutate_auto(&mut self, msg: &str, f: impl FnOnce(&mut Vec<AutoLearnedEntry>) -> bool) -> bool {
+        let path = self.auto_path.clone();
+        let locked = with_auto_lock(&path, || {
+            let mut latest = read_auto_learned(&path);
+            if !f(&mut latest) {
+                return Ok(None);
+            }
+            write_auto_learned(&path, &latest).map(|()| Some(read_auto_learned(&path)))
+        });
+        match locked {
+            Ok(Ok(Some(updated))) => {
+                self.auto_entries = updated;
+                self.auto_page = self.auto_page.min(self.auto_pages() - 1);
+                self.error = false;
+                self.status = msg.into();
+                true
+            }
+            Ok(Ok(None)) => {
+                self.refresh_auto();
+                false
+            }
+            Ok(Err(e)) | Err(e) => self.fail(e),
+        }
     }
     fn indices(&self) -> Vec<usize> {
         self.rules
@@ -287,7 +527,8 @@ impl Model {
         self.indices().len().div_ceil(PER_PAGE).max(1)
     }
     fn clamp(&mut self) {
-        self.page = self.page.min(self.pages() - 1)
+        self.page = self.page.min(self.pages() - 1);
+        self.auto_page = self.auto_page.min(self.auto_pages() - 1);
     }
     fn fail(&mut self, msg: &str) -> bool {
         self.error = true;
@@ -379,21 +620,20 @@ impl Model {
         }
         if let Some(i) = word_pos(&next, &target) {
             if let Rule::Word { aliases: dst, .. } = &mut next[i] {
-                if edit_index.is_none() {
-                    if aliases.is_empty()
+                if edit_index.is_none()
+                    && (aliases.is_empty()
                         || aliases.iter().all(|a| {
                             dst.iter().any(|v| {
                                 vocabulary::match_key(&v.source) == vocabulary::match_key(&a.source)
                                     && v.target == a.target
                             })
-                        })
-                    {
-                        self.error = false;
-                        self.status = "该热词已存在，无需重复输入。".into();
-                        self.page =
-                            self.indices().iter().position(|v| *v == i).unwrap_or(0) / PER_PAGE;
-                        return true;
-                    }
+                        }))
+                {
+                    self.error = false;
+                    self.status = "该热词已存在，无需重复输入。".into();
+                    self.page =
+                        self.indices().iter().position(|v| *v == i).unwrap_or(0) / PER_PAGE;
+                    return true;
                 }
                 // When merging an explicitly renamed record, the exact spelling
                 // on each previously saved alias remains intact.
@@ -426,9 +666,28 @@ impl Model {
 }
 fn hit_regions(m: &Model, draft: Option<&[String]>) -> Vec<(RectF, Hit)> {
     let mut out = vec![(rect(W - 43., 15., W - 14., 43.), Hit::Close)];
-    for i in 0..2 {
-        let x = 15. + (W - 30.) / 2. * i as f32;
-        out.push((rect(x, 64., x + (W - 30.) / 2. - 4., 95.), Hit::Mode(i)));
+    let tab_w = (W - 30. - 8.) / 3.0;
+    for i in 0..3 {
+        let x = 15. + (tab_w + 4.) * i as f32;
+        out.push((rect(x, 64., x + tab_w, 95.), Hit::Mode(i)));
+    }
+    if m.mode == 2 {
+        out.push((rect(W - 186., 190., W - 122., 219.), Hit::AutoRefresh));
+        out.push((rect(W - 114., 190., W - 22., 219.), Hit::AutoClearPending));
+        for (line, i) in (0..m.auto_entries.len())
+            .skip(m.auto_page * PER_PAGE)
+            .take(PER_PAGE)
+            .enumerate()
+        {
+            let y = 264. + line as f32 * 40.;
+            out.push((rect(W - 110., y + 5., W - 62., y + 31.), Hit::AutoPrimary(i)));
+            out.push((rect(W - 58., y + 5., W - 21., y + 31.), Hit::AutoSecondary(i)));
+        }
+        if m.auto_pages() > 1 {
+            out.push((rect(15., 470., 62., 496.), Hit::Prev));
+            out.push((rect(W - 62., 470., W - 15., 496.), Hit::Next));
+        }
+        return out;
     }
     if m.editing.is_some() {
         out.push((rect(W - 173., 190., W - 111., 219.), Hit::Cancel));
@@ -550,7 +809,8 @@ unsafe fn move_inputs(st: &mut State) {
                 scaled(r.b - r.t, s),
                 0x14,
             );
-            ShowWindow(h, if idx == 0 || dual { SW_SHOW } else { SW_HIDE });
+            let show_edit = st.model.mode == 0 || (st.model.mode == 1 && idx == 0);
+            ShowWindow(h, if show_edit { SW_SHOW } else { SW_HIDE });
             let cue = wide(if idx == 0 {
                 if dual {
                     "例如 AGENTS.md"
@@ -613,13 +873,115 @@ unsafe fn action(hwnd: isize, hit: Hit) {
                 st.model.mode = mode;
                 st.model.page = 0;
                 st.model.error = false;
+                if mode == 2 {
+                    st.model.refresh_auto();
+                }
                 st.model.status = match mode {
                     0 => "正确词原样输出 · 错词可选",
-                    _ => "这些短语保留原样，不参与强制纠错。",
+                    1 => "这些短语保留原样，不参与强制纠错。",
+                    _ => "管理自动学习候选 · 可确认、入词库或屏蔽",
                 }
                 .into();
                 clear(st);
                 move_inputs(st);
+            }
+            Hit::AutoRefresh => {
+                st.model.refresh_auto();
+                st.model.error = false;
+                st.model.status = "已刷新自动学习词条。".into();
+            }
+            Hit::AutoClearPending => {
+                let mut removed = 0usize;
+                let path = st.model.auto_path.clone();
+                let locked = with_auto_lock(&path, || {
+                    let mut latest = read_auto_learned(&path);
+                    let before_n = latest.len();
+                    latest.retain(|e| e.blocked || e.user_verified || e.promoted());
+                    removed = before_n.saturating_sub(latest.len());
+                    if removed == 0 {
+                        Ok(())
+                    } else {
+                        write_auto_learned(&path, &latest)
+                    }
+                });
+                match locked {
+                    Ok(Ok(())) => {
+                        st.model.refresh_auto();
+                        st.model.error = false;
+                        st.model.status = if removed == 0 {
+                            "没有待确认的候选项。".into()
+                        } else {
+                            format!("已清理 {removed} 条待确认候选 · 下一句话生效")
+                        };
+                    }
+                    Ok(Err(e)) | Err(e) => {
+                        st.model.fail(e);
+                    }
+                }
+            }
+            Hit::AutoPrimary(i) => {
+                if let Some(entry) = st.model.auto_entries.get(i).cloned() {
+                    if entry.blocked {
+                        let key = entry.src.clone();
+                        st.model.mutate_auto("已恢复该候选 · 待确认", |latest| {
+                            if let Some(item) = latest.iter_mut().find(|e| e.src == key) {
+                                item.blocked = false;
+                                item.user_verified = false;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    } else if entry.user_verified {
+                        // Move verified rule permanently into personal-words.txt
+                        let prev_mode = st.model.mode;
+                        st.model.mode = 0;
+                        st.model.editing = None;
+                        let ok = st.model.add(entry.dst.clone(), entry.src.clone());
+                        st.model.mode = prev_mode;
+                        if ok {
+                            let key = entry.src.clone();
+                            st.model.mutate_auto("已移入自定义热词 · 下一句话生效", |latest| {
+                                let before = latest.len();
+                                latest.retain(|e| e.src != key);
+                                latest.len() != before
+                            });
+                        }
+                    } else {
+                        let key = entry.src.clone();
+                        st.model.mutate_auto("已确认启用 · 下一句话生效", |latest| {
+                            if let Some(item) = latest.iter_mut().find(|e| e.src == key) {
+                                item.user_verified = true;
+                                item.blocked = false;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    }
+                }
+            }
+            Hit::AutoSecondary(i) => {
+                if let Some(entry) = st.model.auto_entries.get(i).cloned() {
+                    let key = entry.src.clone();
+                    if entry.blocked {
+                        st.model.mutate_auto("已永久移除该屏蔽条目", |latest| {
+                            let before = latest.len();
+                            latest.retain(|e| e.src != key);
+                            latest.len() != before
+                        });
+                    } else {
+                        st.model.mutate_auto("已屏蔽该词条 · 以后不会再生效或学习", |latest| {
+                            if let Some(item) = latest.iter_mut().find(|e| e.src == key) {
+                                item.blocked = true;
+                                item.user_verified = false;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    }
+                }
             }
             Hit::Save => {
                 if st.model.add(edit_text(st.edit[0]), edit_text(st.edit[1])) {
@@ -668,14 +1030,18 @@ unsafe fn action(hwnd: isize, hit: Hit) {
                 }
             }
             Hit::Prev => {
-                if st.model.mode == 0 && st.model.editing.is_some() {
+                if st.model.mode == 2 {
+                    st.model.auto_page = st.model.auto_page.saturating_sub(1);
+                } else if st.model.mode == 0 && st.model.editing.is_some() {
                     st.model.alias_page = st.model.alias_page.saturating_sub(1);
                 } else {
                     st.model.page = st.model.page.saturating_sub(1);
                 }
             }
             Hit::Next => {
-                if st.model.mode == 0 && st.model.editing.is_some() {
+                if st.model.mode == 2 {
+                    st.model.auto_page = (st.model.auto_page + 1).min(st.model.auto_pages() - 1);
+                } else if st.model.mode == 0 && st.model.editing.is_some() {
                     let pages = alias_sources(&edit_text(st.edit[1]))
                         .unwrap_or_default()
                         .len()
@@ -736,6 +1102,7 @@ impl Paint<'_> {
             align,
         );
     }
+    #[allow(clippy::too_many_arguments)]
     unsafe fn button(
         &self,
         hits: &mut Vec<(RectF, Hit)>,
@@ -863,9 +1230,10 @@ unsafe fn paint(hwnd: isize, hdc: isize) {
             false,
             false,
         );
-        for (i, label) in ["自定义热词", "保留原词"].into_iter().enumerate() {
-            let x = 15. + (W - 30.) / 2. * i as f32;
-            let r = rect(x, 64., x + (W - 30.) / 2. - 4., 95.);
+        let tab_w = (W - 30. - 8.) / 3.0;
+        for (i, label) in ["自定义热词", "保留原词", "自动学习"].into_iter().enumerate() {
+            let x = 15. + (tab_w + 4.) * i as f32;
+            let r = rect(x, 64., x + tab_w, 95.);
             p.button(
                 &mut hits,
                 r,
@@ -882,6 +1250,179 @@ unsafe fn paint(hwnd: isize, hdc: isize) {
             c.card,
             Some(c.card_border),
         );
+        if st.model.mode == 2 {
+            let active_cnt = st.model.auto_entries.iter().filter(|e| e.promoted()).count();
+            let blocked_cnt = st.model.auto_entries.iter().filter(|e| e.blocked).count();
+            let pending_cnt = st
+                .model
+                .auto_entries
+                .len()
+                .saturating_sub(active_cnt + blocked_cnt);
+            p.txt(
+                rect(23., 113., W - 23., 137.),
+                "自动学习词条（可转正或屏蔽）",
+                12.8,
+                true,
+                c.ink,
+                Align::Left,
+            );
+            p.txt(
+                rect(23., 141., W - 23., 160.),
+                &format!("已启用 {active_cnt} 条 · 待确认 {pending_cnt} 条 · 已屏蔽 {blocked_cnt} 条"),
+                11.3,
+                false,
+                c.ink,
+                Align::Left,
+            );
+            p.txt(
+                rect(23., 163., W - 23., 183.),
+                "手动确认后立即生效；屏蔽后不再记录或替换",
+                10.5,
+                false,
+                c.muted,
+                Align::Left,
+            );
+            p.button(
+                &mut hits,
+                rect(W - 186., 190., W - 122., 219.),
+                Hit::AutoRefresh,
+                "刷新",
+                h,
+                false,
+                false,
+            );
+            p.button(
+                &mut hits,
+                rect(W - 114., 190., W - 22., 219.),
+                Hit::AutoClearPending,
+                "清空待确认",
+                h,
+                false,
+                true,
+            );
+            p.txt(
+                rect(15., 237., W - 15., 258.),
+                &format!("自动学习 · {} 项", st.model.auto_entries.len()),
+                12.5,
+                true,
+                c.ink,
+                Align::Left,
+            );
+            let start = st.model.auto_page * PER_PAGE;
+            if st.model.auto_entries.is_empty() {
+                p.box_(
+                    rect(15., 264., W - 15., 320.),
+                    9.,
+                    c.card,
+                    Some(c.card_border),
+                );
+                p.txt(
+                    rect(22., 266., W - 22., 317.),
+                    "还没有自动学习记录。",
+                    12.,
+                    false,
+                    c.muted,
+                    Align::Center,
+                );
+            }
+            for (line, (i, e)) in st
+                .model
+                .auto_entries
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(PER_PAGE)
+                .enumerate()
+            {
+                let y = 264. + line as f32 * 40.;
+                p.box_(
+                    rect(15., y, W - 15., y + 36.),
+                    7.,
+                    c.card,
+                    Some(c.card_border),
+                );
+                p.txt(
+                    rect(24., y + 1., W - 116., y + 20.),
+                    &short(&format!("{} → {}", e.src, e.dst), 24),
+                    12.3,
+                    true,
+                    c.ink,
+                    Align::Left,
+                );
+                let detail = if e.blocked {
+                    "已屏蔽 · 不会再生效".to_string()
+                } else if e.promoted() {
+                    if e.user_verified {
+                        format!("已启用 · 人工确认 ({}次)", e.count)
+                    } else {
+                        format!("已启用 · 多轮生效 ({}次)", e.count)
+                    }
+                } else {
+                    format!("待确认 · {}次 ({})", e.count, e.source_label())
+                };
+                p.txt(
+                    rect(24., y + 19., W - 116., y + 35.),
+                    &short(&detail, 27),
+                    10.5,
+                    false,
+                    if e.blocked { c.danger } else { c.muted },
+                    Align::Left,
+                );
+                let prim_lbl = if e.blocked {
+                    "恢复"
+                } else if e.user_verified {
+                    "入词库"
+                } else {
+                    "确认"
+                };
+                p.button(
+                    &mut hits,
+                    rect(W - 110., y + 5., W - 62., y + 31.),
+                    Hit::AutoPrimary(i),
+                    prim_lbl,
+                    h,
+                    !e.blocked && !e.user_verified,
+                    false,
+                );
+                p.button(
+                    &mut hits,
+                    rect(W - 58., y + 5., W - 21., y + 31.),
+                    Hit::AutoSecondary(i),
+                    if e.blocked { "删除" } else { "屏蔽" },
+                    h,
+                    false,
+                    true,
+                );
+            }
+            if st.model.auto_pages() > 1 {
+                p.button(
+                    &mut hits,
+                    rect(15., 470., 62., 496.),
+                    Hit::Prev,
+                    "上一页",
+                    h,
+                    false,
+                    false,
+                );
+                p.txt(
+                    rect(65., 470., W - 65., 496.),
+                    &format!("{} / {}", st.model.auto_page + 1, st.model.auto_pages()),
+                    11.,
+                    false,
+                    c.muted,
+                    Align::Center,
+                );
+                p.button(
+                    &mut hits,
+                    rect(W - 62., 470., W - 15., 496.),
+                    Hit::Next,
+                    "下一页",
+                    h,
+                    false,
+                    false,
+                );
+            }
+        } else {
         let dual = st.model.mode == 0;
         p.txt(
             rect(23., 113., W - 23., 137.),
@@ -1194,6 +1735,7 @@ unsafe fn paint(hwnd: isize, hdc: isize) {
                 );
             }
         }
+        }
         p.txt(
             rect(16., 497., W - 16., 520.),
             &short(&st.model.status, 35),
@@ -1268,7 +1810,7 @@ unsafe extern "system" fn proc(hwnd: isize, msg: u32, wp: usize, lp: isize) -> i
         WM_MOUSEMOVE | WM_LBUTTONUP => {
             let h = EDITOR_STATE.with(|slot| {
                 let st = slot.borrow();
-                let Some(st) = st.as_ref() else { return None };
+                let st = st.as_ref()?;
                 let x = (lp as i16) as f32 / st.scale;
                 let y = ((lp >> 16) as i16) as f32 / st.scale;
                 let draft = if st.model.mode == 0 && st.model.editing.is_some() {
@@ -1506,7 +2048,7 @@ fn run(path: PathBuf) -> Result<(), String> {
         InvalidateRect(hwnd, ptr::null(), 0);
         let mut msg: Msg = std::mem::zeroed();
         while GetMessageW(&mut msg, 0, 0, 0) > 0 {
-            if msg.msg == WM_KEYDOWN && msg.wp == 0x09 {
+            if msg.message == WM_KEYDOWN && msg.w_param == 0x09 {
                 EDITOR_STATE.with(|slot| {
                     if let Some(st) = slot.borrow().as_ref() {
                         if st.model.mode == 0 {
@@ -1520,7 +2062,7 @@ fn run(path: PathBuf) -> Result<(), String> {
                 });
                 continue;
             }
-            if msg.msg == WM_KEYDOWN && msg.wp == 0x1b && msg.hwnd == hwnd {
+            if msg.message == WM_KEYDOWN && msg.w_param == 0x1b && msg.hwnd == hwnd {
                 DestroyWindow(hwnd);
                 continue;
             }
@@ -1643,5 +2185,98 @@ mod tests {
             let s = fit_scale(dpi, area);
             assert!(W * s <= w as f32 - 19. && H * s <= h as f32 - 19.);
         }
+    }
+    #[test]
+    fn auto_learned_store_confirm_block_and_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("ouuutput-auto-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wpath = dir.join("personal-words.txt");
+        let jpath = auto_learned_path(&wpath);
+        std::fs::write(
+            &jpath,
+            r#"{
+  "version": 1,
+  "entries": [
+    {"src": "放十", "dst": "放时", "count": 3, "source": "cloud", "user_verified": false, "last_seen": 1.0},
+    {"src": "背景候选", "dst": "背景汉选", "count": 5, "source": "cloud_bg", "user_verified": false, "last_seen": 2.0},
+    {"src": "合言", "dst": "核验", "count": 1, "source": "user_edit", "user_verified": true, "last_seen": 3.0}
+  ]
+}"#,
+        )
+        .unwrap();
+        let mut m = Model::new(Editor {
+            path: wpath.clone(),
+            initial: None,
+            reference: String::new(),
+        })
+        .unwrap();
+        assert_eq!(m.auto_entries.len(), 3);
+        // Only user_edit / user_verified is promoted; legacy 2-char cloud without contexts and cloud_bg are pending.
+        let promoted: Vec<&str> = m
+            .auto_entries
+            .iter()
+            .filter(|e| e.promoted())
+            .map(|e| e.src.as_str())
+            .collect();
+        assert_eq!(promoted, vec!["合言"]);
+
+        assert!(m.mutate_auto("blocked", |latest| {
+            if let Some(it) = latest.iter_mut().find(|e| e.src == "背景候选") {
+                it.blocked = true;
+                true
+            } else {
+                false
+            }
+        }));
+        assert!(!m.auto_entries.iter().find(|e| e.src == "背景候选").unwrap().promoted());
+        assert!(m.auto_entries.iter().find(|e| e.src == "背景候选").unwrap().blocked);
+
+        // Concurrent sidecar write + duplicate src entries must not be lost on UI mutation.
+        std::fs::write(
+            &jpath,
+            r#"{
+  "version": 1,
+  "entries": [
+    {"src": "放十", "dst": "放时", "count": 2, "source": "cloud", "user_verified": false, "last_seen": 1.0},
+    {"src": "放十", "dst": "放时", "count": 4, "source": "cloud", "user_verified": true, "last_seen": 5.0},
+    {"src": "并发新词", "dst": "并发新词B", "count": 1, "source": "cloud", "user_verified": false, "last_seen": 6.0}
+  ]
+}"#,
+        )
+        .unwrap();
+        let deduped = read_auto_learned(&jpath);
+        assert_eq!(deduped.len(), 2);
+        let fang = deduped.iter().find(|e| e.src == "放十").unwrap();
+        assert_eq!(fang.count, 4);
+        assert!(fang.user_verified);
+        assert!(m.mutate_auto("ok", |latest| {
+            if let Some(it) = latest.iter_mut().find(|e| e.src == "放十") {
+                it.blocked = true;
+                true
+            } else {
+                false
+            }
+        }));
+        assert!(m.auto_entries.iter().any(|e| e.src == "并发新词"));
+        assert!(m.auto_entries.iter().find(|e| e.src == "放十").unwrap().blocked);
+
+        // Cross-process lockfile blocks concurrent writer cleanly while unlocked path succeeds.
+        {
+            let lock_path = PathBuf::from(format!("{}.lock", jpath.display()));
+            let guard = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .unwrap();
+            guard.try_lock().unwrap();
+            let err = with_auto_lock(&jpath, || ()).unwrap_err();
+            assert!(err.contains("占用") || err.contains("更新"));
+            let _ = guard.unlock();
+        }
+        assert!(with_auto_lock(&jpath, || 42).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

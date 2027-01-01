@@ -29,7 +29,10 @@ from functools import lru_cache
 
 sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:
+    np = None
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import auto_learn
@@ -109,7 +112,10 @@ def _make_rewriter(a, on_update, on_learned=None, on_post_rewrite=None):
         cloud_url=getattr(a, "rewrite_cloud_url", "") or "",
         cloud_model=getattr(a, "rewrite_cloud_model", "") or "",
         cloud_key_env=getattr(a, "rewrite_cloud_key_env", "OUUUTPUT_REWRITE_API_KEY") or "OUUUTPUT_REWRITE_API_KEY",
-        cloud_key_cmd=getattr(a, "rewrite_cloud_key_cmd", "") or "",
+        cloud_key_cmd=(
+            getattr(a, "rewrite_cloud_key_cmd", "")
+            or os.environ.get("OUUUTPUT_REWRITE_KEY_CMD", "")
+        ),
         note_fn=note,
         on_update=on_update,
         on_learned=on_learned,
@@ -923,6 +929,8 @@ class _TinyAsrEngine:
 
 
 def _run_tinyasr(a):
+    if np is None:
+        raise SystemExit("缺少 numpy 依赖，无法启动 TinyASR 引擎")
     script_dir = os.path.dirname(os.path.abspath(__file__))
     dll_path = a.tinyasr_dll or os.path.join(script_dir, "tinyasr.dll")
     model_dir = a.tinyasr_dir or os.path.join(os.path.dirname(script_dir), "models", "tinyasr-zh")
@@ -1337,6 +1345,8 @@ def main():
     if a.engine == "tinyasr":
         _run_tinyasr(a)
         return
+    if np is None:
+        raise SystemExit("缺少 numpy 依赖，无法启动 X-ASR 引擎")
     if not a.model_dir:
         raise SystemExit("--engine xasr 需要 --model-dir")
     import sherpa_onnx

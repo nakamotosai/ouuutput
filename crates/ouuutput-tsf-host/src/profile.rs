@@ -132,7 +132,7 @@ unsafe fn managers() -> Option<(*mut c_void, *mut c_void)> {
     if m == 0 {
         return None;
     }
-    let f = unsafe { GetProcAddress(m, b"TF_CreateInputProcessorProfiles\0".as_ptr()) };
+    let f = unsafe { GetProcAddress(m, c"TF_CreateInputProcessorProfiles".as_ptr().cast::<u8>()) };
     if f == 0 {
         return None;
     }

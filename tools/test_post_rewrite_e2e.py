@@ -40,6 +40,7 @@ ENV_KEYS = (
     "OUUUTPUT_DIAG_AUTOSTART",
     "OUUUTPUT_DIAG_TARGET_HWND",
     "OUUUTPUT_DIAG_UNDO_AFTER_MS",
+    "OUUUTPUT_DIAG_REVERT_AFTER_MS",
     "FAKE_ASR_SCRIPT",
     "FAKE_ASR_SEQUENCED",
     "FAKE_ASR_POST_MAP",
@@ -264,6 +265,7 @@ def run_case(
     post_delay_ms: int = 120,
     ignore_cancel: bool = False,
     undo_after_ms: int = 0,
+    revert_after_ms: int = 0,
     extra_cli: str = "",
     settle_s: float = 5.5,
     host_life_ms: int = 18000,
@@ -309,6 +311,10 @@ def run_case(
             os.environ["OUUUTPUT_DIAG_UNDO_AFTER_MS"] = str(undo_after_ms)
         else:
             os.environ.pop("OUUUTPUT_DIAG_UNDO_AFTER_MS", None)
+        if revert_after_ms:
+            os.environ["OUUUTPUT_DIAG_REVERT_AFTER_MS"] = str(revert_after_ms)
+        else:
+            os.environ.pop("OUUUTPUT_DIAG_REVERT_AFTER_MS", None)
 
         cli = (
             f'run --script "{REPO / "tools" / "fake_asr_sidecar.py"}"'
@@ -523,6 +529,41 @@ def main():
         "Destroyed password box keeps latched turn_sensitive (no clipboard/log leak)",
         r10["ok"] and len(req10) == 0 and log10_clean,
         f"cloud_reqs={len(req10)} log_clean={log10_clean}",
+    )
+
+    # 11) Tier 1 Edit one-click revert restores pre-rewrite text & cancels pending_learn
+    r11 = run_case(
+        ouuutput, wav, "t1-revert", "edit", "",
+        base_script, post_ok, post_delay_ms=120, revert_after_ms=250, settle_s=5.5,
+    )
+    ev11 = r11.get("events", [])
+    learn11 = [e for e in ev11 if e.get("cmd") == "learn"]
+    check(
+        "Tier 1 Edit revert restores original text & cancels pending_learn",
+        r11["ok"]
+        and r11["text"] == "测试流逝输出"
+        and "tier=tier1 status=patched" in r11["log"]
+        and "tier=tier1 status=reverted" in r11["log"]
+        and len(learn11) == 0,
+        f"text={r11.get('text')!r} patched={'tier=tier1 status=patched' in r11.get('log', '')} reverted={'tier=tier1 status=reverted' in r11.get('log', '')} learns={len(learn11)}",
+    )
+
+    # 12) Tier 2 custom WmChar one-click revert restores pre-rewrite text & cancels pending_learn
+    r12 = run_case(
+        ouuutput, wav, "t2-revert", "custom", "",
+        base_script, post_ok, post_delay_ms=120, revert_after_ms=250, settle_s=5.5,
+    )
+    ev12 = r12.get("events", [])
+    learn12 = [e for e in ev12 if e.get("cmd") == "learn"]
+    check(
+        "Tier 2 WmChar revert restores original text & cancels pending_learn",
+        r12["ok"]
+        and r12["text"] == "测试流逝输出"
+        and r12["backspaces"] == 6
+        and "tier=tier2 status=patched" in r12["log"]
+        and "tier=tier2 status=reverted" in r12["log"]
+        and len(learn12) == 0,
+        f"text={r12.get('text')!r} bs={r12.get('backspaces')} learns={len(learn12)}",
     )
 
     print("\n" + ("ALL PASS" if not fails else f"FAILED: {', '.join(fails)}"))

@@ -3,9 +3,9 @@
 `ouuutput` 本体以 MIT 许可发布（见 [`LICENSE`](LICENSE)）。本文列出运行期依赖的第三方组件
 与可配合使用的模型，以及各自的许可状态。
 
-> Git 源码树不包含权重和 Python 二进制。GitHub Release v0.4.4 的 Windows x64
+> Git 源码树不包含权重和 Python 二进制。GitHub Release v0.4.14 的 Windows x64
 > 便携包包含 Python 3.12.10、NumPy 2.5.4、sherpa-onnx 1.13.4、ONNX Runtime 1.27.0
-> 及下列两个默认中英模型。权重、依赖及工具不适用本体的 MIT 许可。
+> 及下列两个默认中英模型（另随附可选脚本 `semantic_rewrite.py` / `pinyin_fuzzy.py` / `auto_learn.py`）。权重、依赖及工具不适用本体的 MIT 许可。
 > 包内保留 Python、NumPy、sherpa-onnx 随附的原始许可，另见 `licenses/`。
 
 ## 1. 运行时依赖（Rust）
@@ -52,6 +52,9 @@
 | `sherpa-onnx-x-asr-160ms/480ms/960ms-...-2026-06-05` | <https://github.com/Gilgamesh-J/X-ASR>（经 sherpa-onnx 转换发布） | [Apache-2.0](https://huggingface.co/GilgameshWind/X-ASR-zh-en) |
 | `sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8` | 上游 modelscope / FunASR，经 sherpa-onnx 转换为 onnx | [CT-Punc 模型卡](https://huggingface.co/funasr/ct-punc) 标注 Apache-2.0，亦附通用模型协议，见下 |
 | `sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30` | k2-fsa/sherpa-onnx releases（`asr-models`） | **许可待确认** |
+| 可选：`tinyasr`（轻量中英混说模型） | 用户本机可选安装（不随公开便携包分发） | 以对应上游仓库模型卡为准（**未随包分发**） |
+| 可选：`chinese-text-correction-1.5b.Q4_K_M.gguf` | 用户本机可选放置于 `models/rewrite/`（不随公开便携包分发） | 以对应上游模型卡为准（**未随包分发**） |
+| 可选：`llama-server.exe`（llama.cpp 推理服务） | 用户本机安装或经环境变量 `OUUUTPUT_LLAMA_SERVER` 指定（不随公开便携包分发） | [llama.cpp](https://github.com/ggml-org/llama.cpp)（MIT，以发布页为准） |
 
 ### 随便携包提供的模型与来源
 

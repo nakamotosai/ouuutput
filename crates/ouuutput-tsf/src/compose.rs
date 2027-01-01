@@ -617,6 +617,9 @@ static SINK_VTBL: CompositionSinkVtbl = CompositionSinkVtbl {
 // ---------------------------------------------------------------- 对外接口
 
 /// 记下"当前上下文"(`Activate` 时调;组合态就写进它)。
+///
+/// # Safety
+/// `tm` 须为空指针或有效的 `ITfThreadMgr` COM 对象指针，且须在对应的 TSF STA 线程上调用。
 pub unsafe fn attach_context(tm: *mut c_void, tid: u32) {
     if tm.is_null() {
         return;

@@ -25,3 +25,4 @@ pub mod tray_menu;
 pub mod tsf;
 pub mod vocabulary;
 pub mod wav;
+pub(crate) mod win32_ffi;

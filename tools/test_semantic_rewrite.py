@@ -74,7 +74,7 @@ class _MockLLMServer:
 
 class PinyinAndGateTests(unittest.TestCase):
     def test_layer1_fuzzy_hotwords_and_zero_false_positives(self):
-        hw = pf.compile_fuzzy_hotwords(["语音输入法", "流式输出", "核验", "提示词", "帧率"])
+        hw = pf.compile_fuzzy_hotwords(["语音输入法", "流式输出", "核验", "提示词", "帧率", "缪斯"])
         self.assertEqual(
             pf.apply_fuzzy_hotwords("但总感觉还和其他的运营收入法差了一点。", hw),
             "但总感觉还和其他的语音输入法差了一点。",
@@ -86,6 +86,16 @@ class PinyinAndGateTests(unittest.TestCase):
         self.assertEqual(
             pf.apply_fuzzy_hotwords("然后做完之后，详细的合言，给我用上。", hw),
             "然后做完之后，详细的核验，给我用上。",
+        )
+        # Polyphone over-expansion regression: 都是差不多 must never rewrite to 提示词不多,
+        # while 谬思 (explicit rare-target reading of 缪斯) still matches.
+        self.assertEqual(
+            pf.apply_fuzzy_hotwords("其实效果都是差不多。", hw),
+            "其实效果都是差不多。",
+        )
+        self.assertEqual(
+            pf.apply_fuzzy_hotwords("这个叫谬思工具。", hw),
+            "这个叫缪斯工具。",
         )
         # Unrelated phrases must stay untouched.
         self.assertEqual(
@@ -255,13 +265,29 @@ class StreamingRewriteAsyncTests(unittest.TestCase):
                 learner.learn_from_pair("但是上品很慢", "但是上屏很慢", source="user_edit", protected_terms=("上品",)),
                 [],
             )
-            # Cloud 2-char fix requires 2 hits before auto-promotion
+            # Unshown background rewrites (cloud_bg) must NEVER auto-promote.
+            for ctx in ("但是上品很慢", "才会上品啊", "每次上品都慢"):
+                learner.learn_from_pair(ctx, ctx.replace("上品", "上屏"), source="cloud_bg")
+            self.assertEqual(learner.active_rules(), ([], []))
+            # Stop-neighbor 1-char expansions & 2-char near-edits must NEVER be learned from cloud.
+            self.assertEqual(learner.learn_from_pair("我跳了一个", "我挑了一个", source="cloud"), [])
+            self.assertEqual(learner.learn_from_pair("这个制改一下", "这个制给一下", source="cloud"), [])
+            # Cloud 2-char fix requires >= 3 hits across >= 2 distinct sentence contexts before promotion.
             learner.learn_from_pair("但是上品很慢", "但是上屏很慢", source="cloud")
             self.assertEqual(learner.active_rules(), ([], []))
             learner.learn_from_pair("才会上品啊", "才会上屏啊", source="cloud")
+            self.assertEqual(learner.active_rules(), ([], []))
+            learner.learn_from_pair("每次上品都慢", "每次上屏都慢", source="cloud")
             repls, targets = learner.active_rules()
             self.assertIn(("上品", "上屏"), repls)
             self.assertIn("上屏", targets)
+            # Blocked entry must never re-learn or activate.
+            learner2_data = json.loads(pathlib.Path(jpath).read_text(encoding="utf-8"))
+            learner2_data["entries"][0]["blocked"] = True
+            pathlib.Path(jpath).write_text(json.dumps(learner2_data, ensure_ascii=False), encoding="utf-8")
+            blocked_learner = al.AutoLearner(jpath)
+            self.assertEqual(blocked_learner.active_rules(), ([], []))
+            self.assertEqual(blocked_learner.learn_from_pair("再测上品一次", "再测上屏一次", source="user_edit"), [])
             # User manual edit promotes immediately and survives reload
             learner.learn_from_pair("详细的合言", "详细的核验", source="user_edit")
             reloaded = al.AutoLearner(jpath)
@@ -344,14 +370,15 @@ class SidecarEndToEndTests(unittest.TestCase):
     def test_tinyasr_sidecar_hot_switch_and_real_local_rewrite(self):
         dll = REPO / "tools" / "tinyasr.dll"
         tdir = REPO / "models" / "tinyasr-zh"
-        mdl = REPO / "models" / "rewrite" / "chinese-text-correction-1.5b.Q4_K_M.gguf"
-        srv_exe = pathlib.Path(r"F:\Tools\llama-embed\bin\llama-server.exe")
+        mdl_str, srv_str = sr.find_local_paths()
+        mdl = pathlib.Path(mdl_str) if mdl_str else pathlib.Path()
+        srv_exe = pathlib.Path(srv_str) if srv_str else pathlib.Path()
         wav_path = REPO / "models" / "sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23" / "test_wavs" / "0.wav"
         if not (dll.is_file() and tdir.is_dir() and mdl.is_file() and srv_exe.is_file()):
             self.skipTest("local TinyASR or rewrite model artifacts not present")
 
         # Use bundled portable Python if present to verify zero missing deps in runtime/
-        py = pathlib.Path(r"F:\Tools\ouuutput\runtime\python.exe")
+        py = pathlib.Path(os.environ.get("OUUUTPUT_PYTHON", ""))
         if not py.is_file():
             py = pathlib.Path(sys.executable)
 
@@ -457,7 +484,8 @@ class DiffSpansAndCloudIntegrationTests(unittest.TestCase):
         if not (dll.is_file() and tdir.is_dir() and wav_path.is_file()):
             self.skipTest("TinyASR artifacts or test wav not present")
 
-        py = pathlib.Path(r"F:\Tools\ouuutput\runtime\python.exe")
+        # Use OUUUTPUT_PYTHON if set to verify custom/portable Python runtime
+        py = pathlib.Path(os.environ.get("OUUUTPUT_PYTHON", ""))
         if not py.is_file():
             py = pathlib.Path(sys.executable)
 
@@ -834,7 +862,8 @@ class PostRewriteV3Tests(unittest.TestCase):
         if not (dll.is_file() and tdir.is_dir() and wav_path.is_file()):
             self.skipTest("TinyASR artifacts or test wav not present")
 
-        py = pathlib.Path(r"F:\Tools\ouuutput\runtime\python.exe")
+        # Use OUUUTPUT_PYTHON if set to verify custom/portable Python runtime
+        py = pathlib.Path(os.environ.get("OUUUTPUT_PYTHON", ""))
         if not py.is_file():
             py = pathlib.Path(sys.executable)
 
@@ -987,7 +1016,8 @@ class PostRewriteV3Tests(unittest.TestCase):
         if not (dll.is_file() and tdir.is_dir() and wav_path.is_file()):
             self.skipTest("TinyASR artifacts or test wav not present")
 
-        py = pathlib.Path(r"F:\Tools\ouuutput\runtime\python.exe")
+        # Use OUUUTPUT_PYTHON if set to verify custom/portable Python runtime
+        py = pathlib.Path(os.environ.get("OUUUTPUT_PYTHON", ""))
         if not py.is_file():
             py = pathlib.Path(sys.executable)
 
@@ -1169,6 +1199,123 @@ class PostRewriteV3Tests(unittest.TestCase):
                 for pipe in (proc.stdin, proc.stdout, proc.stderr):
                     if pipe is not None:
                         pipe.close()
+
+    def test_keepalive_reused_timeout_recovery_key_resilience_and_filtered_status(self):
+        # 1) Fresh timeout must still raise immediately without retry; reused socket timeout recovers once.
+        def reused_slow(_path, _body):
+            if len(srv.calls) == 1:
+                return 200, {"choices": [{"message": {"content": "ok1"}}]}
+            if len(srv.calls) == 2:
+                time.sleep(0.35)
+                return 200, {"choices": [{"message": {"content": "stale"}}]}
+            return 200, {"choices": [{"message": {"content": "ok2"}}]}
+
+        srv = _MockLLMServer(reused_slow)
+        orig_reused_to = sr._KeepAliveClient.REUSED_ATTEMPT_TIMEOUT_SEC
+        try:
+            sr._KeepAliveClient.REUSED_ATTEMPT_TIMEOUT_SEC = 0.15
+            cli = sr._KeepAliveClient(srv.openai_url, timeout=1.2)
+            r1 = cli.post_json({"x": 1}, {})
+            self.assertEqual(r1["choices"][0]["message"]["content"], "ok1")
+            r2 = cli.post_json({"x": 2}, {})
+            self.assertEqual(r2["choices"][0]["message"]["content"], "ok2")
+            self.assertEqual(len(srv.calls), 3)
+            # Idle > IDLE_REFRESH_SEC drops old socket proactively
+            cli._last_ok_at = time.monotonic() - (sr._KeepAliveClient.IDLE_REFRESH_SEC + 1.0)
+            r3 = cli.post_json({"x": 3}, {})
+            self.assertEqual(r3["choices"][0]["message"]["content"], "ok2")
+            cli.close()
+        finally:
+            sr._KeepAliveClient.REUSED_ATTEMPT_TIMEOUT_SEC = orig_reused_to
+            srv.close()
+
+        # 2) Key cmd negative backoff + stale key reuse on refresh failure
+        with tempfile.TemporaryDirectory() as td:
+            cnt_file = pathlib.Path(td) / "count.txt"
+            key_script = pathlib.Path(td) / "key_helper.py"
+            key_script.write_text(
+                "import pathlib, sys\n"
+                f"cf = pathlib.Path({str(cnt_file)!r})\n"
+                "n = int(cf.read_text()) + 1 if cf.exists() else 1\n"
+                "cf.write_text(str(n))\n"
+                "if n == 1:\n"
+                "    print('first-key-123')\n"
+                "else:\n"
+                "    sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            rw_k = sr.SemanticRewriter(
+                mode="cloud",
+                post_rewrite="auto",
+                cloud_url="http://127.0.0.1:1/v1/chat/completions",
+                cloud_model="fast-test",
+                cloud_key_env="OUUUTPUT_TEST_NONEXISTENT_KEY_ENV_999",
+                cloud_key_cmd=f'"{sys.executable}" "{key_script}"',
+            )
+            try:
+                k1 = rw_k._resolve_cloud_key()
+                self.assertEqual(k1, "first-key-123")
+                # Force stale cache (> 300s) -> fails on run 2 -> enters 5s backoff & reuses stale key
+                with rw_k._lock:
+                    rw_k._cloud_key_fetched_at = time.monotonic() - 320.0
+                k2 = rw_k._resolve_cloud_key()
+                self.assertEqual(k2, "first-key-123")
+                # Call again immediately -> backoff avoids spawning key_cmd a 3rd time
+                k3 = rw_k._resolve_cloud_key()
+                self.assertEqual(k3, "first-key-123")
+                self.assertEqual(int(cnt_file.read_text()), 2)
+            finally:
+                rw_k.close()
+
+            # 3) OUUUTPUT_LLAMA_SERVER overrides local server discovery
+            fake_srv = pathlib.Path(td) / "llama-server.exe"
+            fake_srv.write_bytes(b"")
+            old_env = os.environ.get("OUUUTPUT_LLAMA_SERVER")
+            try:
+                os.environ["OUUUTPUT_LLAMA_SERVER"] = str(fake_srv)
+                _, resolved_srv = sr.find_local_paths()
+                self.assertEqual(resolved_srv, str(fake_srv))
+            finally:
+                if old_env is None:
+                    os.environ.pop("OUUUTPUT_LLAMA_SERVER", None)
+                else:
+                    os.environ["OUUUTPUT_LLAMA_SERVER"] = old_env
+
+        # 4) _run_post_rewrite distinguishes "filtered" vs "unchanged"
+        mode_resp = ["hallucinate"]
+
+        def filter_handle(_path, body):
+            text = body["messages"][-1]["content"]
+            if mode_resp[0] == "hallucinate":
+                return 200, {"choices": [{"message": {"content": "我完全改写成了一句毫不相干的话"}}]}
+            return 200, {"choices": [{"message": {"content": text}}]}
+
+        srv2 = _MockLLMServer(filter_handle)
+        res2: list[dict] = []
+        ev2 = threading.Event()
+        rw2 = sr.SemanticRewriter(
+            mode="cloud",
+            post_rewrite="auto",
+            cloud_url=srv2.openai_url,
+            cloud_model="fast-test",
+            cloud_api_key="test-token",
+            on_post_rewrite=lambda o: (res2.append(o), ev2.set()),
+        )
+        try:
+            rw2.enqueue_post_rewrite(101, "今天测试本地识别结果。", ctx_key="0x1:1:Edit")
+            self.assertTrue(ev2.wait(timeout=1.5))
+            self.assertEqual(res2[-1]["status"], "filtered")
+            self.assertFalse(res2[-1]["changed"])
+
+            ev2.clear()
+            mode_resp[0] = "same"
+            rw2.enqueue_post_rewrite(102, "今天测试本地识别结果。", ctx_key="0x1:1:Edit")
+            self.assertTrue(ev2.wait(timeout=1.5))
+            self.assertEqual(res2[-1]["status"], "unchanged")
+            self.assertFalse(res2[-1]["changed"])
+        finally:
+            rw2.close()
+            srv2.close()
 
 
 if __name__ == "__main__":

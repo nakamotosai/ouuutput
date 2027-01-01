@@ -418,10 +418,12 @@ where
         })
         .unwrap_or(PreflightOutcome::Abort)
 }
+type RepairProgressCb = Box<dyn Fn(bool, &str) + Send + Sync>;
+
 #[derive(Clone)]
 struct PreflightHooks {
     recheck: Arc<dyn Fn() -> EnvCheck + Send + Sync>,
-    repair: Arc<dyn Fn(Box<dyn Fn(bool, &str) + Send + Sync>) -> EnvCheck + Send + Sync>,
+    repair: Arc<dyn Fn(RepairProgressCb) -> EnvCheck + Send + Sync>,
 }
 
 // ------------------------------------------------------------------ Win32 FFI
@@ -1743,6 +1745,7 @@ fn rgba(r: u8, g: u8, b: u8, a: f32) -> windows::Win32::Graphics::Direct2D::Comm
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn draw_text(
     target: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
     dw: &windows::Win32::Graphics::DirectWrite::IDWriteFactory,
@@ -1806,6 +1809,7 @@ unsafe fn draw_text(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn draw_halo_swatch(
     target: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
     cx: f32,
@@ -2321,8 +2325,7 @@ fn handle_action(hwnd: isize, act: ObAction, hooks: Option<PreflightHooks>) {
             if let Some(h) = hooks {
                 set_repair_status(true, "正在补齐缺失依赖 / 模型，请稍候…");
                 std::thread::spawn(move || {
-                    let progress: Box<dyn Fn(bool, &str) + Send + Sync> =
-                        Box::new(|running, msg| set_repair_status(running, msg));
+                    let progress: RepairProgressCb = Box::new(set_repair_status);
                     let rep = (h.repair)(progress);
                     set_env_check(rep);
                 });

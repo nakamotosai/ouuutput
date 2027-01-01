@@ -20,11 +20,11 @@
 
 - 按住热键说话时，流式识别、改口与临时标点变化全部在置顶悬浮 HUD 中实时呈现，同时背景的流光光晕（`halo`）/ 声波（`orb`）/ 白环（`ring`）动画持续运行，不向目标窗口发送任何退格或半成品文字。
 - 松手并完成尾音识别后，若焦点仍在按下热键时的原窗口且期间未检测到用户的物理按键或鼠标点击，直接通过目标窗口对应通道（`SendInput` 或 `PostMessage(WM_CHAR)`）一次性投递整句终稿。
-- **贴后云端改写（`post_rewrite = auto`，仅在 `rewrite_mode = cloud` 且默认 HUD 模式生效）**：按住期间只运行本地改写（琥珀黄），松手瞬间直投本地稿，随后在 `post_rewrite_window_ms`（默认 3000 ms）内异步请求云端快模型并返回：
+- **贴后云端改写（`post_rewrite = auto`，仅在 `rewrite_mode = cloud` 且默认 HUD 模式生效）**：按住期间只运行本地改写（琥珀黄），松手瞬间直投本地稿，随后在 `post_rewrite_window_ms`（默认 4000 ms，后台 HTTP 超时 3.0s）内异步请求云端快模型并返回；补丁成功后托盘「还原改写」按钮高亮，点击可按 Tier 1/Tier 2 护栏恢复改写前原文并取消待提交 `pending_learn`：
   - **Tier 1**（原生 Unicode `Edit` / `RichEdit`）：`EM_SETSEL` / `EM_REPLACESEL` 精准替换并通过全串读回核验（长度、前缀、替换片与后缀）。
-  - **Tier 2**（微信、Chrome/Edge/Firefox/Arc/Brave 等浏览器、Electron、Qt 及普通桌面应用）：公共前缀剪枝后在 `post_rewrite_max_bs`（默认 18）与 `post_rewrite_max_ratio`（默认 0.60）预算门控内退格补写，受焦点、物理输入代际与热键代际硬门控；写前护栏取消（`CancelledBeforeWrite`）不误伤内存恢复稿与撤回槽位。
+  - **Tier 2**（微信、Chrome/Edge/Firefox/Arc/Brave 等浏览器、Electron、Qt 及普通桌面应用）：公共前缀剪枝后在 `post_rewrite_max_bs`（默认 24；还原改写允许 `+8` 缓冲）与 `post_rewrite_max_ratio`（默认 0.60；还原允许 `+0.15` 缓冲）预算门控内退格补写，受焦点、物理输入代际与热键代际硬门控；写前护栏取消（`CancelledBeforeWrite`）不误伤内存恢复稿与撤回槽位。
   - **Tier 3**（仅终端类进程 `DEFAULT_TERMINAL_EXES`、非退格通道、空或提权进程名、只读/ANSI 控件，或运行期护栏命中）：静默回退悬浮 HUD 珊瑚红建议并留存托盘可复制恢复稿。
-- **隐私应用零留痕保护**：密码框（`ES_PASSWORD`）与 `post_rewrite_private` 名单应用（配置非空且目标进程名无法识别时 Fail-Closed 视为敏感窗口）严禁发起云端请求，日志自动脱敏为 `[sensitive redacted]` 且不留存内存恢复稿、剪贴板兜底、上下文历史与语料。
+- **隐私应用零留痕保护**：密码框（`ES_PASSWORD`）与 `post_rewrite_private` 名单应用（显式留空则清空；显式填写非空名单时 `post_rewrite_strict_private` 默认随之开启，除非显式设 `false`；设为 `post_rewrite_strict_private = true` 时目标进程名无法读取也 Fail-Closed 视为敏感窗口）严禁发起云端请求，日志自动脱敏为 `[sensitive redacted]` 且不留存内存恢复稿、剪贴板兜底、上下文历史与语料。
 - **不再使用跨进程 UI Automation（UIA）核验光标或正文**：彻底避免微信、终端、浏览器、Electron 等不暴露 UIA 光标的软件被误判拒写，以及跨进程 UIA COM/ALPC 等待拖死听写线程导致快捷键无响应的问题。
 - 前导空格探测（`caretctx`）仅对标准 Edit / RichEdit 控件发送带 `30ms` 超时（`SMTO_ABORTIFHUNG`）的窗口消息，单次超时即退回「未知」。左侧已有空白或行首不补；未知时尊重前置开关。按句绑定同一控件，不通过 UIA 猜测其他输入框。相邻分段按绑定句柄和物理输入代数去重，绝不把上个窗口的空格沿用到另一窗口。
 - 过滤控制字符（禁止注入回车、换行、Tab、行分隔符）及超长异常文本（上限 8192 UTF-16 码元），绝不代按发送键。

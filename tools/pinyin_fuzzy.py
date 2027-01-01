@@ -172,27 +172,36 @@ def _phrase_matches(window: str, target: str, target_fuz: tuple[str, ...]) -> bo
     if len(window) != n:
         return False
     if n == 2:
-        # 2-char phrases require exact tone-free pinyin match on primary/known reading
-        # to avoid false swaps on unrelated two-syllable words.
+        # 2-char phrases require tone-free pinyin match on common readings
+        # (top 2 on input window, top 3 on explicit target) so rare polyphones do not drift.
         for wc, tc in zip(window, target):
-            wp = {strict_fuzzy(p) for p in char_pinyins(wc)}
-            tp = {strict_fuzzy(p) for p in char_pinyins(tc)}
+            wp = {strict_fuzzy(p) for p in char_pinyins(wc)[:2]}
+            tp = {strict_fuzzy(p) for p in char_pinyins(tc)[:3]}
             if not wp or not tp or not (wp & tp):
                 return False
         # Require at least one exact raw tone-free match too so fuzzy double-drift cannot fire.
         exact_hits = sum(
-            bool(set(char_pinyins(wc)) & set(char_pinyins(tc)))
+            bool(set(char_pinyins(wc)[:2]) & set(char_pinyins(tc)[:3]))
             for wc, tc in zip(window, target)
         )
         return exact_hits >= 1
-    # Length >= 3: every char must match strict_fuzzy, or allow limited near-edits
-    # (1 for 3-char terms, up to 2 for >=4-char terms with >=2 strict_fuzzy anchors)
-    # so multi-char ASR slips like 运营收入法 -> 语音输入法 still match.
-    near_budget = 2 if n >= 4 else 1
+    # Length == 3: require strict_fuzzy match on every char using common readings ([:2])
+    # with zero near-edits (prevents e.g. 都是差 -> 提示词 via rare polyphone + near drift).
+    # Length >= 4: allow limited near-edits (1 for 4-char, 2 for >=5-char) while keeping
+    # >= 3 strict_fuzzy anchors so multi-char ASR slips like 运营收入法 -> 语音输入法 still match.
+    if n == 3:
+        near_budget = 0
+        min_strict = 3
+    elif n == 4:
+        near_budget = 1
+        min_strict = 3
+    else:
+        near_budget = 2
+        min_strict = 3
     near_used = 0
     for wc, tc, tf in zip(window, target, target_fuz):
-        wp = char_pinyins(wc)
-        tp = char_pinyins(tc)
+        wp = char_pinyins(wc)[:2]
+        tp = char_pinyins(tc)[:2]
         if not wp or not tp:
             return False
         wf = {strict_fuzzy(p) for p in wp}
@@ -205,7 +214,7 @@ def _phrase_matches(window: str, target: str, target_fuz: tuple[str, ...]) -> bo
             near_used += 1
             continue
         return False
-    return (n - near_used) >= 2
+    return (n - near_used) >= min_strict
 
 
 def compile_fuzzy_hotwords(targets: tuple[str, ...] | list[str]) -> tuple[tuple[str, tuple[str, ...]], ...]:

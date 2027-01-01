@@ -194,7 +194,7 @@ fn env_num(key: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-/// 单声道 16bit PCM wav 由 `crate::wav::write_pcm16_mono` 负责(不在这里再写一份)。
+// 单声道 16bit PCM wav 由 `crate::wav::write_pcm16_mono` 负责(不在这里再写一份)。
 
 fn append_index(dir: &Path, row: &serde_json::Value) {
     let path = dir.join("index.jsonl");
@@ -319,13 +319,13 @@ mod tests {
         let d = tmp("armed");
         let mut c = Corpus::new(d.clone(), "20260101-000000".into());
         c.enabled = true;
-        c.push(&vec![7i16; 100]); // 还没 begin
+        c.push(&[7i16; 100]); // 还没 begin
         assert!(c.finish(serde_json::json!({})).is_none(), "没有句子的帧不该落盘");
         c.begin();
-        c.push(&vec![9i16; 100]);
+        c.push(&[9i16; 100]);
         assert!(c.finish(serde_json::json!({ "text": "甲" })).is_some());
         // 写完之后继续来帧(下一句的尾巴)不许再被收集
-        c.push(&vec![11i16; 100]);
+        c.push(&[11i16; 100]);
         assert!(c.finish(serde_json::json!({})).is_none(), "写完了就不该再有第二份");
     }
 }

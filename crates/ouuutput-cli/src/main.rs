@@ -6630,10 +6630,30 @@ mod revision_tests {
         assert_eq!(hi, "流式输出");
     }
 
+    fn headless_cfg_args() -> Vec<String> {
+        let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let script = crate_dir
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(&crate_dir)
+            .join("tools")
+            .join("asr_sidecar.py");
+        vec![
+            "--model-dir".into(),
+            crate_dir.display().to_string(),
+            "--no-punct".into(),
+            "--script".into(),
+            script.display().to_string(),
+            "--python".into(),
+            "python".into(),
+        ]
+    }
+
     #[test]
     fn post_rewrite_cfg_effective_mode_and_asr_args() {
         let st = Settings::default();
-        let cli: Vec<String> = vec![
+        let mut cli = headless_cfg_args();
+        cli.extend([
             "--rewrite-mode".into(),
             "cloud".into(),
             "--rewrite-cloud-url".into(),
@@ -6644,7 +6664,7 @@ mod revision_tests {
             "auto".into(),
             "--post-rewrite-window-ms".into(),
             "99999".into(),
-        ];
+        ]);
         let a = Args { cli: &cli, st: &st };
         let c = cfg(&a).expect("cfg should build");
         assert!(c.cloud_ready());
@@ -6675,8 +6695,8 @@ mod revision_tests {
         assert!(!handle_msg(m, &mut w, &ui(false)));
 
         let st = Settings::default();
-        let empty: Vec<String> = Vec::new();
-        let a = Args { cli: &empty, st: &st };
+        let cli = headless_cfg_args();
+        let a = Args { cli: &cli, st: &st };
         let opts = RunOpts {
             cfg: cfg(&a).expect("default cfg"),
             device: None,

@@ -214,7 +214,7 @@ fn halo_new_palettes_and_spread_presets_render_distinctly() {
         paint_halo_with_time(cyber.as_mut_ptr(), sw, sh, 1.0, 1.5);
     }
     // 赛博霓虹应在边缘呈现出高饱和品红/青色像素，且不能发黑或全零
-    let non_zero_compact = cyber.chunks_exact(4).filter(|p| p[3] > 12).count();
+    let non_zero_compact = cyber.as_chunks::<4>().0.iter().filter(|p| p[3] > 12).count();
     assert!(non_zero_compact > 2000, "赛博霓虹渲染面积过小: {non_zero_compact}");
 
     let mut wide = vec![0u8; (sw * sh * 4) as usize];
@@ -226,7 +226,7 @@ fn halo_new_palettes_and_spread_presets_render_distinctly() {
     unsafe {
         paint_halo_with_time(wide.as_mut_ptr(), sw, sh, 1.0, 1.5);
     }
-    let non_zero_wide = wide.chunks_exact(4).filter(|p| p[3] > 12).count();
+    let non_zero_wide = wide.as_chunks::<4>().0.iter().filter(|p| p[3] > 12).count();
     assert!(
         non_zero_wide > non_zero_compact,
         "宽广范围({non_zero_wide})应显著大于紧凑范围({non_zero_compact})"
@@ -367,8 +367,8 @@ fn orb_silk_wave_naked_premultiplied_and_palette_sensitive() {
             1.0,
         );
     }
-    let sum_g_em: u64 = emerald_buf.chunks_exact(4).map(|p| p[1] as u64).sum();
-    let sum_r_em: u64 = emerald_buf.chunks_exact(4).map(|p| p[2] as u64).sum();
+    let sum_g_em: u64 = emerald_buf.as_chunks::<4>().0.iter().map(|p| p[1] as u64).sum();
+    let sum_r_em: u64 = emerald_buf.as_chunks::<4>().0.iter().map(|p| p[2] as u64).sum();
     assert!(sum_g_em > sum_r_em, "翡翠幽光波应绿大于红: g={sum_g_em} r={sum_r_em}");
 }
 
@@ -741,12 +741,12 @@ fn set_hud_text_preserves_active_animation_mode() {
 fn blend_premul_over_keeps_background_and_valid_premultiplied_alpha() {
     let mut dst = vec![0u8; 4 * 4 * 4];
     // 背景填充一层半透明紫色流光（预乘 BGRA：b=120, g=30, r=100, a=140）
-    for px in dst.chunks_exact_mut(4) {
+    for px in dst.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&[120, 30, 100, 140]);
     }
     // 2x2 叠加一块半透明暖墨 HUD（预乘 BGRA：b=12, g=14, r=16, a=136）
     let mut src = [0u8; 2 * 2 * 4];
-    for px in src.chunks_exact_mut(4) {
+    for px in src.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&[12, 14, 16, 136]);
     }
     unsafe {

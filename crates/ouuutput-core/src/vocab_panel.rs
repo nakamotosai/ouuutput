@@ -2009,7 +2009,7 @@ fn run(path: PathBuf) -> Result<(), String> {
             hover: None,
             hits: vec![],
         };
-        for i in 0..2 {
+        for (i, slot) in st.edit.iter_mut().enumerate() {
             let e = CreateWindowExW(
                 0,
                 wide("EDIT").as_ptr(),
@@ -2028,7 +2028,7 @@ fn run(path: PathBuf) -> Result<(), String> {
                 DestroyWindow(hwnd);
                 return Err("cannot create edit controls".into());
             }
-            st.edit[i] = e;
+            *slot = e;
             SendMessageW(e, 0xc5, if i == 0 { 64 } else { 4159 }, 0);
             SendMessageW(e, 0xd3, 3, 0);
             let cue = wide(if i == 0 {

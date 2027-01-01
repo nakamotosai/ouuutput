@@ -433,7 +433,7 @@ mod tests {
         }
         // 六个官方和色扇区都必须实实在在出现在不透明像素中
         let mut seen = [false; 6];
-        for px in bgra.chunks_exact(4) {
+        for px in bgra.as_chunks::<4>().0 {
             if px[3] == 255 {
                 let rgb = (px[2], px[1], px[0]);
                 for (i, &c) in COLORS_DARK.iter().enumerate() {
@@ -451,7 +451,7 @@ mod tests {
         let dark = rasterize_mark_bgra(48, true, true, 4);
         let light = rasterize_mark_bgra(48, false, true, 4);
         assert_ne!(dark, light, "dark and light palettes must differ");
-        for px in dark.chunks_exact(4).chain(light.chunks_exact(4)) {
+        for px in dark.as_chunks::<4>().0.iter().chain(light.as_chunks::<4>().0.iter()) {
             let a = px[3];
             assert!(px[0] <= a && px[1] <= a && px[2] <= a, "premul violated: {px:?}");
         }

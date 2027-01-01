@@ -15,6 +15,7 @@
 """
 import os
 import pathlib
+import shutil
 import sys
 import time
 
@@ -50,6 +51,7 @@ def main():
     saved = {k: os.environ.get(k) for k in ENV_KEYS}
     hh = hp = None
     hpid = epid = 0
+    eng_log_dir = None
     try:
         os.environ["OUUUTPUT_SINGLE_NS"] = "ouuutput-keyguard"
         os.environ["OUUUTPUT_DIAG_AUTOSTART"] = "60000"  # 一直"按着",引擎处于活着的钩子状态
@@ -62,11 +64,33 @@ def main():
                 break
             time.sleep(0.2)
         os.environ["OUUUTPUT_DIAG_TARGET_HWND"] = hex(edit)
+        eng_log_dir = REPO / "tmp" / f"engine-keyguard-{os.getpid()}"
+        eng_log_dir.mkdir(parents=True, exist_ok=True)
+        for f in eng_log_dir.glob("ouuutput-*.log"):
+            f.unlink()
         hp, _pt, epid = hdesk.launch(
-            str(OUUUTPUT), "run --hotkey rightctrl --no-tray --no-overlay --dry-run", DESKTOP)
+            str(OUUUTPUT),
+            f'run --hotkey rightctrl --no-tray --no-overlay --dry-run --log-dir "{eng_log_dir}"',
+            DESKTOP,
+        )
         # ⚠️ 看门狗是**父进程退出之后**才写日志的(它整个存在意义就在那一刻),
-        # 所以这里只能等引擎自己就绪,不能等日志 —— 先去等日志就是鸡生蛋。
-        time.sleep(10)
+        # 所以这里等引擎真正进入「第 1 句 开始采集」（侧车就绪 + 钩子/看门狗已装 + 热键已按下），
+        # 既不误伤冷启动慢（>10s）的情况，也不等看门狗日志造成鸡生蛋。
+        started_hook = False
+        t0 = time.time()
+        while time.time() - t0 < 35:
+            logs = sorted(eng_log_dir.glob("ouuutput-*.log"))
+            if logs:
+                body = logs[-1].read_text(encoding="utf-8", errors="replace")
+                if "开始采集" in body:
+                    started_hook = True
+                    break
+            time.sleep(0.3)
+        if not started_hook:
+            time.sleep(1.0)
+        else:
+            # 给 spawn_key_guard 拉起的看门狗一点时间完成 OpenFileMappingW 持柄
+            time.sleep(0.8)
         hp_before = [ln for ln in guard_lines() if ln.startswith(f"parent={epid} ")]
         # A. 硬杀(不给任何清理机会)
         hdesk.terminate(epid)
@@ -116,6 +140,8 @@ def main():
             hdesk.close(hp)
         if hh:
             hdesk.close(hh)
+        if eng_log_dir is not None:
+            shutil.rmtree(eng_log_dir, ignore_errors=True)
         hdesk.close(d)
         for k, v in saved.items():
             if v is None:

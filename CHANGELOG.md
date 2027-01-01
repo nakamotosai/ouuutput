@@ -7,6 +7,16 @@
 
 ## [Unreleased]
 
+## [0.4.16] - 2027-01-02
+
+### Fixed
+
+- **彻底修复 `Chrome_WidgetWin_1` / 电子应用 / 浏览器上 Tier 2 贴后云端改写乱序、错字重打与句尾丢字**：`crates/ouuutput-core/src/inject.rs` 将 `KeyMode::WmChar` 通道的 `post_chars_checked` 与 `post_backspace_checked` 从异步 `PostMessageW` 全面切换为同步顺序投递 `SendMessageTimeoutW(..., SMTO_ABORTIFHUNG, 250ms, ...)`，并补齐 `VK_BACK` 标准按键 `lParam`（按下 `0x000E0001` / 抬起 `0xC00E0001`，重复计数 `1`、扫描码 `0x0E`、状态转换位）。原异步 `PostMessageW` 队列叠加 `40ms` 等待会导致 Chromium/Electron 在 `VK_BACK` 尚未执行完时提前消费替换 `WM_CHAR`，触发「保留错字 + 插入新字 + 结尾被剩余退格吃掉」（如实测 `post_id=3` `bs=20 ins=20`）。新增 `class_needs_backspace_settle`，仅对 `Qt*` 窗口保留退格后 `15ms` 沉淀，移除其余窗口无谓的 `40ms` 睡眠窗口以降低写中途被物理输入打断触发 `Uncertain` 的概率。
+
+### Tests
+
+- 新增真实 Chromium（`msedge.exe` `Chrome_WidgetWin_1`）独立桌面 E2E 回归套件 `tools/test_chromium_post_rewrite.py`（覆盖 ProseMirror `MutationObserver` 连续 3 次 `bs=20, ins=20`、JS 主线程卡顿争用、中英混排改写 + 一键还原与 `<textarea>` 句首替换），并在 `tools/test_post_rewrite_e2e.py` 增补 `bs=20, ins=20` 与中英混排还原用例；在 `inject.rs` 增补 `class_needs_backspace_settle_only_for_qt` 与 `vk_back_lparam_encoding_matches_win32_spec` 单测。
+
 ## [0.4.15] - 2027-01-02
 
 ### Fixed

@@ -252,10 +252,10 @@ pub(super) fn revert_last_rewrite(
             }
             let res = match r.mode {
                 inject::KeyMode::Keys => inject::send_replace_keys(
-                    r.hwnd, cur_user_ep, r.key_epoch, bs, inserted,
+                    r.hwnd, cur_user_ep, r.key_epoch, r.trigger_epoch, bs, inserted,
                 ),
                 inject::KeyMode::WmChar(h) => inject::post_replace_wmchar(
-                    h, cur_user_ep, r.key_epoch, bs, inserted,
+                    h, cur_user_ep, r.key_epoch, r.trigger_epoch, bs, inserted,
                 ),
                 _ => inject::PostPatchOutcome::CancelledBeforeWrite,
             };
@@ -595,6 +595,7 @@ pub(super) fn apply_post_rewrite(
                     pending.hwnd,
                     pending.user_epoch,
                     pending.key_epoch,
+                    pending.trigger_epoch,
                     bs,
                     inserted,
                 ),
@@ -602,6 +603,7 @@ pub(super) fn apply_post_rewrite(
                     h,
                     pending.user_epoch,
                     pending.key_epoch,
+                    pending.trigger_epoch,
                     bs,
                     inserted,
                 ),

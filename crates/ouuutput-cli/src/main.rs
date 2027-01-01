@@ -681,7 +681,7 @@ struct Cfg {
     fix_case: bool,
     /// 上屏方式策略(`ime_wmchar`):auto(默认)| on | off | nostream | pebrel | tsf。
     /// 目标窗口挂着输入法时,注入的字母会被输入法吃掉(中文不受影响),这时改用
-    /// PostMessage(WM_CHAR) 绕开键盘那条链;`pebrel` 则完全不发按键,把整句放进
+    /// 窗口消息通道(`SendMessageTimeout(WM_CHAR)`)绕开键盘那条链;`pebrel` 则完全不发按键,把整句放进
     /// Pebrel 自己的组合态缓冲层;`tsf` 则经命名管道交给目标进程里的 TSF 薄壳
     /// (唯一能打进管理员权限窗口的通道)。见 `ouuutput_core::inject::decide_key_mode`。
     ime_wmchar: String,
@@ -1828,7 +1828,7 @@ fn notify_writer(o: &RunOpts, text: &str) {
 }
 
 fn needs_prefix(enabled: bool, left: caretctx::LeftContext, previous_gap: bool) -> bool {
-    // PostMessage may still be queued when an endpoint immediately rebinds.
+    // Message-channel delivery can still be settling when an endpoint immediately rebinds.
     // The separator just dispatched to that same input epoch takes precedence.
     enabled && !previous_gap && left.wants_leading_space()
 }

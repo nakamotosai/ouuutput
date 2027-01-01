@@ -99,15 +99,16 @@ pub fn backspace(n: usize) -> Result<()> {
 //
 // 输入法的状态读不到也改不了:跨进程 `ImmGetContext(目标窗口)` 返回 NULL;
 // 用 `WM_INPUTLANGCHANGEREQUEST` 把窗口切到别的键盘布局、或者改 IMM32 的
-// open/conversion 状态,输入法照样把字母收走。所以对这类窗口改走
-// **PostMessage(WM_CHAR)**:消息不经过键盘那条链,输入法看不到,
+// open/conversion 状态,输入法照样把字母收走。所以对这类窗口改走窗口消息通道
+// (`WM_CHAR` + 退格):消息不经过键盘那条链,输入法看不到,
 // 实测在经典文本控件上「无焦点也能完整落字 + 退格照常」。
+// (2027-01-02 起由 `PostMessageW` 改用 `SendMessageTimeoutW`,彻底消除异步队列重排。)
 //
 // 2026-10-30 补:Qt 窗口是同一类现场(`class_needs_message_channel` 的 `qt*`),
 // 微信 4.x = `Weixin.exe` / `Qt51514QWindowIcon` 实测:
 //   SendInput 的 `helloTOKENabc` → 输入框**一个字符都没有**(字母全进了水杉输入法的
 //   候选面板,用户截图里就是「O'K → 哦*/欧*/噢*」);剪贴板读回是空的。
-//   同一窗口 `PostMessage(WM_CHAR)` → 逐字落地 `helloTOKENabc`;
+//   同一窗口同步投递 `WM_CHAR` → 逐字落地 `helloTOKENabc`;
 //   `WM_KEYDOWN/UP VK_BACK` ×3 → `helloTOKEN`(退格认);中文混英文也一字不差。
 //
 // 2026-11-01 改:`auto` 从此**只看「目标线程挂不挂输入法」**,不再要求窗口类名落在
@@ -121,8 +122,8 @@ pub fn backspace(n: usize) -> Result<()> {
 pub enum KeyMode {
     /// SendInput + KEYEVENTF_UNICODE(默认路径,绝大多数窗口都对)
     Keys,
-    /// 走窗口消息、**照常流式**:字符用 PostMessage(WM_CHAR),退格用
-    /// PostMessage(WM_KEYDOWN/UP, VK_BACK)。同一个消息队列,先后顺序天然一致。
+    /// 走窗口消息、**照常流式**:字符用 `SendMessageTimeout(WM_CHAR)` 同步投递,退格用
+    /// `SendMessageTimeout(WM_KEYDOWN/UP, VK_BACK)`(经典 `Edit` 用 `WM_CHAR(0x08)`),逐条等窗口过程处理完再发下一条,避免 Chromium/Electron 对 `PostMessage` 重排。
     WmChar(isize),
     /// 走窗口消息、**整句一次投递**(不流式):给「连消息里的退格都不认」的程序兜底。
     /// 代价是松手才出字,但没有退格就不存在「记账 vs 屏幕」的偏差。
@@ -862,6 +863,7 @@ pub fn send_replace_keys(
     hwnd: isize,
     user_epoch: u64,
     key_epoch: u64,
+    trigger_epoch: u64,
     bs: usize,
     insert: &str,
 ) -> PostPatchOutcome {
@@ -869,6 +871,7 @@ pub fn send_replace_keys(
         || focused_window() != hwnd
         || crate::hotkey::user_epoch() != user_epoch
         || crate::hotkey::key_epoch() != key_epoch
+        || crate::hotkey::trigger_epoch() != trigger_epoch
         || modifiers_down()
     {
         return PostPatchOutcome::CancelledBeforeWrite;
@@ -880,11 +883,12 @@ pub fn send_replace_keys(
     }
 }
 
-/// Tier 2 `KeyMode::WmChar` 原地替换（复用 `post_backspace` 内置的单次 40ms 沉淀，绝不额外多睡）。
+/// Tier 2 `KeyMode::WmChar` 原地替换：全链路经 `SendMessageTimeoutW` 同步顺序投递，消除异步队列重排；仅 Qt 窗口在退格后留 15ms 沉淀。
 pub fn post_replace_wmchar(
     hwnd: isize,
     user_epoch: u64,
     key_epoch: u64,
+    trigger_epoch: u64,
     bs: usize,
     insert: &str,
 ) -> PostPatchOutcome {
@@ -892,20 +896,37 @@ pub fn post_replace_wmchar(
         || focused_window() != hwnd
         || crate::hotkey::user_epoch() != user_epoch
         || crate::hotkey::key_epoch() != key_epoch
+        || crate::hotkey::trigger_epoch() != trigger_epoch
         || modifiers_down()
     {
         return PostPatchOutcome::CancelledBeforeWrite;
     }
     let mut wrote_any = false;
     if bs > 0 {
-        match post_backspace_checked(hwnd, bs, Some(user_epoch), Some(key_epoch), true, &mut wrote_any) {
+        match post_backspace_checked(
+            hwnd,
+            bs,
+            Some(user_epoch),
+            Some(key_epoch),
+            Some(trigger_epoch),
+            true,
+            &mut wrote_any,
+        ) {
             Ok(()) => {}
             Err(_) if !wrote_any => return PostPatchOutcome::CancelledBeforeWrite,
             Err(_) => return PostPatchOutcome::Uncertain,
         }
     }
     if !insert.is_empty() {
-        match post_chars_checked(hwnd, insert, user_epoch, Some(key_epoch), true, &mut wrote_any) {
+        match post_chars_checked(
+            hwnd,
+            insert,
+            user_epoch,
+            Some(key_epoch),
+            Some(trigger_epoch),
+            true,
+            &mut wrote_any,
+        ) {
             Ok(()) => {}
             Err(_) if !wrote_any => return PostPatchOutcome::CancelledBeforeWrite,
             Err(_) => return PostPatchOutcome::Uncertain,
@@ -937,8 +958,8 @@ pub fn format_injection(prefix: &str, trailing_space: bool, target: &str, final_
 /// 按当前方式打一段文本。
 ///
 /// WM_CHAR 模式下**整段都走消息**:不能一半走消息、一半走键盘。
-/// 这两条通道在系统里的处理时机不一样(SendInput 要过输入子系统,PostMessage 直接进
-/// 消息队列),混着发**先后顺序不保证** —— 真机上表现为字母插到汉字中间
+/// 这两条通道在系统里的处理时机不一样(SendInput 要过输入子系统,窗口消息直达
+/// 目标 WndProc),混着发**先后顺序不保证** —— 真机上表现为字母插到汉字中间
 /// (`说到TOKEN` 变成 `说TO到 说TOKE到N`)。所以选定一条路就一条路走到底。
 pub(crate) fn type_text_with(mode: KeyMode, s: &str, hwnd: isize, epoch: u64) -> Result<()> {
     match mode {
@@ -996,11 +1017,63 @@ pub fn class_backspace_as_char(class: &str) -> bool {
     c.contains("edit")
 }
 
+/// Qt 窗口（`Qt5*` / `Qt6*`）在退格后需要短沉淀，否则紧随其后的首字可能被丢掉。
+pub fn class_needs_backspace_settle(class: &str) -> bool {
+    class.trim().to_ascii_lowercase().starts_with("qt")
+}
+
+const VK_BACK_DOWN_LPARAM: isize = 1 | (0x0E << 16);
+const VK_BACK_UP_LPARAM: isize = (1u32 | (0x0E << 16) | (1u32 << 30) | (1u32 << 31)) as isize;
+#[cfg(windows)]
+const WMCHAR_MSG_TIMEOUT_MS: u32 = 250;
+#[cfg(windows)]
+const WMCHAR_QT_BACKSPACE_SETTLE: std::time::Duration = std::time::Duration::from_millis(15);
+
+#[cfg(windows)]
+fn send_window_msg(hwnd: isize, msg: u32, wparam: usize, lparam: isize, what: &str) -> Result<()> {
+    const SMTO_ABORTIFHUNG: u32 = 0x0002;
+    let mut out: usize = 0;
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            msg,
+            wparam,
+            lparam,
+            SMTO_ABORTIFHUNG,
+            WMCHAR_MSG_TIMEOUT_MS,
+            &mut out,
+        )
+    };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        let alive = unsafe { IsWindow(hwnd) } != 0;
+        anyhow::bail!(
+            "SendMessageTimeout({what}) 失败:窗口句柄 {hwnd:#x} win32_err={err} 句柄有效={alive}"
+        );
+    }
+    Ok(())
+}
+
 /// Stop dispatch if the user changes the input target mid-string.
 #[cfg(windows)]
 fn post_chars(hwnd: isize, s: &str, epoch: u64) -> Result<()> {
     let mut wrote = false;
-    post_chars_checked(hwnd, s, epoch, None, false, &mut wrote)
+    post_chars_checked(hwnd, s, epoch, None, None, false, &mut wrote)
+}
+
+#[cfg(windows)]
+fn msg_guard_ok(
+    hwnd: isize,
+    epoch: Option<u64>,
+    key_ep: Option<u64>,
+    trigger_ep: Option<u64>,
+    check_mods: bool,
+) -> bool {
+    let user_ok = epoch.is_none_or(|ep| crate::hotkey::user_epoch() == ep);
+    let key_ok = key_ep.is_none_or(|ke| crate::hotkey::key_epoch() == ke);
+    let trig_ok = trigger_ep.is_none_or(|te| crate::hotkey::trigger_epoch() == te);
+    let mods_ok = !check_mods || !modifiers_down();
+    user_ok && key_ok && trig_ok && mods_ok && focused_window() == hwnd
 }
 
 #[cfg(windows)]
@@ -1009,6 +1082,7 @@ fn post_chars_checked(
     s: &str,
     epoch: u64,
     key_ep: Option<u64>,
+    trigger_ep: Option<u64>,
     check_mods: bool,
     wrote_any: &mut bool,
 ) -> Result<()> {
@@ -1016,22 +1090,17 @@ fn post_chars_checked(
     if hwnd == 0 {
         return Ok(());
     }
-    for unit in s.encode_utf16() {
-        let key_ok = key_ep.is_none_or(|ke| crate::hotkey::key_epoch() == ke);
-        let mods_ok = !check_mods || !modifiers_down();
+    let mut unit_buf = [0u16; 2];
+    for ch in s.chars() {
         anyhow::ensure!(
-            crate::hotkey::user_epoch() == epoch && key_ok && mods_ok && focused_window() == hwnd,
+            msg_guard_ok(hwnd, Some(epoch), key_ep, trigger_ep, check_mods),
             "输入状态已改变，停止发送消息"
         );
         *wrote_any = true;
-        let ok = unsafe { PostMessageW(hwnd, WM_CHAR, unit as usize, 0) };
-        if ok == 0 {
-            let err = unsafe { GetLastError() };
-            let alive = unsafe { IsWindow(hwnd) } != 0;
-            anyhow::bail!(
-                "PostMessage(WM_CHAR) 失败:窗口句柄 {hwnd:#x} win32_err={err} 句柄有效={alive} 字符={:?}",
-                char::from_u32(unit as u32)
-            );
+        // Keep UTF-16 surrogate pairs together so a mid-string interruption never leaves an orphan high surrogate.
+        for unit in ch.encode_utf16(&mut unit_buf) {
+            send_window_msg(hwnd, WM_CHAR, *unit as usize, 0, "WM_CHAR")
+                .map_err(|e| anyhow::anyhow!("{e} 字符={ch:?}"))?;
         }
     }
     Ok(())
@@ -1048,6 +1117,7 @@ fn post_chars_checked(
     _s: &str,
     _epoch: u64,
     _key_ep: Option<u64>,
+    _trigger_ep: Option<u64>,
     _check_mods: bool,
     _wrote_any: &mut bool,
 ) -> Result<()> {
@@ -1057,7 +1127,7 @@ fn post_chars_checked(
 #[cfg(windows)]
 fn post_backspace(hwnd: isize, n: usize, epoch: Option<u64>) -> Result<()> {
     let mut wrote = false;
-    post_backspace_checked(hwnd, n, epoch, None, false, &mut wrote)
+    post_backspace_checked(hwnd, n, epoch, None, None, false, &mut wrote)
 }
 
 #[cfg(windows)]
@@ -1066,6 +1136,7 @@ fn post_backspace_checked(
     n: usize,
     epoch: Option<u64>,
     key_ep: Option<u64>,
+    trigger_ep: Option<u64>,
     check_mods: bool,
     wrote_any: &mut bool,
 ) -> Result<()> {
@@ -1075,33 +1146,43 @@ fn post_backspace_checked(
     if hwnd == 0 || n == 0 {
         return Ok(());
     }
-    let as_char = class_backspace_as_char(&target::class_name(hwnd));
+    let cls = target::class_name(hwnd);
+    let as_char = class_backspace_as_char(&cls);
+    let qt_settle = !as_char && class_needs_backspace_settle(&cls);
     for _ in 0..n {
-        let key_ok = key_ep.is_none_or(|ke| crate::hotkey::key_epoch() == ke);
-        let mods_ok = !check_mods || !modifiers_down();
-        if let Some(ep) = epoch {
-            anyhow::ensure!(
-                crate::hotkey::user_epoch() == ep && key_ok && mods_ok && focused_window() == hwnd,
-                "输入状态已改变，停止发送退格"
-            );
+        let msg = if epoch.is_some() {
+            "输入状态已改变，停止发送退格"
         } else {
-            anyhow::ensure!(key_ok && mods_ok && focused_window() == hwnd, "焦点已改变，停止发送退格");
-        }
-        *wrote_any = true;
-        let ok = if as_char {
-            unsafe { PostMessageW(hwnd, WM_CHAR, VK_BACK as usize, 0) }
-        } else {
-            let down = unsafe { PostMessageW(hwnd, WM_KEYDOWN, VK_BACK as usize, 0) };
-            let up = unsafe { PostMessageW(hwnd, WM_KEYUP, VK_BACK as usize, 0) };
-            if down != 0 && up != 0 { 1 } else { 0 }
+            "焦点已改变，停止发送退格"
         };
-        if ok == 0 {
-            let err = unsafe { GetLastError() };
-            anyhow::bail!("PostMessage(VK_BACK) 失败:窗口句柄 {hwnd:#x} win32_err={err}");
+        anyhow::ensure!(
+            msg_guard_ok(hwnd, epoch, key_ep, trigger_ep, check_mods),
+            "{msg}"
+        );
+        *wrote_any = true;
+        if as_char {
+            send_window_msg(hwnd, WM_CHAR, VK_BACK as usize, 0, "WM_CHAR/VK_BACK")?;
+        } else {
+            send_window_msg(
+                hwnd,
+                WM_KEYDOWN,
+                VK_BACK as usize,
+                VK_BACK_DOWN_LPARAM,
+                "WM_KEYDOWN/VK_BACK",
+            )?;
+            send_window_msg(
+                hwnd,
+                WM_KEYUP,
+                VK_BACK as usize,
+                VK_BACK_UP_LPARAM,
+                "WM_KEYUP/VK_BACK",
+            )?;
         }
     }
-    // Qt 窗口需要短沉淀，否则紧跟在退格后的第一个 WM_CHAR 会被吞掉。
-    std::thread::sleep(std::time::Duration::from_millis(40));
+    if qt_settle {
+        // Qt 窗口需要短沉淀，否则紧跟在退格后的第一个 WM_CHAR 会被吞掉。
+        std::thread::sleep(WMCHAR_QT_BACKSPACE_SETTLE);
+    }
     Ok(())
 }
 
@@ -1116,6 +1197,7 @@ fn post_backspace_checked(
     _n: usize,
     _epoch: Option<u64>,
     _key_ep: Option<u64>,
+    _trigger_ep: Option<u64>,
     _check_mods: bool,
     _wrote_any: &mut bool,
 ) -> Result<()> {
@@ -1125,7 +1207,15 @@ fn post_backspace_checked(
 #[cfg(windows)]
 #[link(name = "user32")]
 extern "system" {
-    fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+    fn SendMessageTimeoutW(
+        hwnd: isize,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+        flags: u32,
+        timeout: u32,
+        result: *mut usize,
+    ) -> isize;
     /// 报错时带上 win32 错误码 —— 只给一个句柄等于没给现场(2026-10-31 加)。
     fn IsWindow(hwnd: isize) -> i32;
 }
@@ -1609,7 +1699,7 @@ mod tests {
     }
 
     /// 句尾空格只在**定稿**落下去:流式阶段一个退格都不许多出来
-    /// (多出来的退格在 WM_CHAR 那条路上还要白等一次 `WMCHAR_BACKSPACE_SETTLE`)。
+    /// (多出来的退格在 Qt 窗口 WM_CHAR 路上还要白等一次 `WMCHAR_QT_BACKSPACE_SETTLE`)。
     #[test]
     fn trailing_space_only_on_final() {
         let mut w = StreamWriter::new(8, true);
@@ -1743,7 +1833,7 @@ mod tests {
     /// 挂着就一律走 WM_CHAR(2026-11-01 起;白名单漏一个程序就是一次静默丢字)。
     ///
     /// 【调用侧契约,本文件不实现】通道**每句开始时只选一次、句中途不换** ——
-    /// 混发 SendInput / PostMessage 两条通道先后顺序不保证(真机上字母会插进汉字中间)。
+    /// 混发 SendInput / 窗口消息两条通道先后顺序不保证(真机上字母会插进汉字中间)。
     /// "不换"由调用方保证(见 `install_injection_mode`),本函数只对某一时刻给一个答案。
     #[test]
     fn key_mode_policy() {
@@ -1844,7 +1934,7 @@ mod tests {
         assert!(!class_needs_message_channel(""));
     }
 
-    /// 消息通道默认**照常流式**(退格走 PostMessage(WM_KEYDOWN/UP, VK_BACK))。
+    /// 消息通道默认**照常流式**(退格走同步 `SendMessageTimeout(WM_KEYDOWN/UP, VK_BACK)`).
     /// 用 `WmChar(0)` 做这个测试:句柄 0 时消息函数直接返回,不会真的发消息。
     #[test]
     fn wmchar_mode_streams_on_the_message_channel() {
@@ -2071,6 +2161,32 @@ mod tests {
         w.finalize("说到一半的一句", 32).unwrap();
         assert_eq!(w.injected, "说到一半的一句", "按键模式晚到的定稿必须能补尾巴");
         assert_eq!(w.backspaces, 0);
+    }
+
+    #[test]
+    fn class_needs_backspace_settle_only_for_qt() {
+        use super::class_needs_backspace_settle;
+        assert!(class_needs_backspace_settle("Qt51514QWindowIcon"));
+        assert!(class_needs_backspace_settle("Qt6QWindowIcon"));
+        assert!(class_needs_backspace_settle(" qt672qwindowowndcicon "));
+        assert!(!class_needs_backspace_settle("Chrome_WidgetWin_1"));
+        assert!(!class_needs_backspace_settle("Edit"));
+        assert!(!class_needs_backspace_settle("RICHEDIT50W"));
+        assert!(!class_needs_backspace_settle("RichEditD2DPT"));
+        assert!(!class_needs_backspace_settle("MozillaWindowClass"));
+        assert!(!class_needs_backspace_settle(""));
+    }
+
+    #[test]
+    fn vk_back_lparam_encoding_matches_win32_spec() {
+        let down = super::VK_BACK_DOWN_LPARAM as u32;
+        let up = super::VK_BACK_UP_LPARAM as u32;
+        assert_eq!(down & 0xFFFF, 1, "repeat count must be 1");
+        assert_eq!((down >> 16) & 0xFF, 0x0E, "VK_BACK scan code must be 0x0E");
+        assert_eq!((down >> 30) & 3, 0, "down transition/prev bits must be 0");
+        assert_eq!(up & 0xFFFF, 1, "repeat count must be 1");
+        assert_eq!((up >> 16) & 0xFF, 0x0E, "VK_BACK scan code must be 0x0E");
+        assert_eq!((up >> 30) & 3, 3, "up prev+transition bits must be 1");
     }
 
 }

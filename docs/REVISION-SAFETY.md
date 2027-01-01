@@ -1,12 +1,12 @@
 # 上屏策略、焦点保护与离线回归
 
-以下说明适用于 `v0.4.15`。请从同一版代码取得 Rust 主程序与 `tools/` 下全部侧车脚本（含 `asr_sidecar.py`、`semantic_rewrite.py`、`pinyin_fuzzy.py`、`auto_learn.py`、`itn.py`），不要只替换单侧。
+以下说明适用于 `v0.4.16`。请从同一版代码取得 Rust 主程序与 `tools/` 下全部侧车脚本（含 `asr_sidecar.py`、`semantic_rewrite.py`、`pinyin_fuzzy.py`、`auto_learn.py`、`itn.py`），不要只替换单侧。
 
 ## 自定义热词的字面输出契约
 
 - 正确词是输出唯一真相源，原生提示和自动派生的读法只用于匹配。大小写、内部空格、技术符号均不改变；独立目标优先于推断目标，同音歧义不随机选择；保留短语覆盖自动规则。
 - 已登记复合词可继承明确配置的分隔符组件别名，至多一轮、每目标有限候选；未登记复合词和域名不继承，不修改个人词库。独立热词定稿在标点插入前匹配，避免多余句点；一般文本仍经过正常排版并最后输出精确词。
-- 实测入口：`tools/test_text_contract.py`、`tools/test_semantic_rewrite.py`、`tools/test_post_rewrite_e2e.py`、`tools/test_personal_corrections_ipc.py --package dist/ouuutput-0.4.15-win64`、`tools/test_hotword_ui.py --package dist/ouuutput-0.4.15-win64`。
+- 实测入口：`tools/test_text_contract.py`、`tools/test_semantic_rewrite.py`、`tools/test_post_rewrite_e2e.py`、`tools/test_chromium_post_rewrite.py`、`tools/test_personal_corrections_ipc.py --package dist/ouuutput-0.4.16-win64`、`tools/test_hotword_ui.py --package dist/ouuutput-0.4.16-win64`。
 
 ## 技术数字正文契约
 
@@ -14,12 +14,12 @@
 - 用户显式热词和保护词跨度在 ITN 内暂时屏蔽、在标点前恢复；终稿在格式化后保持用户手填目标字面。通用技术归一用于匹配和排版，不向个人词库写入推断。纯技术标识按字面输出，不额外补句点。
 - 测试包括合成公开格式、正负控、真实标点和 ASR IPC；本地日志中的原始语句不得提交 Git 或外发，避免把转写文字当成语音真值。
 
-## 上屏策略（`v0.4.15`）
+## 上屏策略（`v0.4.16`）
 
 ### 默认模式：HUD 实时流式修订 → 松手一次直投（`stream = false`）
 
 - 按住热键说话时，流式识别、改口与临时标点变化全部在置顶悬浮 HUD 中实时呈现，同时背景的流光光晕（`halo`）/ 声波（`orb`）/ 白环（`ring`）动画持续运行，不向目标窗口发送任何退格或半成品文字。
-- 松手并完成尾音识别后，若焦点仍在按下热键时的原窗口且期间未检测到用户的物理按键或鼠标点击，直接通过目标窗口对应通道（`SendInput` 或 `PostMessage(WM_CHAR)`）一次性投递整句终稿。
+- 松手并完成尾音识别后，若焦点仍在按下热键时的原窗口且期间未检测到用户的物理按键或鼠标点击，直接通过目标窗口对应通道（`SendInput` 或同步 `SendMessageTimeoutW(WM_CHAR / VK_BACK)`，补齐 `VK_BACK` 扫描码 `lParam` 且仅对 `Qt*` 保留退格后 `15ms` 沉淀）一次性投递整句终稿。
 - **贴后云端改写（`post_rewrite = auto`，仅在 `rewrite_mode = cloud` 且默认 HUD 模式生效）**：按住期间只运行本地改写（琥珀黄），松手瞬间直投本地稿，随后在 `post_rewrite_window_ms`（默认 4000 ms，后台 HTTP 超时 3.0s）内异步请求云端快模型并返回；补丁成功后托盘「还原改写」按钮高亮，点击可按 Tier 1/Tier 2 护栏恢复改写前原文并取消待提交 `pending_learn`：
   - **Tier 1**（原生 Unicode `Edit` / `RichEdit`）：`EM_SETSEL` / `EM_REPLACESEL` 精准替换并通过全串读回核验（长度、前缀、替换片与后缀）。
   - **Tier 2**（微信、Chrome/Edge/Firefox/Arc/Brave 等浏览器、Electron、Qt 及普通桌面应用）：公共前缀剪枝后在 `post_rewrite_max_bs`（默认 24，约束总退格数；还原改写允许 `+8` 缓冲）与 `post_rewrite_max_ratio`（默认 0.60，约束字符级编辑距离 ÷ 原句字数，避免句首改两字的长句被误判为 100% 改写；还原允许 `+0.15` 缓冲）预算门控内退格补写，受焦点、物理输入代际与热键代际硬门控；写前护栏取消（`CancelledBeforeWrite`）不误伤内存恢复稿与撤回槽位；降级回 HUD 建议时会带上简要原因前缀。

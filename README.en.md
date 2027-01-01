@@ -1,7 +1,7 @@
 # ouuutput — low-latency, fully local voice input for Windows
 
 `ouuutput` turns speech into text at the caret of whatever window you are typing in.
-> [Windows x64 v0.4.15](https://github.com/nakamotosai/ouuutput/releases/tag/v0.4.15): fixes ITN splitting indefinite Han numerals (`几十遍`/`几百遍`/`几万遍`/`数百FPS`/`几百元`/`几百K` no longer become `几10遍`/`几100遍`/`几10000遍`), measures Tier 2 post-rewrite `max_ratio` by character edit distance (so sentence-initial 2-char edits on long sentences patch instead of falling back), and lands the v0.4.14 hardening batch (one-click revert, tray post-rewrite & auto-learn toggles, tuned `4000ms`/`max_bs=24` defaults, `export-diag`, optional `post_commit_hook`, and audio frame-pool/hotkey fixes). See [delivery behavior and tests](docs/REVISION-SAFETY.md).
+> [Windows x64 v0.4.16](https://github.com/nakamotosai/ouuutput/releases/tag/v0.4.16): fixes Chromium / Electron (`Chrome_WidgetWin_1`) Tier 2 post-paste rewrite corruption (duplicated wrong+right text and dropped trailing characters) by switching `KeyMode::WmChar` character and backspace delivery from async `PostMessageW` to ordered synchronous `SendMessageTimeoutW(..., SMTO_ABORTIFHUNG, 250ms, ...)`, setting proper `VK_BACK` scan-code `lParam` values (`0x000E0001` / `0xC00E0001`), keeping the `15ms` post-backspace settle exclusively for `Qt*` windows, and adding a real Chromium E2E suite (`tools/test_chromium_post_rewrite.py`). See [delivery behavior and tests](docs/REVISION-SAFETY.md).
 
 Hold a hotkey, speak, release — words appear as you talk, with automatic punctuation
 and digit normalization. Speech recognition and punctuation run entirely on your CPU by default;

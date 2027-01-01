@@ -585,6 +585,47 @@ def main():
         f"text={r13.get('text')!r} bs={r13.get('backspaces')} has_log={'tier=tier2 status=patched' in r13.get('log', '')}",
     )
 
+    # 14) Tier 2 synthetic long mid-sentence replace (bs=20, ins=20, zero scrambling or ending loss)
+    repro_script = "w:250;p:请验证这段草稿的;w:150;f:请验证这段草稿的示例结果能否正确覆盖掉原先的末尾。:finish;w:400"
+    post_repro = {
+        "请验证这段草稿的示例结果能否正确覆盖掉原先的末尾。": {
+            "text": "请验证这段文稿的示例结果能否正确覆盖掉原先的末尾。",
+            "cloud_spans": [[5, 6]],
+            "status": "ok",
+        }
+    }
+    r14 = run_case(ouuutput, wav, "t2-repro20", "custom", "", repro_script, post_repro, post_delay_ms=120, settle_s=5.0)
+    check(
+        "Tier 2 long mid-sentence replace bs=20 ins=20 preserves full ending",
+        r14["ok"]
+        and r14["text"] == "请验证这段文稿的示例结果能否正确覆盖掉原先的末尾。"
+        and r14["backspaces"] == 20
+        and "tier=tier2 status=patched bs=20 ins=20" in r14["log"],
+        f"text={r14.get('text')!r} bs={r14.get('backspaces')} has_log={'tier=tier2 status=patched bs=20 ins=20' in r14.get('log', '')}",
+    )
+
+    # 15) Tier 2 mixed ASCII+CJK length-changing patch + one-click revert
+    mix_script = "w:250;p:这个API接口;w:150;f:这个API接口调用失败，你Claude看看。:finish;w:400"
+    post_mix = {
+        "这个API接口调用失败，你Claude看看。": {
+            "text": "这个 API 接口调用成功，你Claude看看。",
+            "cloud_spans": [[2, 13]],
+            "status": "ok",
+        }
+    }
+    r15 = run_case(
+        ouuutput, wav, "t2-mix-revert", "custom", "",
+        mix_script, post_mix, post_delay_ms=120, revert_after_ms=250, settle_s=5.5,
+    )
+    check(
+        "Tier 2 mixed ASCII+CJK patch + revert restores original text",
+        r15["ok"]
+        and r15["text"] == "这个API接口调用失败，你Claude看看。"
+        and "tier=tier2 status=patched" in r15["log"]
+        and "tier=tier2 status=reverted" in r15["log"],
+        f"text={r15.get('text')!r} bs={r15.get('backspaces')} reverted={'tier=tier2 status=reverted' in r15.get('log', '')}",
+    )
+
     print("\n" + ("ALL PASS" if not fails else f"FAILED: {', '.join(fails)}"))
     return 1 if fails else 0
 

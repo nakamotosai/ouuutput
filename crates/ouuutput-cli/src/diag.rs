@@ -154,7 +154,7 @@ pub(super) fn build_diag_bundle(root: &Path, max_logs: usize, max_lines_per_log:
             Some((m, p))
         })
         .collect();
-    logs.sort_by(|a, b| b.0.cmp(&a.0));
+    logs.sort_by_key(|a| std::cmp::Reverse(a.0));
     if logs.is_empty() {
         out.push_str("(no ouuutput-*.log found)\n");
     }

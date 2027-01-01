@@ -3,7 +3,7 @@
 `ouuutput` 本体以 MIT 许可发布（见 [`LICENSE`](LICENSE)）。本文列出运行期依赖的第三方组件
 与可配合使用的模型，以及各自的许可状态。
 
-> Git 源码树不包含权重和 Python 二进制。GitHub Release v0.4.14 的 Windows x64
+> Git 源码树不包含权重和 Python 二进制。GitHub Release v0.4.15 的 Windows x64
 > 便携包包含 Python 3.12.10、NumPy 2.5.4、sherpa-onnx 1.13.4、ONNX Runtime 1.27.0
 > 及下列两个默认中英模型（另随附可选脚本 `semantic_rewrite.py` / `pinyin_fuzzy.py` / `auto_learn.py`）。权重、依赖及工具不适用本体的 MIT 许可。
 > 包内保留 Python、NumPy、sherpa-onnx 随附的原始许可，另见 `licenses/`。

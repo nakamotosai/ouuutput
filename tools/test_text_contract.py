@@ -293,6 +293,45 @@ class TextContract(unittest.TestCase):
         self.assertEqual(asr.render_text("三D打印机和三张图",punct_mode="space",final=True),"3D打印机和三张图")
         self.assertEqual(asr.render_text("三D打印机",punct_mode="space",use_itn=False,final=True),"三D打印机")
 
+    def test_indefinite_han_numerals_stay_han(self):
+        for raw in [
+            "我跟你说了几百遍了",
+            "几十遍几百遍几万遍",
+            "好几百个",
+            "好几十次",
+            "几百元",
+            "几十块钱",
+            "几百K",
+            "几十GB",
+            "几百点五",
+            "数百遍",
+            "上千次",
+            "成百上千个",
+            "百十个",
+            "千百次",
+            "数百FPS",
+            "上百W",
+            "几十点五GB",
+            "几百点五K",
+            "几十点十分",
+            "几十点半",
+            "几十点二十",
+            "约百人",
+            "破万次",
+            "近百年",
+            "过千年",
+        ]:
+            for final in (False, True):
+                with self.subTest(raw=raw, final=final):
+                    self.assertEqual(asr.render_text(raw, punct_mode="space", final=final), raw)
+        self.assertEqual(asr.render_text("参数五十个", punct_mode="space", final=True), "参数50个")
+        self.assertEqual(asr.render_text("超过二十个", punct_mode="space", final=True), "超过20个")
+        self.assertEqual(asr.render_text("完成十次", punct_mode="space", final=True), "完成10次")
+        self.assertEqual(asr.render_text("倒数十分钟", punct_mode="space", final=True), "倒数10分钟")
+        self.assertEqual(asr.render_text("参数十个", punct_mode="space", final=True), "参数10个")
+        self.assertEqual(asr.render_text("人数十人", punct_mode="space", final=True), "人数10人")
+        self.assertEqual(asr.render_text("总数千条", punct_mode="space", final=True), "总数1000条")
+
     def test_technical_normalization_does_not_override_user_literal(self):
         with tempfile.TemporaryDirectory() as tmp:
             p=pathlib.Path(tmp)/"words.txt"

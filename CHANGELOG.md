@@ -7,6 +7,15 @@
 
 ## [Unreleased]
 
+## [0.4.15] - 2027-01-02
+
+### Fixed
+
+- **修复 ITN 将不定数/概数误转成「几10遍 / 几100遍 / 几10000遍」**：`tools/itn.py` 在时刻（`_hms`/`_half`/`_hm`）、小数（`_decimal`）、金额（`_money`）、量词（`_unit`）与技术后缀（`_TECH_SUFFIX_RE`）前无条件拦截概数前缀 `几`（含 `几十遍`、`几百遍`、`几千次`、`几万个`、`好几百遍`、`几十点十分`、`几十点半`、`几百元`、`几百K`、`几十GB`、`几百点五`、`几十点五GB` 等防回溯），对纯单位词 `十/百/千/万/亿` 前接概数 `数`（保留 `参数十个`/`人数十人`/`总数千条`/`倒数十分钟` 等名词尾字）及 `百/千/万/亿` 前接 `上/成/近/过/约/破/盈`（含年/月规则：`近百年`、`过千年`、`约百人`、`破万次`、`数百FPS`、`上百W` 等）不予拆分改写，并在 `cn2num` 中拦截单位倒序概数（`百十个`、`千百次`、`千百万` 等）；保留精确数值（`参数五十个` → `参数50个`、`完成十次` → `完成10次`、`十 GB` → `10GB`、`一百五十K` → `150K`）。流式 `partial` 与定稿 `final` 同步生效。
+- **修复 Tier 2 贴后改写比例误拦截（`bbc07bc`）**：`check_tier2_budget` 的 `max_ratio` 由「删除字符数 ÷ 原句字数」改为「字符级编辑距离 ÷ 原句字数」，解决长句句首改两字被误判为 100% 改写而退回 HUD 建议的问题；HUD 降级建议补简要原因前缀。
+- **合并 v0.4.14 全仓体检加固（`7377981`）**：包含 `pinyin_fuzzy.py` 多音字收紧、`auto_learn.py` + 词表「自动学习」管理标签页、贴后改写窗口/退格预算调优（`4000ms` / `max_bs=24` / HTTP `3.0s`）、一键「还原改写」按钮、托盘「贴后 / 自动学习」开关、音频帧池防漏与引擎异步热切、`post_rewrite_private` / `post_rewrite_strict_private` 解耦、共享 `win32_ffi.rs`、`ouuutput export-diag` 脱敏诊断导出、可选 `post_commit_hook`（默认关）以及密钥命令经 `OUUUTPUT_REWRITE_KEY_CMD` 环境变量传递。
+- **修复 CI 与测试稳定性（`2136f39` / `fa25617` / `a337b2d` / `ce58e9b`）**：兼容 Rust 1.101 `clippy -D warnings`（`while_let_loop`、`chunks_exact_to_as_chunks`、`needless_range_loop`、`unnecessary_sort_by`），移除 `ouuutput-tsf-host` 未用 `anyhow` 依赖，并修复 `tools/test_keyup_guard.py` 冷启动固定等待竞态。
+
 ## [0.4.14] - 2027-01-01
 
 ### Added

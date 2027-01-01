@@ -1,7 +1,7 @@
 # ouuutput — low-latency, fully local voice input for Windows
 
 `ouuutput` turns speech into text at the caret of whatever window you are typing in.
-> [Windows x64 v0.4.14](https://github.com/nakamotosai/ouuutput/releases/tag/v0.4.14): adds optional streaming semantic rewrite (`off` / `local` / `cloud`), TinyASR engine toggle, `auto_learn` correction loop, amber vs. coral-red HUD highlights for local vs. cloud rewrites, and tiered post-paste async cloud rewrite (`post_rewrite = auto` — instant local paste on key release followed by verified Edit/RichEdit replacement or bounded desktop patch, falling back silently to HUD suggestions only on terminals and guarded windows, with strict zero-network zero-trace protection in password and `post_rewrite_private` apps). See [delivery behavior and tests](docs/REVISION-SAFETY.md).
+> [Windows x64 v0.4.15](https://github.com/nakamotosai/ouuutput/releases/tag/v0.4.15): fixes ITN splitting indefinite Han numerals (`几十遍`/`几百遍`/`几万遍`/`数百FPS`/`几百元`/`几百K` no longer become `几10遍`/`几100遍`/`几10000遍`), measures Tier 2 post-rewrite `max_ratio` by character edit distance (so sentence-initial 2-char edits on long sentences patch instead of falling back), and lands the v0.4.14 hardening batch (one-click revert, tray post-rewrite & auto-learn toggles, tuned `4000ms`/`max_bs=24` defaults, `export-diag`, optional `post_commit_hook`, and audio frame-pool/hotkey fixes). See [delivery behavior and tests](docs/REVISION-SAFETY.md).
 
 Hold a hotkey, speak, release — words appear as you talk, with automatic punctuation
 and digit normalization. Speech recognition and punctuation run entirely on your CPU by default;

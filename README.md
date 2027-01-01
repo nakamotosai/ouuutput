@@ -1,8 +1,8 @@
 # ouuutput 输入法 —— 低延迟、全本地的语音输入法
 
-**Windows 10/11 x64** · **MIT License** · **Rust 主体 + Python ASR 子进程** · 版本 `0.4.14`
+**Windows 10/11 x64** · **MIT License** · **Rust 主体 + Python ASR 子进程** · 版本 `0.4.15`
 
-> **0.4.14：新增可选流式语义纠错（`local` / `cloud`）、HUD 云端改写珊瑚红高亮与「贴后云端改写（`post_rewrite = auto`）」——开启云端改写后，说话中仅跑本地修订并实时预览，松手立即将本地稿直投上屏，随后异步在原位分级修订（Edit/RichEdit 核验选区替换，微信/浏览器/桌面端受限退格，仅终端等静默回退 HUD 红色建议）；同时支持 TinyASR 轻量引擎热切换、auto_learn 自动学习及密码框/隐私应用零留痕保护。**
+> **0.4.15：修复 ITN 将「几十遍 / 几百遍 / 几万遍 / 几百K / 几百元」等概数误转为「几10遍 / 几100遍 / 几10000遍」；修复 Tier 2 贴后改写句首小改被比例门控误拦；合入全仓体检加固、一键「还原改写」、托盘「贴后 / 自动学习」开关、`export-diag` 脱敏诊断与可选后置 hook，默认窗口/预算调优至 `4000ms` / `max_bs=24`。**
 > 说话中在悬浮 HUD 实时展示并修订识别文字（本地修订为琥珀黄、云端改写差异为珊瑚红），同时保留全屏流光/声波/白环动画并始终置顶在终端及应用窗口之上；松手定稿后直接一次性写入原窗口，正常上屏不覆盖系统剪贴板，仅在切窗、手工打断或投递失败时自动复制到剪贴板兜底。[行为说明及离线回归](docs/REVISION-SAFETY.md)
 
 按住热键说话，松开定稿上屏；自带自动标点、阿拉伯数字归一化和热词。
@@ -21,12 +21,12 @@
 
 ---
 
-## 0. 当前状态(2027-01-01)
+## 0. 当前状态(2027-01-02)
 
 | 项 | 值 |
 |---|---|
-| 版本 | `0.4.14` |
-| 发布 | [GitHub Release v0.4.14](https://github.com/nakamotosai/ouuutput/releases/tag/v0.4.14)（Windows x64 便携包与 SHA-256） |
+| 版本 | `0.4.15` |
+| 发布 | [GitHub Release v0.4.15](https://github.com/nakamotosai/ouuutput/releases/tag/v0.4.15)（Windows x64 便携包与 SHA-256） |
 | 官网 | [https://input.ouuut.com/](https://input.ouuut.com/)（下载链接如仍为旧版，请以本次 GitHub Release 为准） |
 | 说明 | [上屏行为与离线回归](docs/REVISION-SAFETY.md) · [更新记录](CHANGELOG.md) |
 

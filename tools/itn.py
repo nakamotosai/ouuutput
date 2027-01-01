@@ -28,9 +28,19 @@ _CN_MAP = {
 }
 _SMALL = {'十': 10, '百': 100, '千': 1000}
 _BIG = {'万': 10 ** 4, '亿': 10 ** 8}
+_UNIT_VAL = {**_SMALL, **_BIG}
 # Adjacent nonzero single Han digits ("两三", "三四", "十二三", "两三千") express
 # approximate ranges, never positional multi-digit integers ("23", "34", "13", "3000").
 _APPROX_ADJ = re.compile(r'[一二两三四五六七八九]{2}')
+# Indefinite/approximate prefixes that turn bare unit words into vague quantities:
+# - "几" is already blocked unconditionally via _NU_NOT_INDEF / _TECH_LEFT.
+# - "数" blocks 十/百/千/万/亿 ("数十个", "数百遍"), except noun-ending "数" compounds
+#   ("参数十个", "人数十人", "倒数十分钟").
+# - "上/成/近/过/约/破/盈" only form vague bare-unit words with 百/千/万/亿 ("上百遍",
+#   "成百上千个", "约百人", "破万次"), never with bare "十" ("完成十次" -> "完成10次").
+_INDEF_ANY_UNIT_PREFIXES = frozenset('数')
+_INDEF_LARGE_UNIT_PREFIXES = frozenset('上成近过约破盈')
+_SHU_NOUN_PREFIXES = frozenset('倒参人次元字页行帧分指倍系函小总')
 
 _N = '零〇一二三四五六七八九'            # 纯数位
 _NU = '零〇一二两三四五六七八九十百千万亿'   # 数位 + 单位
@@ -46,8 +56,37 @@ _ND_MAP['幺'] = 1
 # 于是 `两千五百六十七元` 变成 `两1567元`(前半截当普通汉字留了下来)。
 # 加了这道守卫,超长的宁可整段不改,也绝不会只转后半截。
 _NU_NOT = '(?<![' + _NU + '])'
+# Indefinite "几" before ANY Han numeral/unit ("几十遍", "几百遍", "几万遍", "几百元",
+# "几百点五") is never a standalone integer; reject splitting off the unit suffix.
+_NU_NOT_INDEF = '(?<![' + _NU + '几])'
 # 日期/月份原有的「前面不是量词字」守卫,和 `_NU_NOT` 并成一类(两族环视顺序无关)。
 _NU_NOT_CTX = '(?<![' + _NU + '个每这那几多数半整上下本])'
+
+
+def _is_bare_unit_run(s):
+    return bool(s) and all(c in _UNIT_VAL for c in s)
+
+
+def _has_descending_units(s):
+    """Detect approximate unit juxtapositions like 百十/千百/万千/亿万/千百万."""
+    for a, b in zip(s, s[1:]):
+        if a in _UNIT_VAL and b in _UNIT_VAL and _UNIT_VAL[a] >= _UNIT_VAL[b]:
+            return True
+    return False
+
+
+def _indef_unit_prefix(text, start, raw):
+    """Return True when a bare unit run (十/百/千/万/亿) follows an indefinite prefix."""
+    if start <= 0 or not _is_bare_unit_run(raw):
+        return False
+    prev = text[start - 1]
+    if prev in _INDEF_ANY_UNIT_PREFIXES:
+        if prev == '数' and start >= 2 and text[start - 2] in _SHU_NOUN_PREFIXES:
+            return False
+        return True
+    if prev in _INDEF_LARGE_UNIT_PREFIXES and raw[0] != '十':
+        return True
+    return False
 
 
 def cn2num(s):
@@ -58,7 +97,7 @@ def cn2num(s):
         return None
     if not any(c in _SMALL or c in _BIG for c in s):
         return int(''.join(str(_CN_MAP[c]) for c in s))   # 二零二五 -> 2025
-    if _APPROX_ADJ.search(s):
+    if _APPROX_ADJ.search(s) or _has_descending_units(s):
         return None
     for big, mul in (('亿', _BIG['亿']), ('万', _BIG['万'])):
         if big in s:
@@ -122,11 +161,11 @@ def _restore(t, hold):
     return t
 
 
-def _r(pat, build):
+def _r(pat, build, *, pass_match=False):
     rx = re.compile(pat)
 
     def f(m):
-        out = build(m.groups())
+        out = build(m.groups(), m) if pass_match else build(m.groups())
         return m.group(0) if out is None else out
 
     return rx, f
@@ -156,17 +195,23 @@ def _date2(g):
     return None if v is None else '%s年%s月' % (v[0], v[1])
 
 
-def _month_day(g):
+def _month_day(g, m=None):
+    if m is not None and _indef_unit_prefix(m.string, m.start(), g[0]):
+        return None
     v = _g(g[0], g[1])
     return None if v is None else '%s月%s%s' % (v[0], v[1], g[2])
 
 
-def _year(g):
+def _year(g, m=None):
+    if m is not None and _indef_unit_prefix(m.string, m.start(), g[0]):
+        return None
     v = _g(*g)
     return None if v is None else '%s年' % v[0]
 
 
-def _month(g):
+def _month(g, m=None):
+    if m is not None and _indef_unit_prefix(m.string, m.start(), g[0]):
+        return None
     v = _g(*g)
     return None if v is None else '%s月' % v[0]
 
@@ -213,7 +258,9 @@ def _pct(g):
     return None if tail is None else '%s.%s%%' % (head[0], tail)
 
 
-def _decimal(g):
+def _decimal(g, m=None):
+    if m is not None and _indef_unit_prefix(m.string, m.start(), g[0]):
+        return None
     head = _g(g[0])
     if head is None:
         return None
@@ -221,20 +268,24 @@ def _decimal(g):
     return None if tail is None else '%s.%s' % (head[0], tail)
 
 
-def _money(g):
+def _money(g, m=None):
     if _APPROX_ADJ.search(g[0]) and not any(c in _SMALL or c in _BIG for c in g[0]):
+        return None
+    if m is not None and _indef_unit_prefix(m.string, m.start(), g[0]):
         return None
     v = _g(g[0])
     return None if v is None else '%s%s' % (v[0], g[1])
 
 
-def _unit(g):
+def _unit(g, m=None):
     raw = g[0]
     # 单字「一」「三」+ 量词保持汉字,正文才不别扭(一个/三个/一本书)
     if len(raw) < 2 and not any(c in _SMALL or c in _BIG for c in raw):
         return None
     # 概数「两三秒 / 三四个 / 一两分钟」不含进位单位且相邻两字均为非零个位数字，绝不能并成 23秒 / 34个 / 12分钟
     if _APPROX_ADJ.search(raw) and not any(c in _SMALL or c in _BIG for c in raw):
+        return None
+    if m is not None and _indef_unit_prefix(m.string, m.start(), raw):
         return None
     v = _g(raw)
     return None if v is None else '%s%s' % (v[0], g[1])
@@ -310,7 +361,7 @@ _TECH_DIGIT_TAIL = _ND + '0123456789０１２３４５６７８９'
 _TECH_INTEGER = r'[' + _TECH_DIGITS + r']{1,12}'
 _TECH_NUMBER = (_TECH_INTEGER + r'(?:[ \t]*[点.．][ \t]*['
                 + _TECH_DIGIT_TAIL + r']{1,8})?')
-_TECH_LEFT = r'(?<![A-Za-zＡ-Ｚａ-ｚ0-9０-９_@+#.\-' + _NU + r'幺])'
+_TECH_LEFT = r'(?<![A-Za-zＡ-Ｚａ-ｚ0-9０-９_@+#.\-' + _NU + r'幺几])'
 _TECH_RIGHT = r'(?![A-Za-zＡ-Ｚａ-ｚ0-9０-９_@+#\-' + _NU + r'幺]|[.．][A-Za-zＡ-Ｚａ-ｚ0-9０-９])'
 # For a Latin-first token, the number may be followed by normal Han prose.
 # Guard the numeral as well, so the engine cannot backtrack into its middle.
@@ -395,6 +446,14 @@ _TECH_PREFIX_RE = re.compile(
 
 
 def _suffix_value(m):
+    raw_num = unicodedata.normalize('NFKC', m['number']).replace(' ', '').replace('\t', '')
+    if _indef_unit_prefix(m.string, m.start(), raw_num.split('点')[0].split('.')[0]):
+        return None
+    # Prevent backtracking past "点" in indefinite decimals like "几十点五GB" / "几百点五K"
+    # so "五GB" is never converted to "5GB" while leaving "几十点" untouched.
+    before = m.string[:m.start()]
+    if re.search(r'(?:几[' + _NU + r']+|[数上成近过约破盈][十百千万亿]+)[' + _NU + r']*[ \t]*[点.．][ \t]*$', before):
+        return None
     number=_technical_number(m['number'])
     unit=_ascii_word(m['unit'])
     if number is None:return None
@@ -538,32 +597,32 @@ _RULES = [
     # 上限之外宁可整段不改,也不许回退到中间只转后半截(2026-10-31 体检 §3.1)。
     _r(_NU_NOT + r'([' + _NU + r']{2,8})年([' + _NU + r']{1,4})月([' + _NU + r']{1,4})([日号])', _date3),
     _r(_NU_NOT + r'([' + _NU + r']{2,8})年([' + _NU + r']{1,4})月', _date2),
-    _r(_NU_NOT_CTX + r'([' + _NU + r']{1,4})月([' + _NU + r']{1,4})([日号])', _month_day),
-    _r(_NU_NOT_CTX + r'([' + _NU + r']{1,8})年', _year),
-    _r(_NU_NOT_CTX + r'([' + _NU + r']{1,4})月', _month),
+    _r(_NU_NOT_CTX + r'([' + _NU + r']{1,4})月([' + _NU + r']{1,4})([日号])', _month_day, pass_match=True),
+    _r(_NU_NOT_CTX + r'([' + _NU + r']{1,8})年', _year, pass_match=True),
+    _r(_NU_NOT_CTX + r'([' + _NU + r']{1,4})月', _month, pass_match=True),
     # 时刻的**分钟**允许以「零/〇」开头(十二点零五分),否则整条匹配不到、
     # 会被下面的小数规则从「十」后面吃掉(2026-10-31 体检 §3.2)。
-    _r(r'([' + _SP + r'零〇]{1,3})点([' + _SP + r'零〇]{1,3})分', _hms),
-    _r(r'([' + _SP + r'零〇]{1,3})点(半|整)', _half),
+    _r(_NU_NOT_INDEF + r'([' + _SP + r'零〇]{1,3})点([' + _SP + r'零〇]{1,3})分', _hms),
+    _r(_NU_NOT_INDEF + r'([' + _SP + r'零〇]{1,3})点(半|整)', _half),
     # 「X点YY」且 YY 含进位单位(十/百/千)⇒ 时刻(一点二十三 → 1点23)。
     # 必须排在小数规则**前面**;小数只会逐位念,不会出现「二十」这种进位读法。
-    _r(r'([' + _SP + r']{1,3})点([' + _NU + r']*[十百千][' + _NU + r']*)'
+    _r(_NU_NOT_INDEF + r'([' + _SP + r']{1,3})点([' + _NU + r']*[十百千][' + _NU + r']*)'
        r'(?![零〇一二两三四五六七八九十百千万亿])', _hm),
     _r(r'百分之([' + _NU + r']{1,6})(?:点([' + _N + r']{1,6}))?', _pct),
     # 小数点左边必须是一个**完整数字串**(二十六点七 → 26.7;旧规则只认单字,
     # 于是从「六」起步、把「二十」留成孤儿 —— 历史语料里 `二十6.7` 就是这么来的),
     # 且必须是串首(不然 `十二点零五` 会留下孤零零的「十」)。
-    _r(_NU_NOT + r'([' + _NU + r']{1,10})点([' + _N + r']{1,9})', _decimal),
+    _r(_NU_NOT_INDEF + r'([' + _NU + r']{1,10})点([' + _N + r']{1,9})', _decimal, pass_match=True),
     # 「元」后跟「…次」是数学术语(一元二次方程),不是金额(2026-10-31 体检 §3.4)。
     # 该术语的「N元」永远是**单个小数字**(一元/二元/两元),所以:
     #   · 单个小数字 + 元 → 带这道守卫;
     #   · 单个单位字(十/百/千/万/亿)与多字数字(三十元 / 一百块钱 / 两千五百六十七元)
     #     → 不可能构成该术语,不设守卫(十元一次 照转成 10元一次)。
     # 「块钱」一律不受守卫影响(一块钱一次 照转成 1块钱一次)。
-    _r(_NU_NOT + r'([一二两三四五六七八九])(元(?![零〇一二两三四五六七八九十百千万亿]*次)|块钱)', _money),
-    _r(_NU_NOT + r'([十百千万亿])(元|块钱)', _money),
-    _r(_NU_NOT + r'([' + _NU + r']{2,10})(元|块钱)', _money),
-    _r(_NU_NOT + r'([' + _NU + r']{1,10})(' + _UNITS + r')', _unit),
+    _r(_NU_NOT_INDEF + r'([一二两三四五六七八九])(元(?![零〇一二两三四五六七八九十百千万亿]*次)|块钱)', _money, pass_match=True),
+    _r(_NU_NOT_INDEF + r'([十百千万亿])(元|块钱)', _money, pass_match=True),
+    _r(_NU_NOT_INDEF + r'([' + _NU + r']{2,10})(元|块钱)', _money, pass_match=True),
+    _r(_NU_NOT_INDEF + r'([' + _NU + r']{1,10})(' + _UNITS + r')', _unit, pass_match=True),
     # 提示词 + 数字串(逐位):「验证码是一二三四五」→「验证码是12345」
     _r(r'(' + _CUES + r')(是|为|叫做|:|:)?([' + _ND + r']{2,})', _after_cue),
     # 「点」夹在 ASCII 之间 → `.`(域名 / 文件名):AGENTS 点 M D → AGENTS.M D
@@ -748,6 +807,70 @@ CASES = [
     ('四五块钱', '四五块钱'),
     ('二十三秒', '23秒'),
     ('一九九九年', '1999年'),
+    # --- 不定数/概数前缀保护(2027-01-02 实测「几十遍/几百遍/几万遍」→「几10遍/几100遍/几10000遍」) ---
+    ('我跟你说了几百遍了', '我跟你说了几百遍了'),
+    ('几十遍几百遍几万遍', '几十遍几百遍几万遍'),
+    ('几千次', '几千次'),
+    ('几万个', '几万个'),
+    ('好几百遍', '好几百遍'),
+    ('好几十次', '好几十次'),
+    ('哪几百条', '哪几百条'),
+    ('几百万个', '几百万个'),
+    ('几千万条', '几千万条'),
+    ('数百遍', '数百遍'),
+    ('数十个', '数十个'),
+    ('数千条', '数千条'),
+    ('数万人', '数万人'),
+    ('上百遍', '上百遍'),
+    ('上千次', '上千次'),
+    ('上万条', '上万条'),
+    ('上百万个', '上百万个'),
+    ('成百上千个', '成百上千个'),
+    ('成千上万个', '成千上万个'),
+    ('近百人', '近百人'),
+    ('过千万个', '过千万个'),
+    ('百十个', '百十个'),
+    ('千百次', '千百次'),
+    ('几百元', '几百元'),
+    ('几十块钱', '几十块钱'),
+    ('几百块钱', '几百块钱'),
+    ('数百元', '数百元'),
+    ('几百点五', '几百点五'),
+    ('几百K', '几百K'),
+    ('几十GB', '几十GB'),
+    ('几千MB', '几千MB'),
+    ('数百FPS', '数百FPS'),
+    ('上百W', '上百W'),
+    ('参数五十个', '参数50个'),
+    ('超过二十个', '超过20个'),
+    ('完成十次', '完成10次'),
+    ('超过十个', '超过10个'),
+    ('加上十个', '加上10个'),
+    ('最近十个', '最近10个'),
+    ('倒数十分钟', '倒数10分钟'),
+    ('大约十个', '大约10个'),
+    ('最近十五天', '最近十五天'),
+    ('完成三十次', '完成30次'),
+    ('十 GB', '10GB'),
+    ('一百五十K', '150K'),
+    ('几十点五GB', '几十点五GB'),
+    ('几百点五K', '几百点五K'),
+    ('好几十点五GB', '好几十点五GB'),
+    ('几十点十分', '几十点十分'),
+    ('几十点零五分', '几十点零五分'),
+    ('几十点半', '几十点半'),
+    ('几十点二十', '几十点二十'),
+    ('约百人', '约百人'),
+    ('破万次', '破万次'),
+    ('近百年', '近百年'),
+    ('过千年', '过千年'),
+    ('成百年', '成百年'),
+    ('参数十个', '参数10个'),
+    ('人数十人', '人数10人'),
+    ('总数千条', '总数1000条'),
+    ('帧数百FPS', '帧数100FPS'),
+    ('三点五 GB', '3.5GB'),
+    ('十点五GB', '10.5GB'),
 ]
 
 

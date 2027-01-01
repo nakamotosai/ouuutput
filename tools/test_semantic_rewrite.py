@@ -1210,9 +1210,17 @@ class PostRewriteV3Tests(unittest.TestCase):
                 return 200, {"choices": [{"message": {"content": "stale"}}]}
             return 200, {"choices": [{"message": {"content": "ok2"}}]}
 
+        real_mono = time.monotonic
+        clock_offset = [0.0]
+
+        def shifted_mono():
+            return real_mono() + clock_offset[0]
+
         srv = _MockLLMServer(reused_slow)
         orig_reused_to = sr._KeepAliveClient.REUSED_ATTEMPT_TIMEOUT_SEC
+        orig_sr_mono = sr.time.monotonic
         try:
+            sr.time.monotonic = shifted_mono
             sr._KeepAliveClient.REUSED_ATTEMPT_TIMEOUT_SEC = 0.15
             cli = sr._KeepAliveClient(srv.openai_url, timeout=1.2)
             r1 = cli.post_json({"x": 1}, {})
@@ -1220,16 +1228,19 @@ class PostRewriteV3Tests(unittest.TestCase):
             r2 = cli.post_json({"x": 2}, {})
             self.assertEqual(r2["choices"][0]["message"]["content"], "ok2")
             self.assertEqual(len(srv.calls), 3)
-            # Idle > IDLE_REFRESH_SEC drops old socket proactively
-            cli._last_ok_at = time.monotonic() - (sr._KeepAliveClient.IDLE_REFRESH_SEC + 1.0)
+            # Idle > IDLE_REFRESH_SEC drops old socket proactively (advance virtual clock,
+            # never subtract into negative timestamps on freshly-booted CI VMs)
+            clock_offset[0] += sr._KeepAliveClient.IDLE_REFRESH_SEC + 1.0
             r3 = cli.post_json({"x": 3}, {})
             self.assertEqual(r3["choices"][0]["message"]["content"], "ok2")
             cli.close()
         finally:
+            sr.time.monotonic = orig_sr_mono
             sr._KeepAliveClient.REUSED_ATTEMPT_TIMEOUT_SEC = orig_reused_to
             srv.close()
 
         # 2) Key cmd negative backoff + stale key reuse on refresh failure
+        clock_offset[0] = 0.0
         with tempfile.TemporaryDirectory() as td:
             cnt_file = pathlib.Path(td) / "count.txt"
             key_script = pathlib.Path(td) / "key_helper.py"
@@ -1244,6 +1255,7 @@ class PostRewriteV3Tests(unittest.TestCase):
                 "    sys.exit(1)\n",
                 encoding="utf-8",
             )
+            sr.time.monotonic = shifted_mono
             rw_k = sr.SemanticRewriter(
                 mode="cloud",
                 post_rewrite="auto",
@@ -1255,9 +1267,10 @@ class PostRewriteV3Tests(unittest.TestCase):
             try:
                 k1 = rw_k._resolve_cloud_key()
                 self.assertEqual(k1, "first-key-123")
-                # Force stale cache (> 300s) -> fails on run 2 -> enters 5s backoff & reuses stale key
-                with rw_k._lock:
-                    rw_k._cloud_key_fetched_at = time.monotonic() - 320.0
+                with rw_k._key_cmd_lock:
+                    pass
+                # Advance virtual clock past 300s hard TTL -> fails on run 2 -> enters 5s backoff & reuses stale key
+                clock_offset[0] += 320.0
                 k2 = rw_k._resolve_cloud_key()
                 self.assertEqual(k2, "first-key-123")
                 # Call again immediately -> backoff avoids spawning key_cmd a 3rd time
@@ -1265,6 +1278,7 @@ class PostRewriteV3Tests(unittest.TestCase):
                 self.assertEqual(k3, "first-key-123")
                 self.assertEqual(int(cnt_file.read_text()), 2)
             finally:
+                sr.time.monotonic = orig_sr_mono
                 rw_k.close()
 
             # 3) OUUUTPUT_LLAMA_SERVER overrides local server discovery
